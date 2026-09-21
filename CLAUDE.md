@@ -8,9 +8,11 @@ A web tool for a driving instructor. He uploads the weekly student-availability 
 
 ```
 backend/scheduler/   Python 3.12, FastAPI, OR-Tools. Now: main.py, models.py, parser.py,
-                     geo.py (ORS client), geo_quality.py (result checks).
+                     geo.py (shared client base + ORS), google.py (Google client),
+                     geo_quality.py (result checks).
                      rules, solver, export are added in their milestones
-scripts/             one-off tools, e.g. geocode_spike.py (M1 spike, needs ORS_API_KEY in .env)
+scripts/             one-off tools: geocode_spike.py (ORS) and google_spike.py (Google + matrix
+                     comparison); need ORS_API_KEY / GOOGLE_MAPS_API_KEY in .env
 docs/                reports, e.g. the geocoding spike report
 frontend/            React + TypeScript (Vite), Hebrew RTL UI
 tests/               pytest; fixtures in tests/fixtures/

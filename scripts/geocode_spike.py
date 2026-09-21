@@ -113,7 +113,8 @@ def record(key, text, mode, classify, looked_up) -> dict:
         "network": network, "seconds": seconds,
         "top": None if top is None else {
             "lat": top.lat, "lng": top.lng, "label": top.label, "confidence": top.confidence,
-            "match_type": top.match_type, "layer": top.layer},
+            "match_type": top.match_type, "layer": top.layer,
+            "granularity": top.granularity, "partial_match": top.partial_match},
         "google": None if top is None else google_maps_link(top.lat, top.lng),
     }
 

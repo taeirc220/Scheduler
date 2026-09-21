@@ -17,6 +17,11 @@ from dataclasses import dataclass, field
 from scheduler.geo import GeoResult
 
 MIN_CONFIDENCE = 0.8
+# Google's precision names that mean "house-number level" (SPEC §9). A result is exact only if
+# it is one of these, not a partial match, and address-level with the requested house number.
+EXACT_GRANULARITIES = {"ROOFTOP", "RANGE_INTERPOLATED"}
+SCHOOL_TYPES = {"school", "primary_school", "secondary_school", "university"}
+MALL_TYPES = {"shopping_mall"}
 # Coarse rectangle around Ramat Gan and Givatayim (with margin). City-name checks do the
 # fine work: Tel Aviv lies partly inside this box.
 AREA_LAT = (32.03, 32.12)
@@ -86,6 +91,20 @@ def _city_match(city: str, locality: str | None, label: str) -> bool | None:
     return letters in expected
 
 
+def _has_precision(result: GeoResult) -> bool:
+    """Google-style result: exactness comes from granularity and the partial-match flag."""
+    return result.granularity is not None or result.partial_match is not None
+
+
+def _precision_reasons(result: GeoResult) -> list[str]:
+    reasons = []
+    if result.partial_match:
+        reasons.append("PARTIAL_MATCH")
+    if result.granularity not in EXACT_GRANULARITIES:
+        reasons.append(f"GRANULARITY_{result.granularity}")
+    return reasons
+
+
 def _verdict(reasons: list[str], comparable: bool) -> Verdict:
     if not comparable:
         reasons.append("NOT_COMPARABLE")
@@ -112,18 +131,27 @@ def classify_home(address: str, results: list[GeoResult]) -> Verdict:
         return Verdict("WRONG", wrong, False)
 
     reasons = []
-    if top.layer != "address":
-        reasons.append(f"LAYER_{top.layer}")
-    if top.match_type != "exact":
-        reasons.append(f"MATCH_{top.match_type or 'unknown'}")
-    if top.confidence is None or top.confidence < MIN_CONFIDENCE:
-        reasons.append("LOW_CONFIDENCE")
+    if _has_precision(top):
+        reasons += _precision_reasons(top)
+        if top.layer != "address":
+            reasons.append(f"LAYER_{top.layer}")
+        if number and top.housenumber is None:
+            reasons.append("NO_HOUSENUMBER")
+    else:
+        if top.layer != "address":
+            reasons.append(f"LAYER_{top.layer}")
+        if top.match_type != "exact":
+            reasons.append(f"MATCH_{top.match_type or 'unknown'}")
+        if top.confidence is None or top.confidence < MIN_CONFIDENCE:
+            reasons.append("LOW_CONFIDENCE")
     if number and top.housenumber and number.group(1) != top.housenumber:
         reasons.append("HOUSENUMBER_MISMATCH")
     return _verdict(reasons, comparable=street_match is True and city_match is True)
 
 
-def classify_school(text: str, results: list[GeoResult]) -> Verdict:
+def classify_school(text: str, results: list[GeoResult], *,
+                    types: set[str] | None = None) -> Verdict:
+    """`types`, when given, are the place types that count (SCHOOL_TYPES, MALL_TYPES)."""
     if not results:
         return Verdict("NO_RESULT")
     top = results[0]
@@ -138,6 +166,10 @@ def classify_school(text: str, results: list[GeoResult]) -> Verdict:
     name = normalized.replace(normalize(city), " ") if city else normalized
     tokens = [t for t in name.split() if t not in _GENERIC_SCHOOL_WORDS and len(t) >= _MIN_TOKEN]
     reasons = []
+    if top.granularity is not None or top.partial_match:
+        reasons += _precision_reasons(top)
+    if types is not None and not (types & set(top.types)):
+        reasons.append("TYPE_MISMATCH")
     if top.layer != "venue":
         reasons.append(f"LAYER_{top.layer}")
     if not tokens:

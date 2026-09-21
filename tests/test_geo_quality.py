@@ -132,8 +132,8 @@ def test_silent_error_is_impossible_by_construction():
 # --- Schools ----------------------------------------------------------------------------
 
 
-def school(results, text="תיכון קלעי, גבעתיים"):
-    return classify_school(text, results)
+def school(results, text="תיכון קלעי, גבעתיים", **kwargs):
+    return classify_school(text, results, **kwargs)
 
 
 def venue(**overrides):
@@ -202,3 +202,86 @@ def test_latin_name_of_a_different_city_is_a_wrong_city():
 def test_school_with_latin_city_is_checked_too():
     assert school([venue(locality="Giv‘atayim")]).outcome == "OK"
     assert school([venue(locality="Bnei Brak")]).reasons == ["WRONG_CITY"]
+
+
+# --- Google-style results: exactness comes from granularity, not confidence --------------
+
+from scheduler.geo_quality import MALL_TYPES, SCHOOL_TYPES  # noqa: E402
+
+
+def google(**overrides):
+    fields = {"confidence": None, "match_type": None, "granularity": "ROOFTOP",
+              "partial_match": False, "layer": "address",
+              "types": ("premise", "street_address")}
+    fields.update(overrides)
+    return result(**fields)
+
+
+def test_rooftop_at_house_number_level_is_exact():
+    verdict = home([google()])
+    assert (verdict.outcome, verdict.reasons) == ("OK", [])
+    assert verdict.street_and_city_correct is True
+
+
+def test_range_interpolated_is_exact_too():
+    assert home([google(granularity="RANGE_INTERPOLATED")]).outcome == "OK"
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"granularity": "GEOMETRIC_CENTER"}, "GRANULARITY_GEOMETRIC_CENTER"),
+    ({"granularity": "APPROXIMATE"}, "GRANULARITY_APPROXIMATE"),
+    ({"granularity": None}, "GRANULARITY_None"),
+    ({"partial_match": True}, "PARTIAL_MATCH"),
+    ({"layer": "street", "types": ("route",)}, "LAYER_street"),
+    ({"layer": "locality", "types": ("locality",)}, "LAYER_locality"),
+    ({"housenumber": "40"}, "HOUSENUMBER_MISMATCH"),
+    ({"housenumber": None}, "NO_HOUSENUMBER"),
+])
+def test_anything_short_of_house_number_level_exact_is_flagged(changes, reason):
+    verdict = home([google(**changes)])
+    assert verdict.outcome == "FLAGGED"
+    assert reason in verdict.reasons
+
+
+def test_google_results_are_not_judged_on_confidence_or_match_type():
+    verdict = home([google(confidence=None, match_type=None)])
+    assert "LOW_CONFIDENCE" not in verdict.reasons
+    assert not any(r.startswith("MATCH_") for r in verdict.reasons)
+
+
+def test_exact_google_results_still_need_the_right_city_street_and_area():
+    assert home([google(locality="תל אביב-יפו", lat=32.0853, lng=34.7818)]).reasons == [
+        "WRONG_CITY"]
+    assert home([google(street="הרצל", label="הרצל 42, רמת גן")]).reasons == ["WRONG_STREET"]
+    assert home([google(lat=32.30, lng=34.85)]).reasons == ["OUTSIDE_AREA"]
+
+
+def test_a_flagged_google_result_in_the_right_city_counts_as_verified_consistent():
+    verdict = home([google(granularity="GEOMETRIC_CENTER", layer="street", types=("route",))])
+    assert verdict.outcome == "FLAGGED"
+    assert verdict.street_and_city_correct is True
+
+
+def test_google_school_or_mall_place_needs_the_right_type_when_types_are_required():
+    right = venue(types=("school", "point_of_interest"))
+    wrong = venue(types=("restaurant",))
+    assert school([right], types=SCHOOL_TYPES).outcome == "OK"
+    verdict = school([wrong], types=SCHOOL_TYPES)
+    assert verdict.outcome == "FLAGGED" and "TYPE_MISMATCH" in verdict.reasons
+    assert school([wrong]).outcome == "OK"  # no type requirement, no check
+
+
+def test_mall_type():
+    mall = classify_school("קניון איילון, רמת גן", [venue(
+        name="קניון איילון", label="קניון איילון, רמת גן, ישראל", locality="רמת גן",
+        types=("shopping_mall",))], types=MALL_TYPES)
+    assert mall.outcome == "OK"
+
+
+def test_google_geocoded_venue_must_also_be_exact_and_not_partial():
+    rooftop = venue(granularity="ROOFTOP", partial_match=False)
+    assert school([rooftop]).outcome == "OK"
+    for changes, reason in (({"granularity": "APPROXIMATE"}, "GRANULARITY_APPROXIMATE"),
+                            ({"partial_match": True}, "PARTIAL_MATCH")):
+        verdict = school([venue(**{"granularity": "ROOFTOP", "partial_match": False, **changes})])
+        assert verdict.outcome == "FLAGGED" and reason in verdict.reasons
