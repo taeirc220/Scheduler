@@ -21,7 +21,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 import httpx
 
@@ -122,6 +122,7 @@ class _Quota:
         return self._caps[kind] - self.used(kind)
 
 
+@runtime_checkable
 class GeoProvider(Protocol):
     """What the rest of the app needs from a geocoding/routing provider (SPEC §9)."""
 

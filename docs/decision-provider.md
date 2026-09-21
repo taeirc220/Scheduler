@@ -1,0 +1,65 @@
+# Decision: Google for geocoding and routing (provisional)
+
+Date: 2026-09-21. Status: **provisional** until the instructor's uncle checks five sample pairs
+in Google Maps. Full reports: `docs/geocoding-spike.md` (ORS), `docs/geocoding-spike-google.md`.
+
+## What was tested
+
+Both providers on the anonymised fixture: 25 home addresses, 9 school texts, the mall. Then each
+provider's drive-time matrix on the same points. The acceptance rules and the closeness gate
+were fixed and committed before the first Google call (`4253540`).
+
+## The numbers
+
+| | ORS | Google |
+|---|---|---|
+| Homes exact (street, city, house number) | 2 of 25 | **19 of 25** |
+| Schools resolved (bar: 7 of 9) | 5 of 9 | **6 of 9** (Places text search) |
+| Homes: bar set in advance | 23 of 25, **not met** | 23 of 25, **not met** |
+| Confident answers that were wrong | 8 of 10 "exact, confidence 1.0" | 3 of 5 wrong results looked exact |
+| Drive time on the same routes | about 30 km/h | about 16 km/h |
+
+Drive times, 380 pairs: median difference 3.5 min (gate 1.0), 90th percentile 6.2 min (gate
+2.0), 45% disagreement on the 7-minute rule (gate 5%). **Not close**, but the routes are the
+same (distance ratio 1.00) and the two correlate at 0.90: Google is uniformly about 1.85 times
+slower.
+
+**Both bars set in advance were missed** (homes 19 of 25, schools 6 of 9). The fixture's
+addresses are synthetic and may not all exist; the instructor is checking the 6 non-exact ones
+and will report how many exist, which shows how much of the shortfall is Google's.
+
+## Decision
+
+Google for both. It is the only geocoder here that finds most addresses, one provider means one
+key and one quota, and it avoids mixing Google results with non-Google routing. The ORS client
+stays behind the same interface but is not in the default path. The speed difference is handled
+by `travel_time_scale` (SPEC §5.1), not by a second provider: if real driving matches ORS,
+setting it to about 0.54 gives ORS-like times.
+
+## Risks
+
+- **Times too slow or too fast.** Too slow costs lessons; too fast makes an undrivable schedule.
+  Mitigation: the instructor's check, `scripts/transfer_times.py`, and the visible scale.
+- **Wrong addresses that look exact.** Kept out by the street, city and area checks; flagged
+  results block Solve until fixed or acknowledged (SPEC §4, §8). In the fixture about a quarter
+  of homes needed attention, which is real weekly work for the instructor.
+- **Vendor.** A billing account with a card is required; usage is far inside the free tiers and
+  capped locally (300 geocodes, 20 Places, 3,000 matrix elements a day).
+
+## Unverified terms and billing
+
+- The **current** Service Specific Terms clause on caching coordinates and other content: not
+  retrieved. Verified only: place IDs may be stored indefinitely ("Exceptions from caching
+  restrictions"). The design stores place IDs and fetches coordinates per run.
+- The current "no use with a non-Google map" clause: only the archived 2018 §3.3 was seen. The
+  tool shows no map at all, and using Google for both avoids the question.
+- Which tier bills the no-traffic matrix, and the Place Details SKU and quota.
+
+## What would change the decision
+
+- The 6 non-exact addresses **do exist**, so Google truly fails on real addresses: add a second
+  geocoder or rely on candidate picking, and re-plan the weekly workload.
+- The current terms **forbid** the design (for example the caching or map clause): move
+  routing to ORS with a geocoder whose terms allow it.
+- Google's free tiers, billing or quotas change materially.
+- The check shows real times far from both providers: recalibrate `travel_time_scale` first.
