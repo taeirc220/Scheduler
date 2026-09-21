@@ -26,3 +26,8 @@ frontend/dist/
 .DS_Store
 Thumbs.db
 ~$*
+
+# Geocoding spike: cached API responses and per-address results (fixture addresses,
+# but the same code will later see real ones)
+.cache/
+spike_output/

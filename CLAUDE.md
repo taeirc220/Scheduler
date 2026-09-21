@@ -7,8 +7,11 @@ A web tool for a driving instructor. He uploads the weekly student-availability 
 ## Layout (create in M0, keep this section current)
 
 ```
-backend/scheduler/   Python 3.12, FastAPI, OR-Tools. Now: main.py, models.py, parser.py.
-                     geo, rules, solver, export are added in their milestones
+backend/scheduler/   Python 3.12, FastAPI, OR-Tools. Now: main.py, models.py, parser.py,
+                     geo.py (ORS client), geo_quality.py (result checks).
+                     rules, solver, export are added in their milestones
+scripts/             one-off tools, e.g. geocode_spike.py (M1 spike, needs ORS_API_KEY in .env)
+docs/                reports, e.g. the geocoding spike report
 frontend/            React + TypeScript (Vite), Hebrew RTL UI
 tests/               pytest; fixtures in tests/fixtures/
 .github/workflows/   CI: ruff + pytest, frontend lint + build

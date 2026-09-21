@@ -1,0 +1,133 @@
+"""Judging geocoding results against the M1 spike's acceptance rules (SPEC §9).
+
+Outcomes:
+- OK: address-level, confident, street and city verified, inside the service area.
+- FLAGGED: consistent with the request but weaker than OK (or not verifiable); the
+  instructor must check it. Never counted as silently correct.
+- WRONG: outside the area, wrong city or wrong street.
+- NO_RESULT: the geocoder returned nothing.
+
+A result is judged only on its top candidate. Thresholds are fixed here on purpose, before
+seeing real output, so they cannot be tuned to pass.
+"""
+
+import re
+from dataclasses import dataclass, field
+
+from scheduler.geo import GeoResult
+
+MIN_CONFIDENCE = 0.8
+# Coarse rectangle around Ramat Gan and Givatayim (with margin). City-name checks do the
+# fine work: Tel Aviv lies partly inside this box.
+AREA_LAT = (32.03, 32.12)
+AREA_LNG = (34.77, 34.86)
+CITIES = ("רמת גן", "גבעתיים")
+_GENERIC_SCHOOL_WORDS = {"תיכון", "תיכונית", "ישיבה", "אולפנת", "אולפנה", "בית", "ספר"}
+_MIN_TOKEN = 3
+
+_QUOTES = dict.fromkeys(map(ord, "\"'`׳״“”‘’"))
+_HEBREW = re.compile(r"[֐-׿]")
+_TRAILING_NUMBER = re.compile(r"\s*(\d+)\S*$")
+
+
+@dataclass
+class Verdict:
+    outcome: str
+    reasons: list[str] = field(default_factory=list)
+    street_and_city_correct: bool | None = None  # None = could not be verified
+
+
+def normalize(text: str) -> str:
+    text = text.translate(_QUOTES).lower()
+    text = re.sub(r"[\-־.,;:()\[\]/]", " ", text)
+    return " ".join(text.split())
+
+
+def split_address(text: str) -> tuple[str, str | None]:
+    """'רחוב מספר, עיר' -> ('רחוב מספר', 'עיר'); the city is None without a comma."""
+    street, _, city = text.rpartition(",")
+    if not street:
+        return text.strip(), None
+    return street.strip(), city.strip() or None
+
+
+def google_maps_link(lat: float, lng: float) -> str:
+    return f"https://www.google.com/maps/search/?api=1&query={lat},{lng}"
+
+
+def in_area(result: GeoResult) -> bool:
+    return AREA_LAT[0] <= result.lat <= AREA_LAT[1] and AREA_LNG[0] <= result.lng <= AREA_LNG[1]
+
+
+def _match(requested: str, value: str | None, label: str) -> bool | None:
+    """Does the result's field (or, failing that, its label) contain the requested text?
+
+    None means the result is not in Hebrew, so it cannot be compared with a Hebrew request.
+    """
+    wanted = normalize(requested)
+    source = value if value else label
+    if not source or not _HEBREW.search(source):
+        return None
+    found = normalize(source)
+    return bool(wanted and found and (wanted in found or found in wanted))
+
+
+def _verdict(reasons: list[str], comparable: bool) -> Verdict:
+    if not comparable:
+        reasons.append("NOT_COMPARABLE")
+    return Verdict("FLAGGED" if reasons else "OK", reasons,
+                   True if comparable else None)
+
+
+def classify_home(address: str, results: list[GeoResult]) -> Verdict:
+    if not results:
+        return Verdict("NO_RESULT", [], False)
+    top = results[0]
+    if not in_area(top):
+        return Verdict("WRONG", ["OUTSIDE_AREA"], False)
+
+    street_part, city = split_address(address)
+    number = _TRAILING_NUMBER.search(street_part)
+    street = _TRAILING_NUMBER.sub("", street_part)
+
+    street_match = _match(street, top.street, top.label)
+    city_match = _match(city, top.locality, top.label) if city else None
+    wrong = [reason for reason, matched in (("WRONG_CITY", city_match),
+                                            ("WRONG_STREET", street_match)) if matched is False]
+    if wrong:
+        return Verdict("WRONG", wrong, False)
+
+    reasons = []
+    if top.layer != "address":
+        reasons.append(f"LAYER_{top.layer}")
+    if top.match_type != "exact":
+        reasons.append(f"MATCH_{top.match_type or 'unknown'}")
+    if top.confidence is None or top.confidence < MIN_CONFIDENCE:
+        reasons.append("LOW_CONFIDENCE")
+    if number and top.housenumber and number.group(1) != top.housenumber:
+        reasons.append("HOUSENUMBER_MISMATCH")
+    return _verdict(reasons, comparable=street_match is True and city_match is True)
+
+
+def classify_school(text: str, results: list[GeoResult]) -> Verdict:
+    if not results:
+        return Verdict("NO_RESULT")
+    top = results[0]
+    if not in_area(top):
+        return Verdict("WRONG", ["OUTSIDE_AREA"])
+
+    normalized = normalize(text)
+    city = next((c for c in CITIES if normalize(c) in normalized), None)
+    if city and _match(city, top.locality, top.label) is False:
+        return Verdict("WRONG", ["WRONG_CITY"])
+
+    name = normalized.replace(normalize(city), " ") if city else normalized
+    tokens = [t for t in name.split() if t not in _GENERIC_SCHOOL_WORDS and len(t) >= _MIN_TOKEN]
+    reasons = []
+    if top.layer != "venue":
+        reasons.append(f"LAYER_{top.layer}")
+    if not tokens:
+        reasons.append("NO_DISTINCTIVE_NAME")
+    elif not any(t in normalize(f"{top.name or ''} {top.label}") for t in tokens):
+        reasons.append("NAME_NOT_FOUND")
+    return Verdict("FLAGGED" if reasons else "OK", reasons)

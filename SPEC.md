@@ -153,7 +153,10 @@ Default: one `STANDARD` request per student. The instructor changes count (0–3
 - Candidates: OpenRouteService (free tier) and Google Maps (free monthly quota). **M1 is a spike:** run both on the anonymised fixture's addresses and the schools, compare accuracy, and pick one. Report failures rather than guessing.
 - Drive times are typical free-flow times (no live traffic); `pickup_buffer_minutes` covers slack.
 - Cache lookups in memory for the session. Persist only non-personal places (mall, schools).
-- API keys live in environment variables, server-side only.
+- API keys live in environment variables, server-side only (`ORS_API_KEY`; a git-ignored `.env` for local use). The key goes only in the `Authorization` header, never in a URL, and is never printed or logged. Errors expose a category (and ORS's numeric error code), never URLs, headers or query text, so an address cannot leak through an error.
+- Stay inside the provider's daily quota: the client counts calls before making them and refuses past the cap (Standard plan: geocoding 1,000/day, matrix 500/day). A 429 is never retried.
+- Results are judged, not trusted (`geo_quality`): a home result is OK only if it is address-level, confidence ≥ 0.8, exact, inside the Ramat Gan/Givatayim area, and its street and city match the request. Anything weaker is FLAGGED for the instructor; a wrong street/city or a point outside the area is WRONG.
+- **Spike exception to the caching rule:** the M1 spike script caches API responses on disk in the git-ignored `.cache/` and writes per-address results to the git-ignored `spike_output/`, because the fixture is fake. The production provider defaults to no disk cache, and home addresses are still never persisted there.
 
 ## 10. Outputs
 
