@@ -24,6 +24,7 @@ import statistics
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
@@ -100,6 +101,50 @@ def compare_matrices(google: list[list[float | None]], ors: list[list[float | No
         "near_pairs": near, "disagree_share_near": (near_disagree / near) if near else None,
         "criteria": criteria, "close": all(criteria.values()),
     }
+
+
+def scale_diagnostics(google_s, ors_s, google_m, ors_m) -> dict:
+    """Is the difference noise or a uniform scale? Reported alongside the gate, never instead
+    of it: duration ratio, distance ratio, implied speeds and correlation."""
+    n = len(google_s)
+    pairs = [(i, j) for i in range(n) for j in range(n) if i != j
+             and google_s[i][j] and ors_s[i][j]]
+    if not pairs:
+        return {}
+    ratios = [google_s[i][j] / ors_s[i][j] for i, j in pairs]
+    have_distance = google_m is not None and ors_m is not None
+    speeds = distance_ratio = None
+    if have_distance:
+        usable = [(i, j) for i, j in pairs if google_m[i][j] and ors_m[i][j]]
+        if usable:
+            distance_ratio = round(statistics.median(google_m[i][j] / ors_m[i][j]
+                                                     for i, j in usable), 3)
+            speeds = {
+                "google": round(statistics.median(google_m[i][j] / 1000 / (google_s[i][j] / 3600)
+                                                  for i, j in usable), 1),
+                "ors": round(statistics.median(ors_m[i][j] / 1000 / (ors_s[i][j] / 3600)
+                                               for i, j in usable), 1)}
+    g_all, o_all = [google_s[i][j] for i, j in pairs], [ors_s[i][j] for i, j in pairs]
+    try:
+        correlation = round(statistics.correlation(g_all, o_all), 3)
+    except statistics.StatisticsError:  # constant input
+        correlation = None
+    return {
+        "duration_ratio": {"min": round(min(ratios), 3),
+                           "median": round(statistics.median(ratios), 3),
+                           "max": round(max(ratios), 3)},
+        "distance_ratio_median": distance_ratio, "speed_kmh_median": speeds,
+        "correlation": correlation,
+    }
+
+
+def failure_lines(homes: list[dict]) -> list[str]:
+    """One line per home that is not exact, with a Google Maps search link for its requested
+    address so the instructor can check whether the address exists at all."""
+    return [f"- {r['key']} ({r['outcome']}: {', '.join(r['reasons'])}). "
+            f"[Search the requested address](https://www.google.com/maps/search/?api=1&query="
+            f"{quote(r['text'], safe='')})"
+            for r in homes if r["outcome"] != "OK"]
 
 
 def pick_pairs(google: list[list[float | None]], ors: list[list[float | None]],
@@ -249,6 +294,8 @@ def main(argv=None, *, google: GoogleProvider | None = None, ors: OrsProvider | 
             raise SystemExit(f"Aborted in the matrix: {caught.category}"
                              f"{'/' + caught.api_status if caught.api_status else ''}") from None
         comparison = compare_matrices(g.durations_s, o.durations_s)
+        comparison["scale"] = scale_diagnostics(g.durations_s, o.durations_s,
+                                                g.distances_m, o.distances_m)
         pairs = pick_pairs(g.durations_s, o.durations_s, labels)
         matrix_info = {
             "points": len(points), "google_elapsed_seconds": round(g.elapsed_s, 2),
@@ -315,6 +362,9 @@ def _write_outputs(out_dir: Path, summary: dict, records: dict, labels: list[str
         lines.append(f"- {p['from']} to {p['to']} ({p['why']}): Google {p['google_min']} min, "
                      f"ORS {p['ors_min']} min. [Directions in Google Maps]({p['link']})")
     (out_dir / "pairs.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    failures = ["# Homes that are not exact (fixture data; this folder is git-ignored)", "",
+                *failure_lines(records["homes"])]
+    (out_dir / "non_exact_homes.md").write_text("\n".join(failures) + "\n", encoding="utf-8")
 
 
 def _print_report(summary: dict, records: dict, pairs: list[dict], out_dir: Path) -> None:

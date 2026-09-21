@@ -20,7 +20,8 @@ MIN_CONFIDENCE = 0.8
 # Google's precision names that mean "house-number level" (SPEC §9). A result is exact only if
 # it is one of these, not a partial match, and address-level with the requested house number.
 EXACT_GRANULARITIES = {"ROOFTOP", "RANGE_INTERPOLATED"}
-SCHOOL_TYPES = {"school", "primary_school", "secondary_school", "university"}
+SCHOOL_TYPES = {"school", "primary_school", "secondary_school", "university",
+                "educational_institution"}
 MALL_TYPES = {"shopping_mall"}
 # Coarse rectangle around Ramat Gan and Givatayim (with margin). City-name checks do the
 # fine work: Tel Aviv lies partly inside this box.
@@ -34,6 +35,8 @@ _MIN_TOKEN = 3
 
 _QUOTES = dict.fromkeys(map(ord, "\"'`׳״“”‘’"))
 _HEBREW = re.compile(r"[֐-׿]")
+_MATRES = re.compile("[יו]")  # letters that vary between full and defective Hebrew spelling
+_MIN_SKELETON = 3
 _TRAILING_NUMBER = re.compile(r"\s*(\d+)\S*$")
 
 
@@ -76,7 +79,19 @@ def _match(requested: str, value: str | None, label: str) -> bool | None:
     if not source or not _HEBREW.search(source):
         return None
     found = normalize(source)
-    return bool(wanted and found and (wanted in found or found in wanted))
+    if not (wanted and found):
+        return False
+    if wanted in found or found in wanted:
+        return True
+    # Full vs defective spelling (ויצמן / וייצמן): compare without י and ו, but only when
+    # enough letters remain that two different names cannot match by accident
+    plain_wanted, plain_found = _skeleton(wanted), _skeleton(found)
+    return (len(plain_wanted) >= _MIN_SKELETON and len(plain_found) >= _MIN_SKELETON
+            and (plain_wanted in plain_found or plain_found in plain_wanted))
+
+
+def _skeleton(text: str) -> str:
+    return _MATRES.sub("", text)
 
 
 def _city_match(city: str, locality: str | None, label: str) -> bool | None:
@@ -105,8 +120,8 @@ def _precision_reasons(result: GeoResult) -> list[str]:
     return reasons
 
 
-def _verdict(reasons: list[str], comparable: bool) -> Verdict:
-    if not comparable:
+def _verdict(reasons: list[str], comparable: bool, note_incomparable: bool = True) -> Verdict:
+    if not comparable and note_incomparable:
         reasons.append("NOT_COMPARABLE")
     return Verdict("FLAGGED" if reasons else "OK", reasons,
                    True if comparable else None)
@@ -123,7 +138,10 @@ def classify_home(address: str, results: list[GeoResult]) -> Verdict:
     number = _TRAILING_NUMBER.search(street_part)
     street = _TRAILING_NUMBER.sub("", street_part)
 
-    street_match = _match(street, top.street, top.label)
+    # A city-level result carries no street, so there is nothing to compare: it is flagged
+    # as city level, not called a wrong street
+    city_level = top.layer in ("locality", "other")
+    street_match = None if city_level else _match(street, top.street, top.label)
     city_match = _city_match(city, top.locality, top.label) if city else None
     wrong = [reason for reason, matched in (("WRONG_CITY", city_match),
                                             ("WRONG_STREET", street_match)) if matched is False]
@@ -146,7 +164,8 @@ def classify_home(address: str, results: list[GeoResult]) -> Verdict:
             reasons.append("LOW_CONFIDENCE")
     if number and top.housenumber and number.group(1) != top.housenumber:
         reasons.append("HOUSENUMBER_MISMATCH")
-    return _verdict(reasons, comparable=street_match is True and city_match is True)
+    return _verdict(reasons, comparable=street_match is True and city_match is True,
+                    note_incomparable=not city_level)
 
 
 def classify_school(text: str, results: list[GeoResult], *,
@@ -174,6 +193,7 @@ def classify_school(text: str, results: list[GeoResult], *,
         reasons.append(f"LAYER_{top.layer}")
     if not tokens:
         reasons.append("NO_DISTINCTIVE_NAME")
-    elif not any(t in normalize(f"{top.name or ''} {top.label}") for t in tokens):
+    elif not any(_skeleton(t) in _skeleton(normalize(f"{top.name or ''} {top.label}"))
+                 for t in tokens):
         reasons.append("NAME_NOT_FOUND")
     return Verdict("FLAGGED" if reasons else "OK", reasons)

@@ -311,3 +311,47 @@ def test_console_has_no_home_addresses_or_keys_and_details_go_to_the_output_fold
     assert "https://www.google.com/maps/dir/?api=1&origin=" in pairs
     assert 3 <= pairs.count("travelmode=driving") <= 5
     assert "https://www.google.com/maps/dir/" not in printed  # links stay in the ignored file
+
+
+# --- Scale diagnostics and the failures list ---------------------------------------------
+
+
+def test_scale_diagnostics_show_a_uniform_slowdown_as_a_ratio_not_as_noise():
+    n = 3
+    ors_s = [[0 if i == j else 100 * (i + j + 1) for j in range(n)] for i in range(n)]
+    google_s = [[2 * v for v in row] for row in ors_s]
+    dist = [[0 if i == j else 1000 * (i + j + 1) for j in range(n)] for i in range(n)]
+    stats = spike.scale_diagnostics(google_s, ors_s, dist, dist)
+    assert stats["duration_ratio"] == {"min": 2.0, "median": 2.0, "max": 2.0}
+    assert stats["distance_ratio_median"] == 1.0
+    assert stats["speed_kmh_median"] == {"google": 18.0, "ors": 36.0}
+    assert stats["correlation"] == pytest.approx(1.0)
+
+
+def test_scale_diagnostics_tolerate_missing_distances():
+    m = [[0, 300], [300, 0]]
+    stats = spike.scale_diagnostics(m, m, None, None)
+    assert stats["duration_ratio"]["median"] == 1.0
+    assert stats["distance_ratio_median"] is None and stats["speed_kmh_median"] is None
+
+
+def test_failures_list_names_every_home_that_is_not_exact_with_a_search_link():
+    records = [
+        {"key": "S001", "text": "ביאליק 42, רמת גן", "outcome": "OK", "reasons": []},
+        {"key": "S002", "text": "נגבה 31, רמת גן", "outcome": "WRONG", "reasons": ["WRONG_CITY"]},
+        {"key": "S003", "text": "פבין 10, רמת גן", "outcome": "FLAGGED",
+         "reasons": ["LAYER_locality"]},
+    ]
+    lines = spike.failure_lines(records)
+    assert len(lines) == 2
+    assert lines[0].startswith("- S002 (WRONG: WRONG_CITY)")
+    assert "https://www.google.com/maps/search/?api=1&query=" in lines[0]
+    assert "S001" not in " ".join(lines)
+
+
+def test_full_run_writes_scale_diagnostics_and_a_failures_file_to_the_output_folder(
+        tmp_path, capsys):
+    summary, _, printed = run(tmp_path, capsys)
+    assert summary["comparison"]["scale"]["duration_ratio"]["median"] == 1.0
+    assert (tmp_path / "out" / "non_exact_homes.md").exists()
+    assert "google.com/maps/search" not in printed.split("Schools and mall")[0]

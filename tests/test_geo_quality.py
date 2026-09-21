@@ -285,3 +285,58 @@ def test_google_geocoded_venue_must_also_be_exact_and_not_partial():
                             ({"partial_match": True}, "PARTIAL_MATCH")):
         verdict = school([venue(**{"granularity": "ROOFTOP", "partial_match": False, **changes})])
         assert verdict.outcome == "FLAGGED" and reason in verdict.reasons
+
+
+# --- Found in the Google run: Hebrew spelling variants and city-level results ------------
+
+
+@pytest.mark.parametrize(("asked", "returned"), [("ויצמן", "וייצמן"), ("שינקין", "שיינקין"),
+                                                 ("וייצמן", "ויצמן")])
+def test_plene_and_defective_spellings_of_the_same_street_match(asked, returned):
+    verdict = home([google(street=returned, label=f"{returned} 42, רמת גן, ישראל")],
+                   f"{asked} 42, רמת גן")
+    assert (verdict.outcome, verdict.street_and_city_correct) == ("OK", True)
+
+
+def test_a_different_street_at_interpolated_precision_is_still_wrong():
+    verdict = home([google(granularity="RANGE_INTERPOLATED", street="הלפיד",
+                           label="הלפיד 42, רמת גן, ישראל")], 'הלמי"ד 42, רמת גן')
+    assert (verdict.outcome, verdict.reasons) == ("WRONG", ["WRONG_STREET"])
+
+
+def test_spelling_tolerance_needs_a_few_letters_left_so_short_names_cannot_match_by_accident():
+    verdict = home([google(street="או", label="או 42, רמת גן")], "איי 42, רמת גן")
+    assert verdict.reasons == ["WRONG_STREET"]  # both shrink to one letter: not enough to match
+
+
+def test_a_city_level_result_with_no_street_is_flagged_not_wrong():
+    verdict = home([google(granularity="APPROXIMATE", layer="locality",
+                           types=("locality", "political"), street=None, housenumber=None,
+                           label="רמת גן, ישראל")])
+    assert verdict.outcome == "FLAGGED"
+    assert {"GRANULARITY_APPROXIMATE", "LAYER_locality"} <= set(verdict.reasons)
+    assert "WRONG_STREET" not in verdict.reasons and "NOT_COMPARABLE" not in verdict.reasons
+    assert verdict.street_and_city_correct is None  # the street was never verified
+
+
+def test_a_city_level_result_in_the_wrong_city_is_still_wrong():
+    verdict = home([google(granularity="APPROXIMATE", layer="locality", street=None,
+                           housenumber=None, locality="חולון", label="חולון, ישראל")])
+    assert (verdict.outcome, verdict.reasons) == ("WRONG", ["WRONG_CITY"])
+
+
+def test_school_name_spelling_variants_match():
+    place = venue(name='אולפנת הרוא"ה (עירוני דתי בנות)', locality=None,
+                  label="גולומב 6, רמת גן, ישראל", types=("school", "educational_institution"))
+    assert school([place], 'אולפנת הרא"ה, רמת גן', types=SCHOOL_TYPES).outcome == "OK"
+
+
+def test_a_different_school_name_is_still_not_found():
+    place = venue(name='בי"ס תיכון אלון רמת גן', locality=None, label="אלון 1, רמת גן, ישראל",
+                  types=("secondary_school",))
+    verdict = school([place], "תיכון חדש רמת גן", types=SCHOOL_TYPES)
+    assert "NAME_NOT_FOUND" in verdict.reasons
+
+
+def test_educational_institution_counts_as_a_school_type():
+    assert "educational_institution" in SCHOOL_TYPES
