@@ -22,6 +22,8 @@ MIN_CONFIDENCE = 0.8
 AREA_LAT = (32.03, 32.12)
 AREA_LNG = (34.77, 34.86)
 CITIES = ("רמת גן", "גבעתיים")
+# ORS names cities in Latin script; letters-only spellings accepted for each requested city
+_LATIN_CITY = {"רמת גן": {"ramatgan"}, "גבעתיים": {"givatayim", "givataim"}}
 _GENERIC_SCHOOL_WORDS = {"תיכון", "תיכונית", "ישיבה", "אולפנת", "אולפנה", "בית", "ספר"}
 _MIN_TOKEN = 3
 
@@ -72,6 +74,18 @@ def _match(requested: str, value: str | None, label: str) -> bool | None:
     return bool(wanted and found and (wanted in found or found in wanted))
 
 
+def _city_match(city: str, locality: str | None, label: str) -> bool | None:
+    """Like _match, but a Latin locality is compared with the city's known Latin spellings."""
+    matched = _match(city, locality, label)
+    if matched is not None or not locality:
+        return matched
+    expected = _LATIN_CITY.get(normalize(city))
+    letters = re.sub(r"[^a-z]", "", locality.lower())
+    if expected is None or not letters:
+        return None
+    return letters in expected
+
+
 def _verdict(reasons: list[str], comparable: bool) -> Verdict:
     if not comparable:
         reasons.append("NOT_COMPARABLE")
@@ -91,7 +105,7 @@ def classify_home(address: str, results: list[GeoResult]) -> Verdict:
     street = _TRAILING_NUMBER.sub("", street_part)
 
     street_match = _match(street, top.street, top.label)
-    city_match = _match(city, top.locality, top.label) if city else None
+    city_match = _city_match(city, top.locality, top.label) if city else None
     wrong = [reason for reason, matched in (("WRONG_CITY", city_match),
                                             ("WRONG_STREET", street_match)) if matched is False]
     if wrong:
@@ -118,7 +132,7 @@ def classify_school(text: str, results: list[GeoResult]) -> Verdict:
 
     normalized = normalize(text)
     city = next((c for c in CITIES if normalize(c) in normalized), None)
-    if city and _match(city, top.locality, top.label) is False:
+    if city and _city_match(city, top.locality, top.label) is False:
         return Verdict("WRONG", ["WRONG_CITY"])
 
     name = normalized.replace(normalize(city), " ") if city else normalized

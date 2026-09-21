@@ -275,3 +275,44 @@ def test_error_without_a_numeric_code_has_none():
     with pytest.raises(GeoError) as caught:
         provider(Recorder(reply)).geocode(ADDRESS)
     assert caught.value.api_code is None
+
+
+def test_area_rectangle_is_sent_as_boundary_rect_params_alongside_country():
+    recorder = Recorder(ok({"features": []}))
+    provider(recorder).geocode(ADDRESS, rect=(34.77, 32.03, 34.86, 32.12))
+    params = recorder.requests[0].url.params
+    assert (params["boundary.rect.min_lon"], params["boundary.rect.min_lat"],
+            params["boundary.rect.max_lon"], params["boundary.rect.max_lat"]) == (
+        "34.77", "32.03", "34.86", "32.12")
+    assert params["boundary.country"] == "IL"
+
+
+def test_rectangle_is_part_of_the_cache_key(tmp_path):
+    recorder = Recorder(ok({"features": []}))
+    ors = provider(recorder, tmp_path)
+    ors.geocode(ADDRESS)
+    ors.geocode(ADDRESS, rect=(34.77, 32.03, 34.86, 32.12))
+    assert len(recorder.requests) == 2
+
+
+def test_cache_only_kind_never_touches_the_network_or_the_quota(tmp_path):
+    recorder = Recorder(ok({"features": [feature()]}))
+    provider(recorder, tmp_path).geocode(ADDRESS)  # warm the cache
+    offline = provider(recorder, tmp_path, cache_only={"geocode"})
+    assert offline.geocode(ADDRESS)  # cache hit still works
+    with pytest.raises(GeoError) as caught:
+        offline.geocode("אחר, עיר")
+    assert caught.value.category == "NOT_CACHED"
+    assert len(recorder.requests) == 1
+    assert offline.quota.used("geocode") == 1
+
+
+def test_cache_only_geocoding_still_allows_matrix_calls(tmp_path):
+    recorder = Recorder(ok({"durations": [[0]], "sources": [{}]}))
+    provider(recorder, tmp_path, cache_only={"geocode"}).matrix([(32.0, 34.8)])
+    assert len(recorder.requests) == 1
+
+
+def test_default_geocode_cap_matches_what_ors_enforced_on_this_key():
+    from scheduler.geo import GEOCODE_DAILY_CAP
+    assert GEOCODE_DAILY_CAP == 100

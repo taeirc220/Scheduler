@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,8 +25,11 @@ import httpx
 
 BASE_URL = "https://api.openrouteservice.org"
 COUNTRY = "IL"
-GEOCODE_DAILY_CAP = 1000  # Standard plan
-MATRIX_DAILY_CAP = 500  # Standard plan
+# ORS answered 403 "Quota exceeded" on the 101st geocoding request of the day (2026-09-21), so
+# the cap follows what it enforced rather than the 1,000/day the Standard plan is said to
+# allow. The matrix cap is unverified (its rate-limit header said 50).
+GEOCODE_DAILY_CAP = 100
+MATRIX_DAILY_CAP = 50
 _RATE_HEADERS = {"limit": "x-ratelimit-limit", "remaining": "x-ratelimit-remaining",
                  "reset": "x-ratelimit-reset"}
 
@@ -115,7 +119,7 @@ class OrsProvider:
     def __init__(self, api_key: str, *, base_url: str = BASE_URL,
                  cache_dir: str | Path | None = None, client: httpx.Client | None = None,
                  min_interval: float = 0.7, geocode_cap: int = GEOCODE_DAILY_CAP,
-                 matrix_cap: int = MATRIX_DAILY_CAP):
+                 matrix_cap: int = MATRIX_DAILY_CAP, cache_only: Iterable[str] = ()):
         if not api_key:
             raise GeoError("NO_KEY")
         self._key = api_key
@@ -128,6 +132,7 @@ class OrsProvider:
             (self._cache_dir / "responses").mkdir(parents=True, exist_ok=True)
         self.quota = _Quota(self._cache_dir, {"geocode": geocode_cap, "matrix": matrix_cap})
         self.last_rate_limit: dict[str, int] = {}
+        self.cache_only = set(cache_only)  # kinds ("geocode", "matrix") that never use the network
 
     def __repr__(self) -> str:
         return "OrsProvider()"
@@ -138,8 +143,15 @@ class OrsProvider:
 
     # --- Public API ---------------------------------------------------------------------
 
-    def geocode(self, text: str) -> list[GeoResult]:
+    def geocode(self, text: str, *,
+                rect: tuple[float, float, float, float] | None = None) -> list[GeoResult]:
+        """Free-text search. `rect` = (min_lon, min_lat, max_lon, max_lat) limits results to
+        a service area on top of the country restriction."""
         params = {"text": text, "boundary.country": COUNTRY, "size": 3}
+        if rect:
+            params.update(zip(("boundary.rect.min_lon", "boundary.rect.min_lat",
+                               "boundary.rect.max_lon", "boundary.rect.max_lat"), rect,
+                              strict=True))
         return self._parse_features(self._call("geocode", "GET", "/geocode/search", params))
 
     def geocode_structured(self, address: str, locality: str) -> list[GeoResult]:
@@ -170,6 +182,8 @@ class OrsProvider:
             record = json.loads(cached.read_text(encoding="utf-8"))
             return record["body"], record["elapsed_s"]
 
+        if kind in self.cache_only:
+            raise GeoError("NOT_CACHED")
         self.quota.use(kind)
         wait = self._min_interval - (time.monotonic() - self._last_call)
         if wait > 0:

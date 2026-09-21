@@ -179,3 +179,26 @@ def test_school_that_is_only_an_address_is_flagged():
     verdict = school([venue(layer="address")])
     assert verdict.outcome == "FLAGGED"
     assert "LAYER_address" in verdict.reasons
+
+
+# --- Latin city names (ORS labels cities in Latin script) --------------------------------
+
+
+@pytest.mark.parametrize(("hebrew", "latin"), [("רמת גן", "Ramat Gan"),
+                                               ("גבעתיים", "Giv‘atayim"),
+                                               ("גבעתיים", "Givatayim")])
+def test_latin_spelling_of_the_requested_city_verifies_the_city(hebrew, latin):
+    verdict = home([result(locality=latin, label=f"42 ביאליק, {latin}, TA, Israel")],
+                   f"ביאליק 42, {hebrew}")
+    assert verdict.outcome == "OK"
+    assert verdict.street_and_city_correct is True
+
+
+def test_latin_name_of_a_different_city_is_a_wrong_city():
+    verdict = home([result(locality="Tel Aviv-Yafo", lat=32.0853, lng=34.7818)])
+    assert (verdict.outcome, verdict.reasons) == ("WRONG", ["WRONG_CITY"])
+
+
+def test_school_with_latin_city_is_checked_too():
+    assert school([venue(locality="Giv‘atayim")]).outcome == "OK"
+    assert school([venue(locality="Bnei Brak")]).reasons == ["WRONG_CITY"]

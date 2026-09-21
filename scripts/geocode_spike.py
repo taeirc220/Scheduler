@@ -1,14 +1,18 @@
 """M1 geocoding spike (SPEC §9): OpenRouteService on the anonymised fixture.
 
-Usage:  python scripts/geocode_spike.py [--dry-run] [--no-probe]
+Usage:  python scripts/geocode_spike.py [--dry-run] [--no-probe] [--cache-only-geocoding]
 
 Needs ORS_API_KEY in the environment or in a git-ignored .env at the repo root.
 
-What it does, all restricted to Israel and inside the Standard limits (geocoding 1,000/day,
-matrix 500/day; responses are cached in .cache/geo so re-runs cost nothing):
-  1. Geocodes every home address and school text, plus the mall, with both free-text and
-     structured search, and classifies each result (see scheduler.geo_quality).
+What it does, all restricted to Israel and inside the daily quota (observed on this key:
+about 100 geocoding and 50 matrix calls; responses are cached in .cache/geo, so re-runs
+cost nothing and a run stopped by the cap resumes where it left off):
+  1. Geocodes every home address and school text, plus the mall, in the two requested modes
+     (free-text, structured) and two diagnostic ones, and classifies each result (see
+     scheduler.geo_quality).
   2. Makes one matrix call (mall + geocoded homes) and one over-size probe.
+
+Flags: --dry-run, --no-probe, --cache-only-geocoding (never call the geocoder; matrix stays live).
 
 Console output contains totals and failure categories only. Per-address results, with a
 Google Maps link each, go to spike_output/ (git-ignored).
@@ -28,6 +32,8 @@ sys.path.insert(0, str(ROOT / "backend"))
 
 from scheduler.geo import GeoError, OrsProvider  # noqa: E402
 from scheduler.geo_quality import (  # noqa: E402
+    AREA_LAT,
+    AREA_LNG,
     CITIES,
     classify_home,
     classify_school,
@@ -39,7 +45,15 @@ from scheduler.parser import parse_workbook  # noqa: E402
 
 FIXTURE = ROOT / "tests" / "fixtures" / "sample_week_anonymized.xlsx"
 MALL_TEXT = "קניון איילון, רמת גן"
-MODES = ("free_text", "structured")
+MODES = ("free_text", "structured")  # the comparison that was asked for
+# Diagnostics added after the first run showed structured search falling back to "Israel"
+# (Hebrew city name) and free-text returning same-named streets in other cities.
+EXTRA_MODES = ("free_text_area", "structured_latin")
+HOME_MODES = MODES + EXTRA_MODES
+VENUE_MODES = (*MODES, "free_text_area")  # structured search takes addresses, not venue names
+LATIN_CITY = {"רמת גן": "Ramat Gan", "גבעתיים": "Giv‘atayim"}
+# min_lon, min_lat, max_lon, max_lat
+AREA_RECT = (AREA_LNG[0], AREA_LAT[0], AREA_LNG[1], AREA_LAT[1])
 ABORT = {"QUOTA_LOCAL", "RATE_LIMIT", "AUTH", "NO_KEY"}  # never push on after these
 HOME_PASS = 23  # of 25: street and city correct
 SCHOOL_PASS = 7  # of 9
@@ -70,11 +84,13 @@ def lookup(provider: OrsProvider, mode: str, text: str, *, structured: tuple[str
     started = time.monotonic()
     results = error = None
     try:
-        if mode == "structured":
+        if mode.startswith("structured"):
             if structured is None:
                 error = "NO_CITY"
             else:
                 results = provider.geocode_structured(*structured)
+        elif mode == "free_text_area":
+            results = provider.geocode(text, rect=AREA_RECT)
         else:
             results = provider.geocode(text)
     except GeoError as caught:
@@ -123,13 +139,45 @@ def summarize(records: list[dict]) -> dict:
 
 
 def best_mode(summaries: dict, metric) -> str:
-    """Declared before running: most verified, then fewest flagged, then free-text."""
-    return max(MODES, key=lambda m: (metric(summaries[m]), -summaries[m]["outcomes"]["FLAGGED"],
-                                     m == "free_text"))
+    """Most verified results, then most usable ones (OK + FLAGGED), then fewest flagged, then
+    the first listed. The usable-count step matters: an earlier rule that went straight to
+    "fewest flagged" rewarded a mode for returning only WRONG results."""
+    def rank(mode: str):
+        outcomes = summaries[mode]["outcomes"]
+        return (metric(summaries[mode]), outcomes["OK"] + outcomes["FLAGGED"],
+                -outcomes["FLAGGED"])
+    return max(summaries, key=rank)  # max keeps the first of equal candidates
 
 
-def matrix_report(provider: OrsProvider, points: list[tuple[float, float]], probe: bool) -> dict:
-    report: dict = {"points": len(points), "pairs": len(points) ** 2}
+def matrix_points(records: dict, best_home: str, mall: tuple[float, float] | None,
+                  best_school: str) -> tuple[list[tuple[float, float]], dict]:
+    """The mall plus every home located to a street or address inside the area. Only if that
+    leaves fewer than two points are OK school venues added, so the call can still be made."""
+    if mall is None:
+        return [], {"mall": 0, "homes": 0, "schools": 0}
+    homes: list[tuple[float, float]] = []
+    for row in records["homes"][best_home]:
+        point = _top(row)
+        if (point and row["outcome"] in ("OK", "FLAGGED")
+                and row["top"]["layer"] in ("address", "street")
+                and point not in homes and point != mall):
+            homes.append(point)
+    schools: list[tuple[float, float]] = []
+    if len(homes) + 1 < 2:
+        for row in records["schools"][best_school]:
+            point = _top(row)
+            if row["outcome"] == "OK" and point and point != mall and point not in schools:
+                schools.append(point)
+    composition = {"mall": 1, "homes": len(homes), "schools": len(schools)}
+    return [mall, *homes, *schools], composition
+
+
+def matrix_report(provider: OrsProvider, points: list[tuple[float, float]], probe: bool,
+                  composition: dict) -> dict:
+    report: dict = {"points": len(points), "pairs": len(points) ** 2,
+                    "composition": composition}
+    if len(points) < 2:
+        return {**report, "error": "TOO_FEW_POINTS"}
     before_used = provider.quota.used("matrix")
     try:
         matrix = provider.matrix(points)
@@ -187,14 +235,18 @@ def main(argv=None, *, provider: OrsProvider | None = None, fixture: Path = FIXT
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="show the plan; no API calls")
     parser.add_argument("--no-probe", action="store_true", help="skip the over-size matrix probe")
+    parser.add_argument("--cache-only-geocoding", action="store_true",
+                        help="geocode from the cache only (matrix stays live); missing entries "
+                             "are reported as NOT_CACHED")
     args = parser.parse_args(argv)
     out_dir = out_dir or ROOT / "spike_output"
 
     homes, schools, needed = collect(fixture)
-    planned = (len(homes) + len(schools) + 1) * 2
-    print(f"Plan: {len(homes)} homes, {len(schools)} school texts "
-          f"({len(needed)} used in a window), 1 mall, 2 modes -> up to {planned} geocode calls "
-          f"and {1 if args.no_probe else 2} matrix calls (cache hits are free).")
+    planned = len(homes) * len(HOME_MODES) + (len(schools) + 1) * len(VENUE_MODES)
+    print(f"Plan: {len(homes)} homes x {len(HOME_MODES)} modes, {len(schools)} school texts "
+          f"({len(needed)} used in a window) and 1 mall x {len(VENUE_MODES)} modes -> up to "
+          f"{planned} geocode calls and {1 if args.no_probe else 2} matrix calls "
+          f"(cache hits are free).")
     if args.dry_run:
         return {"planned_geocode_calls": planned}
 
@@ -205,16 +257,18 @@ def main(argv=None, *, provider: OrsProvider | None = None, fixture: Path = FIXT
             provider = OrsProvider.from_env(cache_dir=ROOT / ".cache" / "geo")
         except GeoError as caught:
             raise SystemExit(f"Cannot start: {caught.category}. Set ORS_API_KEY in .env") from None
-    if provider.quota.used("geocode") + planned > 1000:
-        raise SystemExit("Not enough geocoding quota left today for the full plan")
+    if args.cache_only_geocoding:
+        provider.cache_only.add("geocode")
 
     records: dict[str, dict[str, list[dict]]] = {"homes": {}, "schools": {}, "mall": {}}
     try:
-        for mode in MODES:
+        for mode in HOME_MODES:
+            latin = mode == "structured_latin"
             records["homes"][mode] = [
                 record(sid, text, mode, lambda r, t=text: classify_home(t, r),
-                       lookup(provider, mode, text, structured=_structured_home(text)))
+                       lookup(provider, mode, text, structured=_structured_home(text, latin)))
                 for sid, text in homes]
+        for mode in VENUE_MODES:
             records["schools"][mode] = [
                 record(text, text, mode, lambda r, t=text: classify_school(t, r),
                        lookup(provider, mode, text, structured=_structured_school(text)))
@@ -225,31 +279,32 @@ def main(argv=None, *, provider: OrsProvider | None = None, fixture: Path = FIXT
     except GeoError as caught:
         raise SystemExit(f"Aborted: {caught.category}; re-running resumes from the cache") from None
 
-    for row in records["schools"][MODES[0]] + records["schools"][MODES[1]]:
-        row["used_in_window"] = row["text"] in needed
+    for rows in records["schools"].values():
+        for row in rows:
+            row["used_in_window"] = row["text"] in needed
 
-    home_sum = {m: summarize(records["homes"][m]) for m in MODES}
-    school_sum = {m: summarize(records["schools"][m]) for m in MODES}
+    home_sum = {m: summarize(records["homes"][m]) for m in HOME_MODES}
+    school_sum = {m: summarize(records["schools"][m]) for m in VENUE_MODES}
     best_home = best_mode(home_sum, lambda s: s["street_city_verified"])
     best_school = best_mode(school_sum, lambda s: s["outcomes"]["OK"])
 
-    mall_top = _top(records["mall"][best_school][0]) or _top(records["mall"][MODES[0]][0])
-    points, mall_missing = [], mall_top is None
-    if not mall_missing:
-        points.append(mall_top)
-        points += [p for r in records["homes"][best_home]
-                   if r["outcome"] in ("OK", "FLAGGED") and (p := _top(r))]
-    matrix = ({"error": "MALL_UNRESOLVED"} if mall_missing
-              else matrix_report(provider, points, probe=not args.no_probe))
+    mall_rows = [records["mall"][m][0] for m in (best_school, *VENUE_MODES)]
+    mall_top = next((_top(r) for r in mall_rows if r["outcome"] in ("OK", "FLAGGED")), None)
+    points, composition = matrix_points(records, best_home, mall_top, best_school)
+    matrix = ({"error": "MALL_UNRESOLVED"} if mall_top is None
+              else matrix_report(provider, points, not args.no_probe, composition))
 
     summary = {
+        "extra_modes": list(EXTRA_MODES),
         "homes": home_sum, "best_home_mode": best_home,
-        "homes_pass": home_sum[best_home]["street_city_verified"] >= HOME_PASS,
+        "homes_pass_by_mode": {m: s["street_city_verified"] >= HOME_PASS
+                               for m, s in home_sum.items()},
         "schools": school_sum, "best_school_mode": best_school,
-        "schools_pass": school_sum[best_school]["outcomes"]["OK"] >= SCHOOL_PASS,
+        "schools_pass_by_mode": {m: s["outcomes"]["OK"] >= SCHOOL_PASS
+                                 for m, s in school_sum.items()},
         "schools_used_in_a_window": len(needed),
         "mall": {m: (records["mall"][m][0]["outcome"], records["mall"][m][0]["reasons"])
-                 for m in MODES},
+                 for m in VENUE_MODES},
         "matrix": matrix,
         "quota_used_today": {"geocode": provider.quota.used("geocode"),
                              "matrix": provider.quota.used("matrix")},
@@ -262,7 +317,7 @@ def main(argv=None, *, provider: OrsProvider | None = None, fixture: Path = FIXT
         encoding="utf-8")
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    print("\nSchools and mall (best school mode; spot-check each link):")
+    print(f"\nSchools and mall (mode {best_school}; spot-check each link):")
     for row in records["schools"][best_school] + records["mall"][best_school]:
         top = row["top"] or {}
         print(f"- {row['text']} | {row['outcome']} {','.join(row['reasons'])} | "
@@ -271,9 +326,11 @@ def main(argv=None, *, provider: OrsProvider | None = None, fixture: Path = FIXT
     return summary
 
 
-def _structured_home(text: str) -> tuple[str, str] | None:
+def _structured_home(text: str, latin: bool = False) -> tuple[str, str] | None:
     street, city = split_address(text)
-    return (street, city) if city else None
+    if not city:
+        return None
+    return (street, LATIN_CITY.get(city, city) if latin else city)
 
 
 def _structured_school(text: str) -> tuple[str, str] | None:
