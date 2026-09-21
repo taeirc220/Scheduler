@@ -69,6 +69,17 @@ Read the **first sheet**, whatever its name. Find columns **by header text, not 
 
 **Validation errors and warnings:** unknown tag; end ≤ start; unparseable text remaining in a cell; duplicate or missing student ID; student with no windows (warning, listed as "no availability"); missing or ungeocodable address (warning if the student has HOME options); unresolved school (warning if the student has SCHOOL options).
 
+**Parser behaviour (decided in M1).**
+
+- *Structure:* the header row is the first non-empty row. Headers match after trimming, collapsing whitespace, and removing invisible direction marks and non-breaking spaces. A missing required column (`MISSING_COLUMN`), an empty sheet (`EMPTY_SHEET`) or an unreadable file (`FILE_UNREADABLE`) is an error and yields no students. A duplicate header uses the first column and warns (`DUPLICATE_COLUMN`). Fully blank rows are skipped.
+- *Bad content is dropped, not fatal:* only the offending window or tag is removed and reported; the rest of the row and file are kept. Errors block solving in the UI; warnings do not.
+- *Cell tolerance:* windows may be separated by any whitespace or line break (`\n`, `\r\n`, `\r`); an en/em dash is accepted for `-`; invisible direction marks are ignored; the tag list is split on commas and each tag must match `בית`, `קניון איילון` or `בית הספר` exactly (never by substring); repeated tags in one window are collapsed.
+- *Clock times:* minutes 00–59, hours 00–24, and `24:00` only as an end time; otherwise `BAD_TIME`. End not after start is `END_BEFORE_START`. Unknown tag: `UNKNOWN_TAG` (that tag only). No tags: `EMPTY_TAG`. Leftover text or a non-text cell: `UNPARSEABLE_TEXT`.
+- *IDs:* trimmed, case-sensitive; numeric cells become plain text (`1001.0` → `1001`). A missing ID (`MISSING_ID`) excludes the row; every row of a duplicated ID is excluded (`DUPLICATE_ID`).
+- *Counts:* "windows" and "options" (25 / 74 / 84 on the fixture) are raw counts as parsed, before merging. Merging (above) is a separate step used by the solver (`Student.options`); it changes nothing on the fixture.
+- *Warnings from the parser:* `NO_AVAILABILITY`, `MISSING_ADDRESS` (has HOME options, no address), `MISSING_SCHOOL` (has SCHOOL options, no school text). An *ungeocodable* address and an *unresolved* school need the geocoder and the Places list, so they are raised later, not by the parser.
+- *Privacy:* issues carry only row, column and student ID, plus a short code detail. Never names, contact details, addresses or the text of unparseable cells.
+
 The export has **no calendar dates**, only weekdays. The instructor picks the week's Sunday in the tool (default: the next Sunday).
 
 **Reference fixture:** `tests/fixtures/sample_week_anonymized.xlsx` parses to exactly 25 students, 74 windows, 84 window-location options. This is a required parser test.

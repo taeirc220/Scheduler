@@ -7,8 +7,8 @@ A web tool for a driving instructor. He uploads the weekly student-availability 
 ## Layout (create in M0, keep this section current)
 
 ```
-backend/scheduler/   Python 3.12, FastAPI, OR-Tools (currently only main.py; parser, geo,
-                     rules, solver, export are added in their milestones)
+backend/scheduler/   Python 3.12, FastAPI, OR-Tools. Now: main.py, models.py, parser.py.
+                     geo, rules, solver, export are added in their milestones
 frontend/            React + TypeScript (Vite), Hebrew RTL UI
 tests/               pytest; fixtures in tests/fixtures/
 .github/workflows/   CI: ruff + pytest, frontend lint + build
