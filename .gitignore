@@ -1,0 +1,28 @@
+# Secrets and real data: never commit
+.env
+.env.*
+!.env.example
+*.xlsx
+!tests/fixtures/sample_week_anonymized.xlsx
+data/
+uploads/
+*.project.json
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Frontend
+node_modules/
+frontend/dist/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+~$*
