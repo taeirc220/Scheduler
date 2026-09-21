@@ -7,13 +7,23 @@ A web tool for a driving instructor. He uploads the weekly student-availability 
 ## Layout (create in M0, keep this section current)
 
 ```
-backend/     Python 3.12, FastAPI, OR-Tools: parser, geo, rules, solver, export
-frontend/    React + TypeScript (Vite), Hebrew RTL UI
-tests/       pytest; fixtures in tests/fixtures/
-SPEC.md      requirements and milestones
+backend/scheduler/   Python 3.12, FastAPI, OR-Tools (currently only main.py; parser, geo,
+                     rules, solver, export are added in their milestones)
+frontend/            React + TypeScript (Vite), Hebrew RTL UI
+tests/               pytest; fixtures in tests/fixtures/
+.github/workflows/   CI: ruff + pytest, frontend lint + build
+pyproject.toml       Python deps and ruff/pytest config (repo root)
+SPEC.md              requirements and milestones
 ```
 
-Commands (record the real ones here once M0 exists): `make dev`, `make test`, `make lint`.
+Commands (Windows: `.\tasks.ps1 <task>`, same targets as the Makefile; use `make <task>` on Linux/macOS/CI):
+
+- `install`: create `.venv` (Python 3.12), install backend and frontend dependencies
+- `dev`: backend on :8000 and Vite on :5173 (open `http://localhost:5173`; Vite listens on `::1`, so `127.0.0.1:5173` does not connect)
+- `test`: pytest
+- `lint`: ruff, oxlint, and a frontend type-check/build
+
+Local setup notes: Node 24 LTS and Python 3.12 are required. pytest's cache is disabled because OneDrive locks `.pytest_cache`.
 
 ## Hard rules
 
