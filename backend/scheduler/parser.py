@@ -99,7 +99,8 @@ def parse_workbook(source: str | PathLike | bytes | BinaryIO) -> ParseResult:
             continue
         key = _header_key(value)
         if key in columns and key in KNOWN_HEADERS:
-            issues.append(Issue(Severity.WARNING, "DUPLICATE_COLUMN", header_row[0], key))
+            issues.append(Issue(Severity.WARNING, "DUPLICATE_COLUMN", header_row[0], key,
+                                dropped="column"))
         else:
             columns.setdefault(key, index)
 
@@ -116,7 +117,7 @@ def parse_workbook(source: str | PathLike | bytes | BinaryIO) -> ParseResult:
     for number, row in data_rows:
         student_id = _student_id(cell(row, COL_ID))
         if student_id is None:
-            issues.append(Issue(Severity.ERROR, "MISSING_ID", number, COL_ID))
+            issues.append(Issue(Severity.ERROR, "MISSING_ID", number, COL_ID, dropped="student"))
         else:
             keyed.append((number, student_id, row))
 
@@ -128,7 +129,8 @@ def parse_workbook(source: str | PathLike | bytes | BinaryIO) -> ParseResult:
     students: list[Student] = []
     for number, student_id, row in keyed:
         if student_id in duplicates:
-            issues.append(Issue(Severity.ERROR, "DUPLICATE_ID", number, COL_ID, student_id))
+            issues.append(Issue(Severity.ERROR, "DUPLICATE_ID", number, COL_ID, student_id,
+                                dropped="student"))
             continue
         students.append(_parse_student(number, student_id, row, cell, issues))
     return ParseResult(students, issues)
@@ -165,39 +167,43 @@ def _parse_availability(value, day, header, number, student_id, issues) -> list[
     if value is None:
         return []
 
-    def problem(code: str, detail: str = "") -> None:
-        issues.append(Issue(Severity.ERROR, code, number, header, student_id, detail))
+    def problem(code: str, detail: str = "", dropped: str | None = None) -> None:
+        issues.append(Issue(Severity.ERROR, code, number, header, student_id, detail, dropped))
 
     if not isinstance(value, str):
-        problem("UNPARSEABLE_TEXT", "not a text cell")
+        problem("UNPARSEABLE_TEXT", "not a text cell", "text")
         return []
 
     text = _clean(value)
     if _WINDOW.sub(" ", text).strip():
         # Report only that something was left over, never the text itself
-        problem("UNPARSEABLE_TEXT", "text outside the HH:MM-HH:MM (place) format")
+        problem("UNPARSEABLE_TEXT", "text outside the HH:MM-HH:MM (place) format", "text")
 
     windows: list[Window] = []
     for match in _WINDOW.finditer(text):
         start = _clock(match[1], match[2])
         end = _clock(match[3], match[4])
         if start is None or end is None:
-            problem("BAD_TIME")
+            problem("BAD_TIME", dropped="window")
             continue
         if end <= start:
-            problem("END_BEFORE_START")
+            problem("END_BEFORE_START", dropped="window")
             continue
 
         places: list[Place] = []
+        unknown: list[str] = []
         raw_tags = [" ".join(tag.split()) for tag in match[5].split(",")]
         for tag in filter(None, raw_tags):
             place = TAGS.get(tag)
             if place is None:
-                problem("UNKNOWN_TAG", tag[:_MAX_TAG_ECHO])
+                unknown.append(tag[:_MAX_TAG_ECHO])
             elif place not in places:
                 places.append(place)
         if not any(raw_tags):
-            problem("EMPTY_TAG")
+            problem("EMPTY_TAG", dropped="window")
+        # An unknown tag costs only that tag, unless it was the window's last option
+        for tag in unknown:
+            problem("UNKNOWN_TAG", tag, "tag" if places else "window")
         if places:
             windows.append(Window(day, start, end, tuple(places)))
     return windows

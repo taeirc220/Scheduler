@@ -14,7 +14,7 @@ Out of scope for v1: sending schedules to students ("publish"), any direct conne
 One user: the instructor (Hebrew speaker, non-technical). One car, one instructor.
 
 1. Uploads the weekly `.xlsx`.
-2. **Validation screen:** sees parsing problems, missing/failed addresses, unknown schools. Fixes what he can in place.
+2. **Validation screen:** sees parsing problems, missing/failed addresses, unknown schools, and the full list of everything the parser dropped or excluded (§4). Fixes what he can in place. **Solve stays blocked until he acknowledges that list.**
 3. **Requests screen:** for each student, sets how many lessons (default 1) and their type. Free-text requests are shown next to each student; the tool may pre-fill a suggestion but never applies it silently.
 4. Picks the week start date (Sunday), reviews settings, presses **Solve**.
 5. **Review screen:** weekly calendar plus a list of unscheduled requests with reasons. Manual edits are checked live against the rules. He can lock lessons and re-solve the rest.
@@ -73,6 +73,7 @@ Read the **first sheet**, whatever its name. Find columns **by header text, not 
 
 - *Structure:* the header row is the first non-empty row. Headers match after trimming, collapsing whitespace, and removing invisible direction marks and non-breaking spaces. A missing required column (`MISSING_COLUMN`), an empty sheet (`EMPTY_SHEET`) or an unreadable file (`FILE_UNREADABLE`) is an error and yields no students. A duplicate header uses the first column and warns (`DUPLICATE_COLUMN`). Fully blank rows are skipped.
 - *Bad content is dropped, not fatal:* only the offending window or tag is removed and reported; the rest of the row and file are kept. Errors block solving in the UI; warnings do not.
+- *No silent drops (rule):* every item the parser drops or excludes (a student row, a window, a tag, unparseable text, an ignored duplicate column) must be listed on the validation screen, and **Solve stays blocked until the instructor acknowledges that list**. No student may be excluded silently. Each such issue carries a `dropped` kind (`student`, `window`, `tag`, `text`, `column`) so the UI can build the list; the parser tests assert that every input row is either kept or named by an issue. File-level failures (`FILE_UNREADABLE`, `EMPTY_SHEET`, `MISSING_COLUMN`) drop the whole file and are reported as such.
 - *Cell tolerance:* windows may be separated by any whitespace or line break (`\n`, `\r\n`, `\r`); an en/em dash is accepted for `-`; invisible direction marks are ignored; the tag list is split on commas and each tag must match `בית`, `קניון איילון` or `בית הספר` exactly (never by substring); repeated tags in one window are collapsed.
 - *Clock times:* minutes 00–59, hours 00–24, and `24:00` only as an end time; otherwise `BAD_TIME`. End not after start is `END_BEFORE_START`. Unknown tag: `UNKNOWN_TAG` (that tag only). No tags: `EMPTY_TAG`. Leftover text or a non-text cell: `UNPARSEABLE_TEXT`.
 - *IDs:* trimmed, case-sensitive; numeric cells become plain text (`1001.0` → `1001`). A missing ID (`MISSING_ID`) excludes the row; every row of a duplicated ID is excluded (`DUPLICATE_ID`).
@@ -143,6 +144,7 @@ Default: one `STANDARD` request per student. The instructor changes count (0–3
 - Transfers over the limit are highlighted; violations of hard rules block the edit with a plain Hebrew explanation.
 - Edits: move, change type, swap student, delete, add a lesson from the unscheduled list, lock/unlock.
 - Each student's special-requests text is visible in their lesson card and in the requests screen.
+- The acknowledged list of dropped or excluded items (§4) stays reachable from the review screen, and excluded students are shown next to the unscheduled requests, so nobody disappears from the schedule without a visible reason.
 - Save/restore the working state as a downloadable project file (`.json`) so the instructor can continue later without server-side storage.
 
 ## 9. Geocoding and routing

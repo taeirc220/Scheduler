@@ -78,7 +78,12 @@ class Student:
 
 @dataclass(frozen=True)
 class Issue:
-    """A validation problem. Carries location only, never personal details (CLAUDE.md)."""
+    """A validation problem. Carries location only, never personal details (CLAUDE.md).
+
+    `dropped` names what the parser removed because of this issue: "student", "window",
+    "tag", "text" or "column". The UI lists every such item and blocks Solve until the
+    instructor acknowledges them (SPEC §4).
+    """
 
     severity: Severity
     code: str
@@ -86,6 +91,7 @@ class Issue:
     column: str | None = None
     student_id: str | None = None
     detail: str = ""
+    dropped: str | None = None
 
 
 @dataclass

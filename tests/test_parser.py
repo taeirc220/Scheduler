@@ -417,3 +417,69 @@ def test_issues_never_contain_personal_details():
     for secret in ("Secret Name", "Other Secret", "secret@mail.test", "other@mail.test",
                    "054-9999999", "רחוב סודי", "LEFTOVER-TEXT"):
         assert secret not in text
+
+
+# --- No silent drops (SPEC §4) ----------------------------------------------------------
+
+
+def dropped(result):
+    return [(i.code, i.dropped) for i in result.issues if i.dropped]
+
+
+def test_dropped_kind_is_set_for_every_dropping_issue():
+    rows = [
+        student_row("S1", "10:00-08:00 (בית)"),
+        student_row("S2", "08:00-10:00 (חניון)"),
+        student_row("S3", "08:00-10:00 (בית, חניון)"),
+        student_row("S4", "08:00-10:00 ()"),
+        student_row("S5", "25:00-26:00 (בית)"),
+        student_row("S6", "08:00-10:00 (בית) leftover"),
+        student_row("S7", sunday=42),
+        student_row(None),
+        student_row("S8"),
+        student_row("S8"),
+    ]
+    result = parse(rows)
+    assert sorted(dropped(result)) == sorted([
+        ("END_BEFORE_START", "window"),
+        ("UNKNOWN_TAG", "window"),  # the only tag was unknown, so the whole window is lost
+        ("UNKNOWN_TAG", "tag"),  # other tags survive
+        ("EMPTY_TAG", "window"),
+        ("BAD_TIME", "window"),
+        ("UNPARSEABLE_TEXT", "text"),
+        ("UNPARSEABLE_TEXT", "text"),
+        ("MISSING_ID", "student"),
+        ("DUPLICATE_ID", "student"),
+        ("DUPLICATE_ID", "student"),
+    ])
+
+
+def test_duplicate_column_is_reported_as_a_dropped_column():
+    header = [*DEFAULT_HEADER, "מזהה תלמיד"]
+    result = parse([[*student_row("S1"), "OTHER"]], header=header)
+    assert dropped(result) == [("DUPLICATE_COLUMN", "column")]
+
+
+def test_warnings_that_drop_nothing_have_no_dropped_kind():
+    result = parse([student_row("S1")])
+    assert result.warnings and dropped(result) == []
+
+
+def test_every_input_row_is_kept_or_named_by_an_issue():
+    rows = [
+        student_row("S1", "08:00-10:00 (בית)"),
+        student_row(None, "08:00-10:00 (בית)"),
+        student_row("S2"),
+        student_row("S2"),
+        student_row("S3", "garbage"),
+        student_row("S4"),
+    ]
+    result = parse(rows)
+    kept = {s.row for s in result.students}
+    excluded = {i.row for i in result.issues if i.dropped == "student"}
+    assert kept | excluded == set(range(2, 2 + len(rows)))
+    assert kept.isdisjoint(excluded)
+
+
+def test_the_fixture_drops_nothing():
+    assert dropped(parse_workbook(FIXTURE)) == []
