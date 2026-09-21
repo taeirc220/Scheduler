@@ -1,0 +1,193 @@
+# Driving Lesson Scheduler — Specification (v0.1)
+
+Status: draft. Items marked **[A#]** are assumptions to confirm (see §13). Everything else was decided with the product owner.
+
+## 1. Purpose and scope
+
+A driving instructor's students submit weekly availability on an existing website (built on Base44, **not modified or connected by this project**). Each week the instructor exports an Excel file. This tool takes that file and produces the best possible lesson schedule for the coming week: as many lessons as possible, with realistic driving between lessons. The instructor reviews and edits the result, then exports it.
+
+In scope for v1: upload → validate → set requests → solve → review/edit → export.
+Out of scope for v1: sending schedules to students ("publish"), any direct connection to the website, multiple instructors or cars, live traffic. See §12.
+
+## 2. Users and workflow
+
+One user: the instructor (Hebrew speaker, non-technical). One car, one instructor.
+
+1. Uploads the weekly `.xlsx`.
+2. **Validation screen:** sees parsing problems, missing/failed addresses, unknown schools. Fixes what he can in place.
+3. **Requests screen:** for each student, sets how many lessons (default 1) and their type. Free-text requests are shown next to each student; the tool may pre-fill a suggestion but never applies it silently.
+4. Picks the week start date (Sunday), reviews settings, presses **Solve**.
+5. **Review screen:** weekly calendar plus a list of unscheduled requests with reasons. Manual edits are checked live against the rules. He can lock lessons and re-solve the rest.
+6. Exports (Excel + printable view).
+
+The uploaded file is the single source of truth. There is no permanent student list inside the tool: the roster changes every week.
+
+## 3. Domain rules
+
+### 3.1 Lesson types
+
+One lesson unit = 40 minutes.
+
+| Type | Hebrew label | Duration | Route |
+|---|---|---|---|
+| `STANDARD` ("1.5 lesson") | שיעור וחצי | 60 min | Drop-off = pickup place (home → home) **[A1]** |
+| `DOUBLE` | שיעור כפול | 80 min | Pickup at home or mall; drop-off at the *opposite* one (home → mall, or mall → home) **[A2]** |
+
+Durations are settings, not constants.
+
+### 3.2 Places
+
+- `HOME`: the student's home (from the export's home-address column).
+- `MALL`: קניון איילון, a single fixed place from the Places list.
+- `SCHOOL`: from the student's school text, resolved through the Places list (§5.2). Used only when a student offers a school window. School windows apply to `STANDARD` lessons only (school → school) **[A1]**.
+
+### 3.3 Terminology used by the export
+
+Location tags in availability cells: `בית` = HOME, `קניון איילון` = MALL, `בית הספר` = SCHOOL. A window can carry several tags, e.g. `07:00-17:15 (בית, קניון איילון)`, meaning "pickup at either place". Each (window, tag) pair is an independent **option**.
+
+## 4. Input contract (Excel)
+
+Read the **first sheet**, whatever its name. Find columns **by header text, not position**. Ignore unknown columns.
+
+| Header | Required | Notes |
+|---|---|---|
+| `שם התלמיד` | yes | Display only; never used as a key |
+| `יום ראשון` … `יום שישי` | yes | Six day columns; empty cell = unavailable. Monday is a normal day |
+| `מזהה תלמיד` | yes | Stable unique key. If missing/duplicate → validation error |
+| `בקשות מיוחדות` | no | Free text, shown to the instructor |
+| `אימייל` | no | Needed only for future publishing |
+| `טלפון` | no | Needed only for future publishing |
+| `כתובת בית` | no | Format `רחוב מספר, עיר`. Without it, the student's HOME options are unusable |
+| `בית ספר` | no | Free text, e.g. `תיכון קלעי, גבעתיים`; inconsistent spelling is expected |
+
+**Availability cell format.** Zero or more windows separated by a line break or whitespace. Each window is `HH:MM-HH:MM (tag[, tag])`. Suggested pattern:
+`(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*\(([^)]*)\)`.
+
+**Window meaning (decided):** the **entire lesson** (start to end, including its drop-off) must fall inside a window that lists the lesson's pickup place. A 60-minute lesson needs a window of at least 60 minutes.
+
+**Normalisation:** merge overlapping or touching windows of the same student, day, and place. Blocked hours are already excluded by the website (students cannot select them), so the tool imposes no working-hours limit of its own beyond the optional extra blocks in §5.1.
+
+**Validation errors and warnings:** unknown tag; end ≤ start; unparseable text remaining in a cell; duplicate or missing student ID; student with no windows (warning, listed as "no availability"); missing or ungeocodable address (warning if the student has HOME options); unresolved school (warning if the student has SCHOOL options).
+
+The export has **no calendar dates**, only weekdays. The instructor picks the week's Sunday in the tool (default: the next Sunday).
+
+**Reference fixture:** `tests/fixtures/sample_week_anonymized.xlsx` parses to exactly 25 students, 74 windows, 84 window-location options. This is a required parser test.
+
+## 5. Settings and Places
+
+### 5.1 Settings (per run, with defaults)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `standard_minutes` | 60 | Length of `STANDARD` |
+| `double_minutes` | 80 | Length of `DOUBLE` |
+| `time_step_minutes` | 5 | Start times fall on this grid |
+| `max_transfer_minutes` | 7 | Target drive time between one lesson's drop-off and the next pickup **[A3]** |
+| `strict_transfer_limit` | false | If true, the limit is hard instead of a heavily penalised target |
+| `pickup_buffer_minutes` | 0 | Extra time added to every transfer |
+| `first_lesson_weight` / `extra_lesson_weight` | 3 / 1 | Value of a student's first vs. additional lessons **[A6]** |
+| `solver_time_limit_seconds` | 60 | Solver budget |
+| `extra_blocked_ranges` | empty | Optional per-day time ranges the instructor adds in the tool for last-minute changes |
+
+### 5.2 Places list (persistent, non-personal)
+
+Holds the mall (fixed address) and schools: `name_as_typed`, normalised name, address, coordinates. A school text that is not in the list is flagged on the validation screen; the instructor adds its address once and it is remembered. **Only schools actually used in a window need resolving.** Home addresses are never persisted.
+
+## 6. Scheduling rules
+
+### 6.1 Hard constraints
+
+- **H1 Window fit:** each lesson lies entirely inside a window that lists its pickup place, on a `time_step_minutes` grid.
+- **H2 One car:** lessons on a day never overlap. For consecutive lessons `i` then `j`: `start_j ≥ end_i + drive(drop_i → pickup_j) + pickup_buffer`. Drive times come from the routing provider (§9).
+- **H3 Per student:** at most one lesson per day, and no more lessons than requested.
+- **H4 Locked lessons** (set by the instructor) are fixed and respected on re-solve.
+- **H5 Missing data:** an option whose place has no usable location is not schedulable.
+- No transfer constraint applies before a day's first lesson or after its last **[A5]**.
+
+### 6.2 Objectives (in priority order)
+
+1. Maximise the weighted number of scheduled lessons (§5.1 weights; optional per-student priority multiplier set in the review screen).
+2. Minimise the number of transfers longer than `max_transfer_minutes` (skipped when `strict_transfer_limit` is true, since those are then forbidden).
+3. Minimise total driving time.
+4. Minimise idle gaps between consecutive lessons (compact days).
+5. Deterministic tie-breaking: same input and settings always give the same schedule.
+
+Note: a double lesson ending at the mall lets the next lesson start at the mall with a zero-minute transfer, so mall chaining should emerge naturally.
+
+### 6.3 Requests
+
+Default: one `STANDARD` request per student. The instructor changes count (0–3) and type per request. A student may hold several requests (e.g. two `STANDARD`, or one `DOUBLE`), each on a different day. Suggested pre-fill from free text (suggestion only): "כפול" → `DOUBLE`; `(\d)\s*שיעורים` or `שיעור\s*(\d)` → count.
+
+## 7. Solver requirements
+
+- Exact optimisation with a time limit. Recommended: Google OR-Tools CP-SAT (Python). The problem is small (about 25–60 students, 6 days). Claude Code may choose another formulation if it justifies it.
+- Return a status: `OPTIMAL` or `FEASIBLE` with the optimality gap. Show it in the UI.
+- Support **partial re-solve**: locked lessons stay fixed, the rest is re-optimised.
+- For every unscheduled request, give a reason code: `NO_AVAILABILITY`, `WINDOW_TOO_SHORT`, `ADDRESS_MISSING_OR_FAILED`, `SCHOOL_UNRESOLVED`, `NO_FREE_SLOT` (all feasible slots conflict with higher-value lessons).
+- **The rules module is the single source of truth.** A pure `validate(schedule, input, settings)` function checks every hard constraint. The solver's output, the manual edits in the UI, and the tests all use it. No rule is implemented anywhere else.
+
+## 8. Review and editing
+
+- Weekly calendar (Sunday–Friday) showing per lesson: student, type, pickup, drop-off, transfer minutes from the previous lesson.
+- Transfers over the limit are highlighted; violations of hard rules block the edit with a plain Hebrew explanation.
+- Edits: move, change type, swap student, delete, add a lesson from the unscheduled list, lock/unlock.
+- Each student's special-requests text is visible in their lesson card and in the requests screen.
+- Save/restore the working state as a downloadable project file (`.json`) so the instructor can continue later without server-side storage.
+
+## 9. Geocoding and routing
+
+- Interface: `geocode(text) → (lat, lng) | failure` and `travel_minutes(a, b)` via a matrix call. Implement behind an abstraction so the provider can change.
+- Candidates: OpenRouteService (free tier) and Google Maps (free monthly quota). **M1 is a spike:** run both on the anonymised fixture's addresses and the schools, compare accuracy, and pick one. Report failures rather than guessing.
+- Drive times are typical free-flow times (no live traffic); `pickup_buffer_minutes` covers slack.
+- Cache lookups in memory for the session. Persist only non-personal places (mall, schools).
+- API keys live in environment variables, server-side only.
+
+## 10. Outputs
+
+Excel workbook, Hebrew, RTL:
+- `לו״ז שבועי`: date, day, start, end, student, type, pickup, drop-off, transfer minutes.
+- `לפי תלמיד`: one row per student with their lessons.
+- `לא שובצו`: unscheduled requests with reasons.
+- `פרטי הרצה`: week start, settings, solver status, timestamp.
+
+Plus a print-friendly daily view. Later: per-student message text (see §12).
+
+## 11. Non-functional requirements
+
+- **Language:** UI and outputs in Hebrew, RTL. Code, comments, and commits in English.
+- **Privacy:** uploads processed in memory and not stored by default; no names, emails, phones, or addresses in logs; HTTPS; login required (a single password is enough). Addresses are sent to the geocoding provider, so disclose this. Real student data never enters the repository.
+- **Cost:** free tiers only by default; ask before adding anything with a recurring cost.
+- **Performance:** solve within the time limit; UI responsive with 60 students.
+- **Determinism:** fixed seed; reproducible results.
+
+### Recommended stack (may be revised with justification)
+
+Python 3.12, FastAPI, OR-Tools; React + TypeScript (Vite) frontend with RTL support; openpyxl for Excel; pytest; Docker. Hosting decided later (needs a Python-capable host with a free or cheap tier). A single local `make dev` must run everything.
+
+## 12. Milestones and acceptance criteria
+
+| # | Milestone | Done when |
+|---|---|---|
+| M0 | Repo, tooling, fixtures | Repo builds; `tests/fixtures/sample_week_anonymized.xlsx` in place; CI runs tests |
+| M1 | Parser + geo spike | Fixture parses to 25 / 74 / 84; malformed-input tests pass; geocoding spike report written; provider chosen |
+| M2 | Rules + validator | Every H-constraint has passing unit tests, including: 30-minute window cannot host a 60-minute lesson; double lesson direction; transfer gap enforced |
+| M3 | Solver | On the fixture: always passes `validate`; beats a simple greedy baseline (which is also implemented for comparison); finishes within the time limit; deterministic; unscheduled reasons correct on hand-made scenarios |
+| M4 | UI (upload → validation → requests → solve → review/edit) | The full flow works on the fixture; edits are validated live; Hebrew RTL verified |
+| M5 | Export | Workbook and print view generated and correct |
+| M6 | Hardening + deploy | Login, no PII in logs, no data stored, deployed and used for one real week alongside the instructor's manual planning |
+
+**Later (not v1):** publish button sending each student their personal schedule (email first, e.g. Resend; WhatsApp click-to-chat links; calendar `.ics` attachments; send test to the instructor first; re-send only affected students; reply-to the instructor); direct connection to the website; per-student privacy rules for shared drop-offs; cross-week fairness (needs stored history); traffic-aware times.
+
+## 13. Assumptions to confirm
+
+| ID | Assumption |
+|---|---|
+| A1 | A `STANDARD` lesson drops off at its pickup place (home → home, mall → mall, school → school). School windows are used for `STANDARD` only |
+| A2 | For `DOUBLE`, the pickup must be an offered place (home or mall); the drop-off is the opposite place regardless of what the student offered for it |
+| A3 | The 7-minute limit is a heavily penalised target by default (soft), not a hard rule; the instructor can make it hard |
+| A4 | One lesson per student per day; the default request is one `STANDARD` lesson |
+| A5 | No transfer constraint before the day's first lesson or after its last |
+| A6 | First lesson of each student is worth 3, additional lessons 1, so nobody is starved to give another student a third lesson |
+| A7 | Free-flow drive times, no traffic |
+| A8 | One instructor, one car |
+| A9 | Lessons start on a 5-minute grid |

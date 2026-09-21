@@ -1,0 +1,44 @@
+# Driving Lesson Scheduler
+
+A web tool for a driving instructor. He uploads the weekly student-availability Excel export, and the tool builds the best lesson schedule for the week (max lessons, realistic driving between lessons). He reviews, edits, and exports it.
+
+**Read `SPEC.md` first. It is the source of truth.** If a decision changes, update `SPEC.md` in the same change. Items marked [A#] in the spec are unconfirmed assumptions: if one blocks you, ask instead of guessing.
+
+## Layout (create in M0, keep this section current)
+
+```
+backend/     Python 3.12, FastAPI, OR-Tools: parser, geo, rules, solver, export
+frontend/    React + TypeScript (Vite), Hebrew RTL UI
+tests/       pytest; fixtures in tests/fixtures/
+SPEC.md      requirements and milestones
+```
+
+Commands (record the real ones here once M0 exists): `make dev`, `make test`, `make lint`.
+
+## Hard rules
+
+- **Never commit real student data** (names, emails, phones, addresses, or real exports). Use only the anonymised fixture `tests/fixtures/sample_week_anonymized.xlsx` or generated fake data. `.env` and any real files go in `.gitignore`.
+- **No PII in logs, error messages, or analytics.**
+- **`validate()` in the rules module is the only place scheduling rules are implemented.** The solver, the UI's live checks, and the tests all call it. Never re-implement a rule elsewhere.
+- **Input contract:** read the first sheet; find columns by header text, never by position or sheet name. Any change to the contract means updating `SPEC.md` §4 and the parser tests.
+- **Determinism:** fixed solver seed. Same input and settings give the same schedule.
+- **Language:** UI text and exported files in Hebrew, RTL. Code, comments, commit messages in English.
+- **Cost:** free tiers only. Ask before adding any paid service or dependency with a recurring cost.
+- **Secrets** (routing/geocoding API keys) only in environment variables, server-side.
+- **Home addresses are never persisted.** Only non-personal places (the mall, schools) may be cached on disk.
+
+## Domain cheat sheet
+
+- One lesson unit = 40 min. `STANDARD` ("1.5") = 60 min, drop-off at the pickup place. `DOUBLE` = 80 min, pickup at home or mall, drop-off at the opposite one.
+- A student's window means the **whole lesson** must fit inside a window that lists the pickup place.
+- Consecutive lessons need a gap of at least the drive time from the previous drop-off to the next pickup. The target transfer is about 7 minutes (soft by default).
+- One car, one instructor; one lesson per student per day.
+- Location tags: `בית` home, `קניון איילון` mall, `בית הספר` school.
+- Blocked hours are already excluded by the website; the tool adds no working-hours limit.
+
+## How to work
+
+- Follow the milestones M0–M6 in `SPEC.md` §12, one at a time. Finish each with its acceptance criteria met and tests green before starting the next.
+- Write the test first for every rule; add or adjust a test with every rule change.
+- Prefer small, reviewable commits. At the end of each milestone, summarise what was done, what was decided, and what is still open.
+- When the fixture output looks odd (too few lessons, strange gaps), show the specific case and explain it rather than tuning silently.
