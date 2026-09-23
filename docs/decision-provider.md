@@ -3,6 +3,16 @@
 Date: 2026-09-21. Status: **provisional** until the instructor's uncle checks five sample pairs
 in Google Maps. Full reports: `docs/geocoding-spike.md` (ORS), `docs/geocoding-spike-google.md`.
 
+**Note (2026-09-23):** the fixture's 25 home addresses are synthetic, generated for testing, and
+may not correspond to real, existing addresses (§ "What was tested" below already flags this for
+the accuracy numbers). The same applies to the 5 sample pairs originally listed here for manual
+checking: because their endpoints are fictional addresses, they cannot be treated as evidence
+about real-world drive times either, and have been replaced. The uncle's real-world check now
+uses 5 real public-place pairs the instructor knows from regular driving
+(`docs/instructor-questions.md`), not the fixture points. The geocoding **exactness** numbers
+below (homes/schools found) still stand as a measurement of the providers on this fixture, but
+should not be read as a measurement of accuracy on the instructor's actual student addresses.
+
 ## What was tested
 
 Both providers on the anonymised fixture: 25 home addresses, 9 school texts, the mall. Then each
