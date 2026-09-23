@@ -117,7 +117,7 @@ Holds the mall (fixed address) and schools: `name_as_typed`, normalised name, ad
 - **H2 One car:** lessons on a day never overlap. For consecutive lessons `i` then `j`: `start_j ≥ end_i + drive(drop_i → pickup_j) + pickup_buffer`. Drive times come from the routing provider (§9).
 - **H3 Per student:** at most one lesson per day, and no more lessons than requested.
 - **H4 Locked lessons** (set by the instructor) are fixed and respected on re-solve.
-- **H5 Missing data:** an option whose place has no usable location is not schedulable.
+- **H5 Verified location:** an option is schedulable only if its place has a *verified* location — geocoded and passing the quality gates (§9), or manually pinned by the instructor (lat/lng set directly; a pin must pass the same service-area sanity check as a geocoded result, §9, before it counts as verified). An acknowledged-but-flagged location is **not** schedulable on its own: it is treated like "no usable location" until the instructor fixes it (edits the address, picks a candidate, or sets a pin) or explicitly overrides it for that one option. Editing a place's address or school text clears any existing verified status and pin for that place; it must be verified again before use. A per-option override is recorded in the run log (§10) and marked on the affected lesson in the review screen; an option excluded as unverified appears in the unscheduled report (§7, §10) with reason `LOCATION_UNVERIFIED`.
 - No transfer constraint applies before a day's first lesson or after its last **[A5]**.
 
 ### 6.2 Objectives (in priority order)
@@ -139,7 +139,7 @@ Default: one `STANDARD` request per student. The instructor changes count (0–3
 - Exact optimisation with a time limit. Recommended: Google OR-Tools CP-SAT (Python). The problem is small (about 25–60 students, 6 days). Claude Code may choose another formulation if it justifies it.
 - Return a status: `OPTIMAL` or `FEASIBLE` with the optimality gap. Show it in the UI.
 - Support **partial re-solve**: locked lessons stay fixed, the rest is re-optimised.
-- For every unscheduled request, give a reason code: `NO_AVAILABILITY`, `WINDOW_TOO_SHORT`, `ADDRESS_MISSING_OR_FAILED`, `SCHOOL_UNRESOLVED`, `NO_FREE_SLOT` (all feasible slots conflict with higher-value lessons).
+- For every unscheduled request, give a reason code: `NO_AVAILABILITY`, `WINDOW_TOO_SHORT`, `ADDRESS_MISSING_OR_FAILED`, `SCHOOL_UNRESOLVED`, `LOCATION_UNVERIFIED` (H5: flagged and neither fixed nor overridden), `NO_FREE_SLOT` (all feasible slots conflict with higher-value lessons).
 - **The rules module is the single source of truth.** A pure `validate(schedule, input, settings)` function checks every hard constraint. The solver's output, the manual edits in the UI, and the tests all use it. No rule is implemented anywhere else.
 
 ## 8. Review and editing
@@ -148,7 +148,7 @@ Default: one `STANDARD` request per student. The instructor changes count (0–3
 - Transfers over the limit are highlighted; violations of hard rules block the edit with a plain Hebrew explanation.
 - Edits: move, change type, swap student, delete, add a lesson from the unscheduled list, lock/unlock.
 - Each student's special-requests text is visible in their lesson card and in the requests screen.
-- **Flagged geocode results (home, school, mall).** For each flagged item the instructor can (a) edit the address or name text and retry the lookup, or (b) pick one of up to 3 Google candidates, each shown with its address, precision and a map link. The place ID of a chosen school or mall candidate is saved to the Places list (§5.2); a chosen home candidate is used for this run only and is never stored. **No result is ever accepted silently:** anything weaker than exact stays flagged until the instructor edits, picks or explicitly acknowledges it (§4), and the choice made is shown in the review screen.
+- **Flagged geocode results (home, school, mall).** For each flagged item the instructor can (a) edit the address or name text and retry the lookup, (b) pick one of up to 3 Google candidates, each shown with its address, precision and a map link, or (c) **set a pin** — enter or drop coordinates directly on a map; the pin must fall inside the configured service area (§9) to count as verified, same as a geocoded result. The place ID of a chosen school or mall candidate is saved to the Places list (§5.2); a chosen home candidate or a pin is used for this run only and is never stored. Editing a place's address or name text clears its verified status and any existing pin; it must be verified again (H5, §6.1). **No result is ever accepted silently:** anything weaker than exact stays flagged and unschedulable (H5) until the instructor edits, picks, sets a pin, or **explicitly overrides that one option** for this run — an override distinct from acknowledging the dropped-items list (§4), recorded in the run log (§10) and shown on the affected lesson in the review screen. The choice made (fixed, picked, pinned, or overridden) is shown in the review screen.
 - The acknowledged list of dropped or excluded items (§4) stays reachable from the review screen, and excluded students are shown next to the unscheduled requests, so nobody disappears from the schedule without a visible reason.
 - Save/restore the working state as a downloadable project file (`.json`) so the instructor can continue later without server-side storage.
 
@@ -177,7 +177,7 @@ Excel workbook, Hebrew, RTL:
 - `לו״ז שבועי`: date, day, start, end, student, type, pickup, drop-off, transfer minutes.
 - `לפי תלמיד`: one row per student with their lessons.
 - `לא שובצו`: unscheduled requests with reasons.
-- `פרטי הרצה`: week start, settings, solver status, timestamp.
+- `פרטי הרצה`: week start, settings, solver status, timestamp, and any per-option unverified-location overrides (H5, §6.1, §8).
 
 Plus a print-friendly daily view. Later: per-student message text (see §12).
 
