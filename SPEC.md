@@ -209,6 +209,8 @@ Python 3.12, FastAPI, OR-Tools; React + TypeScript (Vite) frontend with RTL supp
 
 **Open decisions.** How the final schedule reaches students: through the existing Base44 site, through this app's own frontend, or by export only (Excel/print, sent manually). Not decided — must be settled before M4, since it shapes what the review/export screens need to produce.
 
+Lesson chaining (lesson ends at next pickup) vs. H2 dead-time transfer, pending instructor's answer to Q1 (`docs/instructor-questions.md`).
+
 **Later (not v1):** publish button sending each student their personal schedule (email first, e.g. Resend; WhatsApp click-to-chat links; calendar `.ics` attachments; send test to the instructor first; re-send only affected students; reply-to the instructor); direct connection to the website; per-student privacy rules for shared drop-offs; cross-week fairness (needs stored history); traffic-aware times.
 
 ## 13. Assumptions to confirm
