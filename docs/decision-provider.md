@@ -1,8 +1,10 @@
 # Decision: Google for geocoding and routing (provisional)
 
-Date: 2026-09-21. Status: **provisional** until the instructor reports typical drive times for 5
-real public-place pairs he drives regularly (part A of `docs/instructor-questions.md`), to compare
-with Google's times. Full reports: `docs/geocoding-spike.md` (ORS), `docs/geocoding-spike-google.md`.
+Date: 2026-09-21. Status: **provisional**. Part B of `docs/instructor-questions.md` is answered
+(`docs/instructor-answers.md`); Part A (5 real drive-time pairs, to compare with Google's times) is
+deferred until real-data testing, which must happen before the solver runs on real data — the
+provider decision stays provisional until then. Full reports: `docs/geocoding-spike.md` (ORS),
+`docs/geocoding-spike-google.md`.
 
 **Note (2026-09-23):** the fixture's 25 home addresses are synthetic, generated for testing, and
 may not correspond to real, existing addresses (§ "What was tested" below already flags this for

@@ -16,9 +16,10 @@ One user: the instructor (Hebrew speaker, non-technical). One car, one instructo
 1. Uploads the weekly `.xlsx`.
 2. **Validation screen:** sees parsing problems, missing/failed addresses, unknown schools, and the full list of everything the parser dropped or excluded (§4). Fixes what he can in place. **Solve stays blocked until he acknowledges that list.**
 3. **Requests screen:** for each student, sets how many lessons (default 1) and their type. Free-text requests are shown next to each student; the tool may pre-fill a suggestion but never applies it silently.
-4. Picks the week start date (Sunday), reviews settings, presses **Solve**.
-5. **Review screen:** weekly calendar plus a list of unscheduled requests with reasons. Manual edits are checked live against the rules. He can lock lessons and re-solve the rest.
-6. Exports (Excel + printable view).
+4. **Working hours:** enters his working days and hours for the week (pre-filled from last week's run). **Solve stays blocked until he confirms them.**
+5. Picks the week start date (Sunday), reviews settings, presses **Solve**.
+6. **Review screen:** weekly calendar plus a list of unscheduled requests with reasons. Manual edits are checked live against the rules. He can lock lessons and re-solve the rest.
+7. Exports (Excel + printable view).
 
 The uploaded file is the single source of truth. There is no permanent student list inside the tool: the roster changes every week.
 
@@ -65,7 +66,7 @@ Read the **first sheet**, whatever its name. Find columns **by header text, not 
 
 **Window meaning (decided):** the **entire lesson** (start to end, including its drop-off) must fall inside a window that lists the lesson's pickup place. A 60-minute lesson needs a window of at least 60 minutes.
 
-**Normalisation:** merge overlapping or touching windows of the same student, day, and place. Blocked hours are already excluded by the website (students cannot select them), so the tool imposes no working-hours limit of its own beyond the optional extra blocks in §5.1.
+**Normalisation:** merge overlapping or touching windows of the same student, day, and place. Blocked hours are already excluded by the website (students cannot select them); the instructor's own weekly working hours are a separate, required input (§5.1 `working_hours`) enforced by H6 (§6.1).
 
 **Validation errors and warnings:** unknown tag; end ≤ start; unparseable text remaining in a cell; duplicate or missing student ID; student with no windows (warning, listed as "no availability"); missing or ungeocodable address (warning if the student has HOME options); unresolved school (warning if the student has SCHOOL options).
 
@@ -95,13 +96,13 @@ The export has **no calendar dates**, only weekdays. The instructor picks the we
 | `standard_minutes` | 60 | Length of `STANDARD` |
 | `double_minutes` | 80 | Length of `DOUBLE` |
 | `time_step_minutes` | 5 | Start times fall on this grid |
-| `max_transfer_minutes` | 7 | Target drive time between one lesson's drop-off and the next pickup **[A3]** |
-| `strict_transfer_limit` | false | If true, the limit is hard instead of a heavily penalised target |
-| `pickup_buffer_minutes` | 0 | Extra time added to every transfer |
-| `travel_time_scale` | 1.0 | Multiplies every drive time from the routing provider (before rounding up to whole minutes). Shown in the review screen beside the transfer times, so the instructor always sees what was assumed. Calibrated against his real driving with `scripts/transfer_times.py`, which prints each student's 3 shortest transfers on the fixture; `max_transfer_minutes` is calibrated the same way |
-| `first_lesson_weight` / `extra_lesson_weight` | 3 / 1 | Value of a student's first vs. additional lessons **[A6]** |
+| `transfer_target_minutes` | 7 | Soft target for a **chained** lesson's first leg (H2, §6.1); going over it is penalised (§6.2). Confirmed by the instructor (Q1, Q2) |
+| `transfer_max_minutes` | 10 | Hard cap on a chained lesson's first leg (H2). Over this, the pair cannot be chained. Unchained transfers (driving alone) have no target or cap beyond the basic drive-time gap — minimising total alone-driving time is an objective instead (§6.2). Configurable; confirmed default (Q2, Q9) |
+| `pickup_buffer_minutes` | 0 | Extra time added to every **unchained** transfer. Confirmed 0 (Q3) |
+| `travel_time_scale` | 1.0 | Multiplies every drive time from the routing provider (before rounding up to whole minutes). Shown in the review screen beside the transfer times, so the instructor always sees what was assumed. Calibrated against his real driving with `scripts/transfer_times.py`, which prints each student's 3 shortest transfers on the fixture; `transfer_target_minutes`/`transfer_max_minutes` are calibrated the same way |
+| `first_lesson_weight` / `extra_lesson_weight` | 3 / 1 | Value of a student's first vs. additional lessons. Confirmed (Q7) |
 | `solver_time_limit_seconds` | 60 | Solver budget |
-| `extra_blocked_ranges` | empty | Optional per-day time ranges the instructor adds in the tool for last-minute changes |
+| `working_hours` | empty | **Required per-run input** (not a default): a list of time ranges per day, Sunday to Friday. A day with no ranges is a day off. Pre-filled from last week's run; the instructor confirms or edits it before Solve (§2). Enforced by H6 (§6.1). Replaces the earlier `extra_blocked_ranges` idea — a day's working hours now cover last-minute changes too |
 
 ### 5.2 Places list (persistent, non-personal)
 
@@ -114,25 +115,34 @@ Holds the mall (fixed address) and schools: `name_as_typed`, normalised name, ad
 ### 6.1 Hard constraints
 
 - **H1 Window fit:** each lesson lies entirely inside a window that lists its pickup place, on a `time_step_minutes` grid.
-- **H2 One car:** lessons on a day never overlap. For consecutive lessons `i` then `j`: `start_j ≥ end_i + drive(drop_i → pickup_j) + pickup_buffer`. Drive times come from the routing provider (§9).
-- **H3 Per student:** at most one lesson per day, and no more lessons than requested.
+- **H2 One car:** lessons on a day never overlap. Each pair of consecutive lessons `i` then `j` is either **chained** or **unchained** (the solver picks freely per pair, confirmed Q1):
+  - *Chained:* lesson `i` ends at `pickup_j`, and lesson `j` starts there with no gap (`start_j = end_i`). Lesson `j`'s first leg takes student `i` to `drop_i` (as defined by lesson `i`'s type, §3.1), with student `j` driving. This leg, `drive(pickup_j → drop_i)`, is part of lesson `j`'s time. It must be at most `transfer_max_minutes` (hard, default 10); going over `transfer_target_minutes` (soft, default 7) is penalised (§6.2).
+  - *Unchained (driving alone):* lesson `i` ends at `drop_i`, and the instructor drives alone to `pickup_j`: `start_j ≥ end_i + drive(drop_i → pickup_j) + pickup_buffer`. No target or cap applies beyond this gap; minimising total alone-driving time is an objective instead (§6.2).
+  
+  All drive times come from the routing provider (§9), scaled by `travel_time_scale`.
+- **H3 Per student:** at most one lesson per student per day (confirmed by the instructor, Q7) — this includes a `DOUBLE`, which counts as one lesson. No more lessons than requested.
 - **H4 Locked lessons** (set by the instructor) are fixed and respected on re-solve.
 - **H5 Verified location:** an option is schedulable only if its place has a *verified* location — geocoded and passing the quality gates (§9), or manually pinned by the instructor (lat/lng set directly; a pin must pass the same service-area sanity check as a geocoded result, §9, before it counts as verified). An acknowledged-but-flagged location is **not** schedulable on its own: it is treated like "no usable location" until the instructor fixes it (edits the address, picks a candidate, or sets a pin) or explicitly overrides it for that one option. Editing a place's address or school text clears any existing verified status and pin for that place; it must be verified again before use. A per-option override is recorded in the run log (§10) and marked on the affected lesson in the review screen; an option excluded as unverified appears in the unscheduled report (§7, §10) with reason `LOCATION_UNVERIFIED`.
-- No transfer constraint applies before a day's first lesson or after its last **[A5]**.
+- **H6 Working hours:** every lesson, including a chained lesson's first leg, lies entirely inside the instructor's working hours for that day (`working_hours`, §5.1). The instructor's own alone-driving between lessons, and a student's trip home after their own lesson, are **not** checked against working hours — only the lesson time itself is.
+- No transfer constraint applies before a day's first lesson or after its last (A5, confirmed by the instructor, Q8).
 
 ### 6.2 Objectives (in priority order)
 
 1. Maximise the weighted number of scheduled lessons (§5.1 weights; optional per-student priority multiplier set in the review screen).
-2. Minimise the number of transfers longer than `max_transfer_minutes` (skipped when `strict_transfer_limit` is true, since those are then forbidden).
-3. Minimise total driving time.
+2. Minimise total time spent driving alone (unchained transfers, H2).
+3. Minimise chain legs that exceed `transfer_target_minutes` (H2); chain legs can't exceed `transfer_max_minutes` at all, since that's hard.
 4. Minimise idle gaps between consecutive lessons (compact days).
 5. Deterministic tie-breaking: same input and settings always give the same schedule.
 
-Note: a double lesson ending at the mall lets the next lesson start at the mall with a zero-minute transfer, so mall chaining should emerge naturally.
+Note: a `DOUBLE` lesson ending at the mall (`drop_i` = mall) chains naturally into a lesson whose pickup is also the mall, giving a zero-minute chain leg, so mall chaining should emerge naturally.
 
 ### 6.3 Requests
 
 Default: one `STANDARD` request per student. The instructor changes count (0–3) and type per request. A student may hold several requests (e.g. two `STANDARD`, or one `DOUBLE`), each on a different day. Suggested pre-fill from free text (suggestion only): "כפול" → `DOUBLE`; `(\d)\s*שיעורים` or `שיעור\s*(\d)` → count.
+
+### 6.4 Confirmed not needed
+
+The instructor confirmed these don't need a rule or setting: a mandatory break (breaks are already blocked out in his availability submissions, Q4); a daily lesson or driving-hour cap (none, Q5); a separate fixed-working-hours setting beyond the weekly `working_hours` input (Q6, Q10 — §5.1, H6); and priority for students with an upcoming driving test (he handles those manually, Q9).
 
 ## 7. Solver requirements
 
@@ -144,8 +154,8 @@ Default: one `STANDARD` request per student. The instructor changes count (0–3
 
 ## 8. Review and editing
 
-- Weekly calendar (Sunday–Friday) showing per lesson: student, type, pickup, drop-off, transfer minutes from the previous lesson.
-- Transfers over the limit are highlighted; violations of hard rules block the edit with a plain Hebrew explanation.
+- Weekly calendar (Sunday–Friday) showing per lesson: student, type, pickup, drop-off, and whether it follows a **chained** or **unchained** transfer from the previous lesson, with the leg/transfer length in minutes (H2, §6.1).
+- Chain legs over `transfer_target_minutes` are highlighted; violations of hard rules block the edit with a plain Hebrew explanation.
 - Edits: move, change type, swap student, delete, add a lesson from the unscheduled list, lock/unlock.
 - Each student's special-requests text is visible in their lesson card and in the requests screen.
 - **Flagged geocode results (home, school, mall).** For each flagged item the instructor can (a) edit the address or name text and retry the lookup, (b) pick one of up to 3 Google candidates, each shown with its address, precision and a map link, or (c) **set a pin** — enter or drop coordinates directly on a map; the pin must fall inside the configured service area (§9) to count as verified, same as a geocoded result. The place ID of a chosen school or mall candidate is saved to the Places list (§5.2); a chosen home candidate or a pin is used for this run only and is never stored. Editing a place's address or name text clears its verified status and any existing pin; it must be verified again (H5, §6.1). **No result is ever accepted silently:** anything weaker than exact stays flagged and unschedulable (H5) until the instructor edits, picks, sets a pin, or **explicitly overrides that one option** for this run — an override distinct from acknowledging the dropped-items list (§4), recorded in the run log (§10) and shown on the affected lesson in the review screen. The choice made (fixed, picked, pinned, or overridden) is shown in the review screen.
@@ -168,13 +178,13 @@ Default: one `STANDARD` request per student. The instructor changes count (0–3
   - *Places request:* field mask `places.id,places.displayName,places.formattedAddress,places.location,places.types` only (Pro tier at the time of writing: 5,000 free per month, then $32 per 1,000).
   - *Exactness mapping ("house-number level"):* a home is exact only if `granularity` is `ROOFTOP` or `RANGE_INTERPOLATED`, `partialMatch` is false, the result types include `street_address`, `premise` or `subpremise`, a `street_number` component equals the requested number, and the same checks as ORS pass (inside the area box; street and city match, now in Hebrew). Everything else is flagged (street or city level, partial match, missing or different number); wrong city, wrong street or outside the area is WRONG. A school or the mall from the Geocoding API needs the same granularity and no partial match; from Places it needs the distinctive name in the display name, the right city, the area box and a school (or shopping-mall) place type.
   - *Closeness gate (Google vs ORS matrix, all ordered pairs of the same points):* median absolute difference ≤ 1.0 min, 90th percentile ≤ 2.0 min, and the share of pairs where the two disagree on "transfer ≤ 7 min" ≤ 5% (durations rounded up to whole minutes first). The share over near pairs (either time ≤ 12 min) is reported but is not the gate.
-  - **Google spike result (`docs/geocoding-spike-google.md`):** Google geocoding is far better than ORS (homes 19 of 25 exact against 2 of 25; schools 6 of 9 via Places text search) but still below the 23 and 7 bars; 3 of its 5 wrong home results looked exact (rooftop or interpolated in the wrong city or street), so the street, city and area checks stay mandatory. The matrices are **not close** (median 3.5 min, P90 6.2 min, 45% disagreement on the 7-minute rule): same routes, but Google implies about 16 km/h and ORS about 30 km/h. **Both bars set in advance were missed: homes 19 of 25 (bar 23) and schools 6 of 9 (bar 7).** The fixture addresses are synthetic and may not all exist, so part of the shortfall may not be the provider's; checking them against reality is not meaningful, and accuracy on real addresses will only be known from real weeks. **Decision:** Google for both geocoding and routing, provisional until the instructor reports typical drive times for 5 real public-place pairs he drives regularly (part A of `docs/instructor-questions.md`), which are then compared with Google's times (`docs/decision-provider.md`). If real times turn out to be near ORS's, the response is `travel_time_scale` (§5.1), not a second provider.
+  - **Google spike result (`docs/geocoding-spike-google.md`):** Google geocoding is far better than ORS (homes 19 of 25 exact against 2 of 25; schools 6 of 9 via Places text search) but still below the 23 and 7 bars; 3 of its 5 wrong home results looked exact (rooftop or interpolated in the wrong city or street), so the street, city and area checks stay mandatory. The matrices are **not close** (median 3.5 min, P90 6.2 min, 45% disagreement on the 7-minute rule): same routes, but Google implies about 16 km/h and ORS about 30 km/h. **Both bars set in advance were missed: homes 19 of 25 (bar 23) and schools 6 of 9 (bar 7).** The fixture addresses are synthetic and may not all exist, so part of the shortfall may not be the provider's; checking them against reality is not meaningful, and accuracy on real addresses will only be known from real weeks. **Decision:** Google for both geocoding and routing, provisional. Part B of `docs/instructor-questions.md` is answered (`docs/instructor-answers.md`); Part A (5 real drive-time pairs) is deferred until real-data testing, which must happen before the solver runs on real data, and the provider decision stays provisional until then (`docs/decision-provider.md`). If real times turn out to be near ORS's, the response is `travel_time_scale` (§5.1), not a second provider.
 - **Spike exception to the caching rule:** the M1 spike script caches API responses on disk in the git-ignored `.cache/` and writes per-address results to the git-ignored `spike_output/`, because the fixture is fake. The production provider defaults to no disk cache, and home addresses are still never persisted there.
 
 ## 10. Outputs
 
 Excel workbook, Hebrew, RTL:
-- `לו״ז שבועי`: date, day, start, end, student, type, pickup, drop-off, transfer minutes.
+- `לו״ז שבועי`: date, day, start, end, student, type, pickup, drop-off, chained/unchained and the leg/transfer minutes. For a chained lesson, the "drop-off" shown is still the student's own drop-off place (H2, §6.1); they are physically dropped off during the *next* lesson's first leg, not at their own lesson's end.
 - `לפי תלמיד`: one row per student with their lessons.
 - `לא שובצו`: unscheduled requests with reasons.
 - `פרטי הרצה`: week start, settings, solver status, timestamp, and any per-option unverified-location overrides (H5, §6.1, §8).
@@ -205,11 +215,13 @@ Python 3.12, FastAPI, OR-Tools; React + TypeScript (Vite) frontend with RTL supp
 | M5 | Export | Workbook and print view generated and correct |
 | M6 | Hardening + deploy | Login, no PII in logs, no data stored, deployed and used for one real week alongside the instructor's manual planning |
 
-**Status (2026-10-28).** **M0 done:** the repo is pushed to a private GitHub repo, CI runs green, and local tests pass from `C:\Scheduler`. **M1 closed**: the fixture parses to 25 / 74 / 84 and the malformed-input tests pass (`tests/test_parser.py`); the geocoding spike reports are written (`docs/geocoding-spike.md`, `docs/geocoding-spike-google.md`); the provider is chosen, provisionally: Google for both, pending the instructor's drive times for 5 real public-place pairs (`docs/decision-provider.md`). Not met, and not hidden: the geocoding bars set in advance (homes 19 of 25 against 23, schools 6 of 9 against 7), on a fixture whose addresses are synthetic and may not all exist. **M2 is blocked** on the instructor's answers to `docs/instructor-questions.md`: above all Q1 (lesson chaining vs. driving alone between lessons, which decides what H2 means), plus Q2–Q6 and Q8 (hard or soft transfer limit, pickup buffer, breaks, daily limits, working hours, day start and end), all of which shape the rules M2 must test. Open before launch: the Place Details SKU and quota; the current Google terms clauses on caching and on non-Google maps; which tier bills the no-traffic matrix.
+**Status (2026-10-28).** **M0 done:** the repo is pushed to a private GitHub repo, CI runs green, and local tests pass from `C:\Scheduler`. **M1 closed**: the fixture parses to 25 / 74 / 84 and the malformed-input tests pass (`tests/test_parser.py`); the geocoding spike reports are written (`docs/geocoding-spike.md`, `docs/geocoding-spike-google.md`); the provider is chosen, provisionally: Google for both. Part B of the instructor's question sheet is answered (`docs/instructor-answers.md`); Part A (5 real drive-time pairs) is deferred until real-data testing, which must happen before the solver runs on real data, and the provider decision stays provisional until then (`docs/decision-provider.md`). Not met, and not hidden: the geocoding bars set in advance (homes 19 of 25 against 23, schools 6 of 9 against 7), on a fixture whose addresses are synthetic and may not all exist. **M2 is unblocked**: the instructor's Part B answers are written into H2 (chained/unchained transfers), H3, H6 and the §6.2 objectives. Two edge cases are still open and don't block the general rules, but do block the matching validator tests — see Open decisions below. Open before launch: the Place Details SKU and quota; the current Google terms clauses on caching and on non-Google maps; which tier bills the no-traffic matrix.
 
 **Open decisions.** How the final schedule reaches students: through the existing Base44 site, through this app's own frontend, or by export only (Excel/print, sent manually). Not decided — must be settled before M4, since it shapes what the review/export screens need to produce.
 
-Lesson chaining (lesson ends at next pickup) vs. H2 dead-time transfer, pending instructor's answer to Q1 (`docs/instructor-questions.md`).
+Q4 (chained leg vs. availability window): may a chained student's passenger leg (H2, §6.1) end after their own availability window? This currently conflicts with §4, which requires the whole lesson, including its drop-off, to fall inside a window listing the pickup place. Pending the instructor.
+
+Q6 (school-to-school chaining): do school-to-school `STANDARD` lessons (A1) happen in practice, and if so, can they be chained like home/mall lessons? Pending the instructor.
 
 **Later (not v1):** publish button sending each student their personal schedule (email first, e.g. Resend; WhatsApp click-to-chat links; calendar `.ics` attachments; send test to the instructor first; re-send only affected students; reply-to the instructor); direct connection to the website; per-student privacy rules for shared drop-offs; cross-week fairness (needs stored history); traffic-aware times.
 
@@ -218,11 +230,11 @@ Lesson chaining (lesson ends at next pickup) vs. H2 dead-time transfer, pending 
 | ID | Assumption |
 |---|---|
 | A1 | A `STANDARD` lesson drops off at its pickup place (home → home, mall → mall, school → school). School windows are used for `STANDARD` only |
-| A2 | For `DOUBLE`, the pickup must be an offered place (home or mall); the drop-off is the opposite place regardless of what the student offered for it |
-| A3 | The 7-minute limit is a heavily penalised target by default (soft), not a hard rule; the instructor can make it hard |
-| A4 | One lesson per student per day; the default request is one `STANDARD` lesson |
-| A5 | No transfer constraint before the day's first lesson or after its last |
-| A6 | First lesson of each student is worth 3, additional lessons 1, so nobody is starved to give another student a third lesson |
+| A2 | For `DOUBLE`, the pickup must be an offered place (home or mall); the drop-off is the opposite place regardless of what the student offered for it — **confirmed**: a chained lesson's leg always runs to that drop-off place, whichever side it's on |
+| A3 | Superseded by `transfer_target_minutes` (7, soft) and `transfer_max_minutes` (10, hard) on a chained leg (H2, §6.1); unchained transfers have no target or cap beyond the basic drive-time gap — **confirmed** (Q1, Q2, Q9) |
+| A4 | One lesson per student per day; the default request is one `STANDARD` lesson — **confirmed** (Q7) |
+| A5 | No transfer constraint before the day's first lesson or after its last — **confirmed** (Q8) |
+| A6 | First lesson of each student is worth 3, additional lessons 1, so nobody is starved to give another student a third lesson — **confirmed** (Q7) |
 | A7 | Free-flow drive times, no traffic |
 | A8 | One instructor, one car |
 | A9 | Lessons start on a 5-minute grid |

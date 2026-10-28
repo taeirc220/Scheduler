@@ -48,10 +48,10 @@ Local setup notes: Node 24 LTS and Python 3.12 are required. pytest's cache is d
 
 - One lesson unit = 40 min. `STANDARD` ("1.5") = 60 min, drop-off at the pickup place. `DOUBLE` = 80 min, pickup at home or mall, drop-off at the opposite one.
 - A student's window means the **whole lesson** must fit inside a window that lists the pickup place.
-- Consecutive lessons need a gap of at least the drive time from the previous drop-off to the next pickup. The target transfer is about 7 minutes (soft by default). **Pending Q1** in `docs/instructor-questions.md`: if lessons chain (the student drives to the next pickup), this gap rule changes. Don't implement H2 until it is answered.
+- Consecutive lessons are either **chained** (the student drives the previous student to their drop-off; no gap; that leg is part of the next lesson's time, soft target 7 min / hard cap 10 min) or **unchained** (the instructor drives alone to the next pickup; no target, just enough time to get there; minimising this alone-driving time is a solver objective). The solver picks freely per pair — see H2, SPEC §6.1, and `docs/instructor-answers.md`.
 - One car, one instructor; one lesson per student per day.
 - Location tags: `בית` home, `קניון איילון` mall, `בית הספר` school.
-- Blocked hours are already excluded by the website; the tool adds no working-hours limit.
+- The instructor enters his working days/hours each run (pre-filled from last week); every lesson, including a chained leg, must fall inside them (H6). Solve is blocked until he confirms them.
 
 ## How to work
 
