@@ -1,14 +1,15 @@
 # Decision: Google for geocoding and routing (provisional)
 
-Date: 2026-09-21. Status: **provisional** until the instructor's uncle checks five sample pairs
-in Google Maps. Full reports: `docs/geocoding-spike.md` (ORS), `docs/geocoding-spike-google.md`.
+Date: 2026-09-21. Status: **provisional** until the instructor reports typical drive times for 5
+real public-place pairs he drives regularly (part A of `docs/instructor-questions.md`), to compare
+with Google's times. Full reports: `docs/geocoding-spike.md` (ORS), `docs/geocoding-spike-google.md`.
 
 **Note (2026-09-23):** the fixture's 25 home addresses are synthetic, generated for testing, and
 may not correspond to real, existing addresses (§ "What was tested" below already flags this for
 the accuracy numbers). The same applies to the 5 sample pairs originally listed here for manual
 checking: because their endpoints are fictional addresses, they cannot be treated as evidence
-about real-world drive times either, and have been replaced. The uncle's real-world check now
-uses 5 real public-place pairs the instructor knows from regular driving
+about real-world drive times either, and have been replaced. The instructor's real-world check
+now uses 5 real public-place pairs the instructor knows from regular driving
 (`docs/instructor-questions.md`), not the fixture points. The geocoding **exactness** numbers
 below (homes/schools found) still stand as a measurement of the providers on this fixture, but
 should not be read as a measurement of accuracy on the instructor's actual student addresses.
@@ -35,8 +36,8 @@ same (distance ratio 1.00) and the two correlate at 0.90: Google is uniformly ab
 slower.
 
 **Both bars set in advance were missed** (homes 19 of 25, schools 6 of 9). The fixture's
-addresses are synthetic and may not all exist; the instructor is checking the 6 non-exact ones
-and will report how many exist, which shows how much of the shortfall is Google's.
+addresses are synthetic and may not all exist, so how much of the shortfall is Google's cannot be
+measured on this fixture; it will show on the instructor's real addresses.
 
 ## Decision
 
@@ -50,8 +51,10 @@ setting it to about 0.54 gives ORS-like times.
 
 - **Times too slow or too fast.** Too slow costs lessons; too fast makes an undrivable schedule.
   Mitigation: the instructor's check, `scripts/transfer_times.py`, and the visible scale.
-- **Wrong addresses that look exact.** Kept out by the street, city and area checks; flagged
-  results block Solve until fixed or acknowledged (SPEC §4, §8). In the fixture about a quarter
+- **Wrong addresses that look exact.** Kept out by the street, city and area checks. A flagged
+  result is never schedulable just because it was acknowledged: it needs a fix (edited address or
+  picked candidate), a pin inside the service area, or an explicit per-option override (SPEC §4,
+  §6.1 H5, §8). In the fixture about a quarter
   of homes needed attention, which is real weekly work for the instructor.
 - **Vendor.** A billing account with a card is required; usage is far inside the free tiers and
   capped locally (300 geocodes, 20 Places, 3,000 matrix elements a day).
@@ -67,7 +70,7 @@ setting it to about 0.54 gives ORS-like times.
 
 ## What would change the decision
 
-- The 6 non-exact addresses **do exist**, so Google truly fails on real addresses: add a second
+- Google fails often on the instructor's **real** student addresses: add a second
   geocoder or rely on candidate picking, and re-plan the weekly workload.
 - The current terms **forbid** the design (for example the caching or map clause): move
   routing to ORS with a geocoder whose terms allow it.

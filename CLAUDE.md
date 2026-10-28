@@ -30,7 +30,7 @@ Commands (Windows: `.\tasks.ps1 <task>`, same targets as the Makefile; use `make
 - `test`: pytest
 - `lint`: ruff, oxlint, and a frontend type-check/build
 
-Local setup notes: Node 24 LTS and Python 3.12 are required. pytest's cache is disabled because OneDrive locks `.pytest_cache`.
+Local setup notes: Node 24 LTS and Python 3.12 are required. pytest's cache is disabled (`-p no:cacheprovider` in `pyproject.toml`).
 
 ## Hard rules
 
@@ -48,7 +48,7 @@ Local setup notes: Node 24 LTS and Python 3.12 are required. pytest's cache is d
 
 - One lesson unit = 40 min. `STANDARD` ("1.5") = 60 min, drop-off at the pickup place. `DOUBLE` = 80 min, pickup at home or mall, drop-off at the opposite one.
 - A student's window means the **whole lesson** must fit inside a window that lists the pickup place.
-- Consecutive lessons need a gap of at least the drive time from the previous drop-off to the next pickup. The target transfer is about 7 minutes (soft by default).
+- Consecutive lessons need a gap of at least the drive time from the previous drop-off to the next pickup. The target transfer is about 7 minutes (soft by default). **Pending Q1** in `docs/instructor-questions.md`: if lessons chain (the student drives to the next pickup), this gap rule changes. Don't implement H2 until it is answered.
 - One car, one instructor; one lesson per student per day.
 - Location tags: `בית` home, `קניון איילון` mall, `בית הספר` school.
 - Blocked hours are already excluded by the website; the tool adds no working-hours limit.
