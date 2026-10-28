@@ -33,11 +33,13 @@ previous student to that student's drop-off point: home for STANDARD, the mall f
 ## Open decisions, answered later
 
 Recorded separately, after SPEC's "Open decisions" (§12) raised them as follow-ups to Part B.
+Numbered Q11/Q12, continuing past Part B's Q1-Q10, to avoid reusing those numbers for different
+questions.
 
-**Q4 (chained leg vs. availability window):** Yes. A chained student's passenger leg may end
+**Q11 (chained leg vs. availability window):** Yes. A chained student's passenger leg may end
 after their availability window.
 
-**Q6 (school-to-school chaining):** School-to-school lessons do not happen.
+**Q12 (school-to-school chaining):** School-to-school lessons do not happen.
 
 ## Part A (5 real drive-time pairs)
 
