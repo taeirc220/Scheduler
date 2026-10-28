@@ -25,6 +25,20 @@ class LessonType(StrEnum):
     DOUBLE = "DOUBLE"
 
 
+_DOUBLE_OPPOSITE = {Place.HOME: Place.MALL, Place.MALL: Place.HOME}
+
+
+def drop_place_for(lesson_type: LessonType, pickup_place: Place) -> Place | None:
+    """The required drop-off place for a lesson of this type, picked up at this place (SPEC
+    §3.1, A1/A2): the same place for STANDARD, the opposite of home/mall for DOUBLE. `None`
+    means this pickup place isn't legal for this type (e.g. DOUBLE picked up at school) -- shared
+    by `rules.validate()`'s shape check and the solver's candidate generation, so the rule is
+    defined once."""
+    if lesson_type == LessonType.STANDARD:
+        return pickup_place
+    return _DOUBLE_OPPOSITE.get(pickup_place)
+
+
 @dataclass(frozen=True)
 class Window:
     """One availability window as written in the export; times are minutes after midnight."""

@@ -20,14 +20,12 @@ from scheduler.models import (
     LessonType,
     Location,
     ParseResult,
-    Place,
     Schedule,
     Settings,
     Severity,
     Student,
+    drop_place_for,
 )
-
-_DOUBLE_OPPOSITE = {Place.HOME: Place.MALL, Place.MALL: Place.HOME}
 
 TravelMinutes = Callable[[Location, Location], float | None]
 
@@ -46,24 +44,20 @@ def _check_lesson_shape(lesson: Lesson, settings: Settings) -> Issue | None:
             detail=f"{lesson.lesson_type.value} must be {expected} min, "
                    f"got {lesson.end - lesson.start}",
         )
-    if lesson.lesson_type == LessonType.STANDARD:
-        if lesson.drop.place != lesson.pickup.place:
-            return Issue(
-                Severity.ERROR, "H1_SHAPE_DROP", student_id=lesson.student_id,
-                detail="STANDARD must drop off at the pickup place",
-            )
-        return None
-    opposite = _DOUBLE_OPPOSITE.get(lesson.pickup.place)
-    if opposite is None:
+    required_drop = drop_place_for(lesson.lesson_type, lesson.pickup.place)
+    if required_drop is None:
         return Issue(
             Severity.ERROR, "H1_SHAPE_PICKUP", student_id=lesson.student_id,
             detail="DOUBLE pickup must be home or mall",
         )
-    if lesson.drop.place != opposite:
-        return Issue(
-            Severity.ERROR, "H1_SHAPE_DROP", student_id=lesson.student_id,
-            detail="DOUBLE must drop off at the opposite place",
+    if lesson.drop.place != required_drop:
+        code = "H1_SHAPE_DROP"
+        detail = (
+            "STANDARD must drop off at the pickup place"
+            if lesson.lesson_type == LessonType.STANDARD
+            else "DOUBLE must drop off at the opposite place"
         )
+        return Issue(Severity.ERROR, code, student_id=lesson.student_id, detail=detail)
     return None
 
 
