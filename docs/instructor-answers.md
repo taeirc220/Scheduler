@@ -30,6 +30,15 @@ previous student to that student's drop-off point: home for STANDARD, the mall f
 
 **Q10:** Before each run, he will manually enter his working days and hours for the upcoming week.
 
+## Open decisions, answered later
+
+Recorded separately, after SPEC's "Open decisions" (§12) raised them as follow-ups to Part B.
+
+**Q4 (chained leg vs. availability window):** Yes. A chained student's passenger leg may end
+after their availability window.
+
+**Q6 (school-to-school chaining):** School-to-school lessons do not happen.
+
 ## Part A (5 real drive-time pairs)
 
 Deferred until real-data testing. It must be done before the solver runs on real data, and the
