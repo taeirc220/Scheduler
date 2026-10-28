@@ -135,7 +135,7 @@ def _check_overlap(schedule: Schedule) -> list[Issue]:
     return issues
 
 
-def _drive_minutes(
+def drive_minutes(
     origin: Location, destination: Location, travel_minutes: TravelMinutes, settings: Settings,
 ) -> float | None:
     """The scaled, whole-minute drive time for one leg (SPEC §5.1 `travel_time_scale`). Scaling
@@ -156,7 +156,7 @@ def _check_transfers(
         for prev, curr in zip(lessons, lessons[1:], strict=False):
             if curr.start < prev.end or curr.chained:
                 continue  # overlap is _check_overlap's job; chained pairs come later
-            drive = _drive_minutes(prev.drop, curr.pickup, travel_minutes, settings)
+            drive = drive_minutes(prev.drop, curr.pickup, travel_minutes, settings)
             if drive is None:
                 issues.append(Issue(
                     Severity.ERROR, "H2_TRAVEL_UNKNOWN", student_id=curr.student_id,
@@ -211,7 +211,7 @@ def _check_chain_legs(
             prev = lessons[index - 1]
             if prev.end != curr.start:
                 continue  # already reported by _check_chain_consistency
-            leg = _drive_minutes(curr.pickup, prev.drop, travel_minutes, settings)
+            leg = drive_minutes(curr.pickup, prev.drop, travel_minutes, settings)
             if leg is None:
                 issues.append(Issue(
                     Severity.ERROR, "H2_TRAVEL_UNKNOWN", student_id=curr.student_id,
