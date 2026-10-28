@@ -271,6 +271,22 @@ def _check_verified_locations(schedule: Schedule) -> list[Issue]:
     return issues
 
 
+def _check_working_hours(schedule: Schedule, settings: Settings) -> list[Issue]:
+    """H6 Working hours: every lesson, including a chained lesson's first leg, lies entirely
+    inside the instructor's working hours for that day (SPEC §6.1, §5.1 `working_hours`). The
+    leg is already part of the lesson's own start/end, so no special-casing is needed here."""
+    issues: list[Issue] = []
+    for lesson in schedule.lessons:
+        ranges = settings.ranges_for(lesson.day)
+        fits = any(r.start <= lesson.start and lesson.end <= r.end for r in ranges)
+        if not fits:
+            issues.append(Issue(
+                Severity.ERROR, "H6_OUTSIDE_HOURS", student_id=lesson.student_id,
+                detail=f"day {lesson.day}: lesson falls outside working hours",
+            ))
+    return issues
+
+
 def validate(
     schedule: Schedule,
     parsed: ParseResult,
@@ -308,5 +324,6 @@ def validate(
     issues.extend(_check_requests(schedule, requested_counts))
     issues.extend(_check_locked_lessons(schedule, locked_lessons))
     issues.extend(_check_verified_locations(schedule))
+    issues.extend(_check_working_hours(schedule, settings))
 
     return issues

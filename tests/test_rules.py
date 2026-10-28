@@ -16,6 +16,7 @@ from scheduler.models import (
     Severity,
     Student,
     Window,
+    WorkingRange,
 )
 from scheduler.rules import validate
 
@@ -23,8 +24,13 @@ HOME = Place.HOME
 MALL = Place.MALL
 
 
+_OPEN_DAY = (WorkingRange(0, 24 * 60),)
+
+
 def _settings(**overrides):
-    base = {"working_hours": {0: ()}}
+    # Every day wide open by default, so tests not about H6 don't need to think about it;
+    # H6's own tests override working_hours explicitly.
+    base = {"working_hours": {day: _OPEN_DAY for day in range(6)}}
     base.update(overrides)
     return Settings(**base)
 
@@ -498,6 +504,57 @@ def test_verified_locations_pass():
     lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)  # verified by default
     issues = validate(Schedule((lesson,)), _parsed(student), _settings())
     assert "H5_UNVERIFIED" not in _codes(issues)
+
+
+# --- H6 working hours -------------------------------------------------------------------------
+
+
+def test_lesson_inside_working_hours_passes():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    settings = _settings(working_hours={0: (WorkingRange(480, 600),)})
+    issues = validate(Schedule((lesson,)), _parsed(student), settings)
+    assert "H6_OUTSIDE_HOURS" not in _codes(issues)
+
+
+def test_lesson_starting_before_working_hours_fails():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    settings = _settings(working_hours={0: (WorkingRange(500, 600),)})
+    issues = validate(Schedule((lesson,)), _parsed(student), settings)
+    assert "H6_OUTSIDE_HOURS" in _codes(issues)
+
+
+def test_lesson_ending_after_working_hours_fails():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    settings = _settings(working_hours={0: (WorkingRange(480, 520),)})
+    issues = validate(Schedule((lesson,)), _parsed(student), settings)
+    assert "H6_OUTSIDE_HOURS" in _codes(issues)
+
+
+def test_day_with_no_working_hours_is_a_day_off():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    settings = _settings(working_hours={})
+    issues = validate(Schedule((lesson,)), _parsed(student), settings)
+    assert "H6_OUTSIDE_HOURS" in _codes(issues)
+
+
+def test_chained_leg_crossing_the_working_hours_boundary_fails():
+    # The chain leg is part of lesson j's own time, so a day ending right at the previous
+    # lesson's end leaves no room for the chained lesson that follows it.
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True),
+    )
+    settings = _settings(working_hours={0: (WorkingRange(480, 560),)})  # day ends mid-chain
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), settings, travel_minutes=_fixed_travel(0),
+    )
+    assert "H6_OUTSIDE_HOURS" in _codes(issues)
 
 
 def test_valid_schedule_has_no_issues():
