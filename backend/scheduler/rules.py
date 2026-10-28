@@ -236,12 +236,48 @@ def _check_chain_legs(
     return issues
 
 
+def _check_locked_lessons(
+    schedule: Schedule, locked_lessons: tuple[Lesson, ...] | None,
+) -> list[Issue]:
+    """H4 Locked lessons: set by the instructor, fixed and respected on re-solve (SPEC §6.1)."""
+    if not locked_lessons:
+        return []
+    present = set(schedule.lessons)
+    issues: list[Issue] = []
+    for locked in locked_lessons:
+        if locked not in present:
+            issues.append(Issue(
+                Severity.ERROR, "H4_LOCK_VIOLATED", student_id=locked.student_id,
+                detail=f"day {locked.day}: locked lesson is missing or was changed",
+            ))
+    return issues
+
+
+def _check_verified_locations(schedule: Schedule) -> list[Issue]:
+    """H5 Verified location: an option is schedulable only if its place has a verified location
+    (SPEC §6.1). A lesson that made it into the schedule must use verified locations only."""
+    issues: list[Issue] = []
+    for lesson in schedule.lessons:
+        if not lesson.pickup.verified:
+            issues.append(Issue(
+                Severity.ERROR, "H5_UNVERIFIED", student_id=lesson.student_id,
+                detail=f"day {lesson.day}: pickup location is not verified",
+            ))
+        if not lesson.drop.verified:
+            issues.append(Issue(
+                Severity.ERROR, "H5_UNVERIFIED", student_id=lesson.student_id,
+                detail=f"day {lesson.day}: drop-off location is not verified",
+            ))
+    return issues
+
+
 def validate(
     schedule: Schedule,
     parsed: ParseResult,
     settings: Settings,
     travel_minutes: TravelMinutes | None = None,
     requested_counts: dict[str, int] | None = None,
+    locked_lessons: tuple[Lesson, ...] | None = None,
 ) -> list[Issue]:
     """Check every hard constraint (SPEC §6.1). Returns one `Issue` per violation; an empty list
     means the schedule is valid. `travel_minutes` is required for the H2 transfer checks; without
@@ -270,5 +306,7 @@ def validate(
         issues.extend(_check_transfers(schedule, settings, travel_minutes))
         issues.extend(_check_chain_legs(schedule, settings, travel_minutes))
     issues.extend(_check_requests(schedule, requested_counts))
+    issues.extend(_check_locked_lessons(schedule, locked_lessons))
+    issues.extend(_check_verified_locations(schedule))
 
     return issues

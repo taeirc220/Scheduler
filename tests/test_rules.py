@@ -430,6 +430,76 @@ def test_double_ending_at_mall_chains_into_mall_pickup_with_zero_leg():
     assert issues == []
 
 
+# --- H4 locked lessons ------------------------------------------------------------------------
+
+
+def test_missing_locked_lesson_fails():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    locked = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    # the re-solved schedule doesn't contain the locked lesson at all
+    issues = validate(
+        Schedule(()), _parsed(student), _settings(), locked_lessons=(locked,),
+    )
+    assert "H4_LOCK_VIOLATED" in _codes(issues)
+
+
+def test_altered_locked_lesson_fails():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    locked = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    moved = _lesson("S1", 0, 490, 550, LessonType.STANDARD, HOME, HOME)  # moved 10 min
+    issues = validate(
+        Schedule((moved,)), _parsed(student), _settings(), locked_lessons=(locked,),
+    )
+    assert "H4_LOCK_VIOLATED" in _codes(issues)
+
+
+def test_respected_locked_lesson_passes():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    locked = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    issues = validate(
+        Schedule((locked,)), _parsed(student), _settings(), locked_lessons=(locked,),
+    )
+    assert "H4_LOCK_VIOLATED" not in _codes(issues)
+
+
+def test_no_locked_lessons_skips_that_check():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    issues = validate(Schedule(()), _parsed(student), _settings())
+    assert "H4_LOCK_VIOLATED" not in _codes(issues)
+
+
+# --- H5 verified location ---------------------------------------------------------------------
+
+
+def test_unverified_pickup_fails():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    lesson = _lesson(
+        "S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME,
+        pickup=Location(HOME, "S1:home", verified=False),
+        drop=Location(HOME, "S1:home", verified=False),
+    )
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    assert "H5_UNVERIFIED" in _codes(issues)
+
+
+def test_unverified_drop_fails():
+    lesson = _lesson(
+        "S1", 0, 480, 560, LessonType.DOUBLE, HOME, MALL,
+        pickup=Location(HOME, "S1:home", verified=True),
+        drop=Location(MALL, "mall", verified=False),
+    )
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    assert "H5_UNVERIFIED" in _codes(issues)
+
+
+def test_verified_locations_pass():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)  # verified by default
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    assert "H5_UNVERIFIED" not in _codes(issues)
+
+
 def test_valid_schedule_has_no_issues():
     student = _student("S1", [Window(0, 480, 540, (HOME,))])
     lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
