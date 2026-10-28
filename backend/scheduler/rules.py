@@ -176,6 +176,66 @@ def _check_transfers(
     return issues
 
 
+def _check_chain_consistency(schedule: Schedule) -> list[Issue]:
+    """H2 chained pairs must be back-to-back with a previous lesson that day: the first lesson
+    of a day can't be chained, and a chained lesson must start exactly when the previous one
+    ends (SPEC §6.1). Needs no travel time, so it always runs."""
+    issues: list[Issue] = []
+    for day, lessons in _by_day(schedule).items():
+        for index, curr in enumerate(lessons):
+            if not curr.chained:
+                continue
+            if index == 0:
+                issues.append(Issue(
+                    Severity.ERROR, "H2_CHAIN_NOT_CONSECUTIVE", student_id=curr.student_id,
+                    detail=f"day {day}: the first lesson of the day can't be chained",
+                ))
+                continue
+            prev = lessons[index - 1]
+            if prev.end != curr.start:
+                issues.append(Issue(
+                    Severity.ERROR, "H2_CHAIN_NOT_CONSECUTIVE", student_id=curr.student_id,
+                    detail=f"day {day}: a chained lesson must start exactly when the "
+                           f"previous one ends",
+                ))
+    return issues
+
+
+def _check_chain_legs(
+    schedule: Schedule, settings: Settings, travel_minutes: TravelMinutes,
+) -> list[Issue]:
+    """H2 chained leg: at most transfer_max_minutes (hard); over transfer_target_minutes is a
+    warning here and a penalty in the solver's objective (§6.2)."""
+    issues: list[Issue] = []
+    for day, lessons in _by_day(schedule).items():
+        for index, curr in enumerate(lessons):
+            if not curr.chained or index == 0:
+                continue
+            prev = lessons[index - 1]
+            if prev.end != curr.start:
+                continue  # already reported by _check_chain_consistency
+            leg = _drive_minutes(curr.pickup, prev.drop, travel_minutes, settings)
+            if leg is None:
+                issues.append(Issue(
+                    Severity.ERROR, "H2_TRAVEL_UNKNOWN", student_id=curr.student_id,
+                    detail=f"day {day}: no travel time available for the chain leg",
+                ))
+                continue
+            if leg > settings.transfer_max_minutes:
+                issues.append(Issue(
+                    Severity.ERROR, "H2_CHAIN_LEG_TOO_LONG", student_id=curr.student_id,
+                    detail=f"day {day}: chain leg {leg} min, max is "
+                           f"{settings.transfer_max_minutes} min",
+                ))
+            elif leg > settings.transfer_target_minutes:
+                issues.append(Issue(
+                    Severity.WARNING, "H2_CHAIN_LEG_OVER_TARGET", student_id=curr.student_id,
+                    detail=f"day {day}: chain leg {leg} min, target is "
+                           f"{settings.transfer_target_minutes} min",
+                ))
+    return issues
+
+
 def validate(
     schedule: Schedule,
     parsed: ParseResult,
@@ -205,8 +265,10 @@ def validate(
             issues.append(window_issue)
 
     issues.extend(_check_overlap(schedule))
+    issues.extend(_check_chain_consistency(schedule))
     if travel_minutes is not None:
         issues.extend(_check_transfers(schedule, settings, travel_minutes))
+        issues.extend(_check_chain_legs(schedule, settings, travel_minutes))
     issues.extend(_check_requests(schedule, requested_counts))
 
     return issues

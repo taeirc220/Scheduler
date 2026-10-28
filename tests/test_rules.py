@@ -13,6 +13,7 @@ from scheduler.models import (
     Place,
     Schedule,
     Settings,
+    Severity,
     Student,
     Window,
 )
@@ -314,6 +315,119 @@ def test_travel_time_scale_is_applied_exactly_once():
         travel_minutes=_fixed_travel(5),
     )
     assert "H2_GAP_TOO_SHORT" not in _codes(issues_ok)
+
+
+# --- H2 chained pairs -------------------------------------------------------------------------
+
+
+def test_first_lesson_of_day_cannot_be_chained():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    lesson = _lesson(
+        "S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME, chained=True,
+    )
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    assert "H2_CHAIN_NOT_CONSECUTIVE" in _codes(issues)
+
+
+def test_chained_lesson_with_a_gap_before_it_fails():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        # starts 10 min after the previous ends, not exactly when it ends
+        _lesson("S2", 0, 550, 610, LessonType.STANDARD, HOME, HOME, chained=True),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(0),
+    )
+    assert "H2_CHAIN_NOT_CONSECUTIVE" in _codes(issues)
+
+
+def test_chained_lesson_back_to_back_passes_consistency():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(0),
+    )
+    assert "H2_CHAIN_NOT_CONSECUTIVE" not in _codes(issues)
+
+
+def test_chain_leg_within_target_has_no_warning():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(7),
+    )
+    assert "H2_CHAIN_LEG_OVER_TARGET" not in _codes(issues)
+    assert "H2_CHAIN_LEG_TOO_LONG" not in _codes(issues)
+
+
+def test_chain_leg_over_target_under_max_is_a_warning_not_an_error():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(9),
+    )
+    warnings = [i for i in issues if i.code == "H2_CHAIN_LEG_OVER_TARGET"]
+    assert len(warnings) == 1
+    assert warnings[0].severity == Severity.WARNING
+    assert "H2_CHAIN_LEG_TOO_LONG" not in _codes(issues)
+
+
+def test_chain_leg_over_max_is_a_hard_error():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(11),
+    )
+    errors = [i for i in issues if i.code == "H2_CHAIN_LEG_TOO_LONG"]
+    assert len(errors) == 1
+    assert errors[0].severity == Severity.ERROR
+
+
+def test_chain_leg_travel_unknown_is_an_issue_not_an_exception():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(),
+        travel_minutes=_fixed_travel(None),
+    )
+    assert "H2_TRAVEL_UNKNOWN" in _codes(issues)
+
+
+def test_double_ending_at_mall_chains_into_mall_pickup_with_zero_leg():
+    # SPEC §6.2's mall-chaining example: a DOUBLE dropping at the mall, then a lesson picked up
+    # at the mall, chains with a zero-minute leg.
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (MALL,))])
+    lessons = (
+        _lesson("S1", 0, 480, 560, LessonType.DOUBLE, HOME, MALL),  # drops at the mall
+        _lesson("S2", 0, 560, 620, LessonType.STANDARD, MALL, MALL, chained=True),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(0),
+    )
+    assert issues == []
 
 
 def test_valid_schedule_has_no_issues():
