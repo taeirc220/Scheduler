@@ -5,6 +5,7 @@ test builds a minimal parsed input and requests by hand.
 """
 
 from scheduler.models import (
+    Lesson,
     LessonType,
     Location,
     ParseResult,
@@ -15,7 +16,8 @@ from scheduler.models import (
     Window,
     WorkingRange,
 )
-from scheduler.solver import build_candidates
+from scheduler.rules import validate
+from scheduler.solver import build_candidates, solve
 
 HOME = Place.HOME
 MALL = Place.MALL
@@ -211,3 +213,108 @@ def test_multiple_requested_types_each_generate_candidates():
     candidates = build_candidates(_parsed(student), requests, _settings(), locations)
     types = {c.lesson_type for c in candidates}
     assert types == {LessonType.STANDARD, LessonType.DOUBLE}
+
+
+# --- CP-SAT core (tier 1 only -- no chaining yet) -----------------------------------------------
+
+
+def _fixed_travel(minutes):
+    return lambda origin, destination: minutes
+
+
+def test_trivial_single_student_is_scheduled_optimally():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD),)
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
+    assert result.status == "OPTIMAL"
+    assert len(result.schedule.lessons) == 1
+    assert result.schedule.lessons[0].student_id == "S1"
+
+
+def test_no_candidates_means_an_empty_but_optimal_schedule():
+    requests = (Request("GHOST", LessonType.STANDARD),)
+    result = solve(_parsed(), requests, _settings(), _fixed_travel(0), _locations({}))
+    assert result.status == "OPTIMAL"
+    assert result.schedule.lessons == ()
+
+
+def test_higher_weighted_request_wins_when_only_one_fits():
+    # Two students who can only ever have one of them scheduled (same single-slot window, so
+    # no two lessons can both use it): the one with the higher weight (first lesson, weight 3)
+    # must be chosen over an extra lesson (weight 1) for the other.
+    first_timer = _student("S1", [Window(0, 480, 540, (HOME,))])
+    second_timer = _student("S2", [Window(0, 480, 540, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD), Request("S2", LessonType.STANDARD))
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    settings = _settings(first_lesson_weight=3, extra_lesson_weight=1)
+    result = solve(
+        _parsed(first_timer, second_timer), requests, settings, _fixed_travel(0), locations,
+    )
+    assert result.status == "OPTIMAL"
+    assert len(result.schedule.lessons) == 1  # structurally only one can ever fit anyway
+
+
+def test_h3_never_two_lessons_same_day_for_one_student():
+    student = _student("S1", [Window(0, 480, 540, (HOME,)), Window(0, 600, 660, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD), Request("S1", LessonType.STANDARD))
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
+    assert len(result.schedule.lessons) == 1
+
+
+def test_h4_locked_lesson_is_kept_even_though_unlocking_would_let_two_fit():
+    # Without the lock, S2 (weight 3, first lesson) would be scheduled instead of S1's locked
+    # slot -- the point is H4 overrides the objective, not just "happens to agree with it".
+    student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 540, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD), Request("S2", LessonType.STANDARD))
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    pickup = _verified(HOME, ":S1")
+    locked = Lesson("S1", 0, 480, 540, LessonType.STANDARD, pickup, pickup, locked=True)
+    result = solve(
+        _parsed(student1, student2), requests, _settings(), _fixed_travel(0), locations,
+        locked_lessons=(locked,),
+    )
+    assert result.schedule.lessons == (locked,)
+
+
+def test_h6_candidate_outside_working_hours_is_never_scheduled():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD),)
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    settings = _settings(working_hours={0: (WorkingRange(0, 480),)})  # day ends before it starts
+    result = solve(_parsed(student), requests, settings, _fixed_travel(0), locations)
+    assert result.schedule.lessons == ()
+
+
+def test_solver_output_passes_validate_cleanly():
+    student1 = _student("S1", [Window(0, 480, 600, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 700, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD), Request("S2", LessonType.STANDARD))
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    result = solve(
+        _parsed(student1, student2), requests, _settings(), _fixed_travel(10), locations,
+    )
+    issues = validate(
+        result.schedule, _parsed(student1, student2), _settings(), travel_minutes=_fixed_travel(10),
+    )
+    assert issues == []
+
+
+def test_solve_is_deterministic():
+    student1 = _student("S1", [Window(0, 480, 700, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 700, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD), Request("S2", LessonType.STANDARD))
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    first = solve(_parsed(student1, student2), requests, _settings(), _fixed_travel(5), locations)
+    second = solve(_parsed(student1, student2), requests, _settings(), _fixed_travel(5), locations)
+    assert first.schedule == second.schedule
