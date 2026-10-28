@@ -1,8 +1,11 @@
-"""Tests for `validate()` (SPEC §6). Built up across M2's steps.
+"""Tests for `validate()` (SPEC §6).
 
-This step covers the lesson-shape check, H1 (window fit) and H3 (per student). Each test builds
-a minimal schedule and parsed input by hand; no fixture file or geocoding is needed.
+Per-rule tests build a minimal schedule and parsed input by hand. The one integration test at the
+end runs against the real anonymised fixture, to check the rules agree with the parser's actual
+output and not just with hand-shaped test data.
 """
+
+from pathlib import Path
 
 from scheduler.models import (
     Issue,
@@ -18,10 +21,12 @@ from scheduler.models import (
     Window,
     WorkingRange,
 )
+from scheduler.parser import parse_workbook
 from scheduler.rules import validate
 
 HOME = Place.HOME
 MALL = Place.MALL
+FIXTURE = Path(__file__).parent / "fixtures" / "sample_week_anonymized.xlsx"
 
 
 _OPEN_DAY = (WorkingRange(0, 24 * 60),)
@@ -563,4 +568,38 @@ def test_valid_schedule_has_no_issues():
     issues = validate(
         Schedule((lesson,)), _parsed(student), _settings(), requested_counts={"S1": 1},
     )
+    assert issues == []
+
+
+# --- integration: the real fixture ---------------------------------------------------------
+
+
+def test_fixture_schedule_passes_validate():
+    """Two real students, each a 60-min STANDARD built from their own actual home availability,
+    on two different days. Exercises the parser's real output against validate(), not just
+    hand-built test data."""
+    parsed = parse_workbook(FIXTURE)
+    candidates = (
+        (student, option)
+        for student in parsed.students
+        for option in student.options
+        if option.place == HOME and option.end - option.start >= 60
+    )
+
+    lessons = []
+    used_days: set[int] = set()
+    for student, option in candidates:
+        if option.day in used_days:
+            continue
+        pickup = Location(HOME, f"{student.id}:home")
+        lessons.append(_lesson(
+            student.id, option.day, option.start, option.start + 60,
+            LessonType.STANDARD, HOME, HOME, pickup=pickup, drop=pickup,
+        ))
+        used_days.add(option.day)
+        if len(lessons) == 2:
+            break
+
+    assert len(lessons) == 2, "fixture sanity: expected at least 2 usable home options"
+    issues = validate(Schedule(tuple(lessons)), parsed, _settings())
     assert issues == []

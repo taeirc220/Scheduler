@@ -3,8 +3,11 @@
 `validate()` is the single source of truth (CLAUDE.md): the solver, the UI's live checks and the
 tests all call it. No rule is implemented anywhere else.
 
-Built up across M2's steps; this step covers the lesson-shape check, H1 (window fit) and H3 (per
-student). H2, H4, H5 and H6 follow in later steps.
+Checks, in the order `validate()` runs them: lesson shape (duration and drop place match the
+lesson's type), H1 (window fit), H2 (one car: overlap, chained consistency and leg length,
+unchained gap), H3 (per student), H4 (locked lessons), H5 (verified location), H6 (working
+hours). `travel_minutes` is required for H2's drive-time checks; a caller that doesn't supply it
+gets every other rule checked, with those skipped.
 """
 
 import math
@@ -326,4 +329,6 @@ def validate(
     issues.extend(_check_verified_locations(schedule))
     issues.extend(_check_working_hours(schedule, settings))
 
-    return issues
+    # Deterministic order (CLAUDE.md): same input and settings always give the same issue list,
+    # regardless of dict/set iteration order inside the individual checks above.
+    return sorted(issues, key=lambda issue: (issue.student_id or "", issue.code, issue.detail))
