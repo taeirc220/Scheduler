@@ -190,3 +190,48 @@ class ParseResult:
     def option_count(self) -> int:
         """Raw (window, place) pairs as parsed, before merging."""
         return sum(len(w.places) for s in self.students for w in s.windows)
+
+
+@dataclass(frozen=True)
+class Request:
+    """One of a student's requested lessons (SPEC §6.3). A student may hold several, e.g. two
+    STANDARD requests, each schedulable on a different day. `priority_multiplier` is the
+    optional per-student priority multiplier the review screen can set (§6.2, objective 1)."""
+
+    student_id: str
+    lesson_type: LessonType
+    priority_multiplier: float = 1.0
+
+
+# Reason codes for an unscheduled request (SPEC §7), in the order they're checked: the most
+# specific structural reason wins; NO_FREE_SLOT is the catch-all once every other one is ruled
+# out (a real, otherwise-feasible candidate existed but lost to higher-value lessons).
+UNSCHEDULED_REASONS = (
+    "NO_AVAILABILITY",
+    "WINDOW_TOO_SHORT",
+    "ADDRESS_MISSING_OR_FAILED",
+    "SCHOOL_UNRESOLVED",
+    "LOCATION_UNVERIFIED",
+    "OUTSIDE_WORKING_HOURS",
+    "NO_FREE_SLOT",
+)
+
+
+@dataclass(frozen=True)
+class Unscheduled:
+    """One request that didn't make it into the schedule, with its reason (SPEC §7)."""
+
+    student_id: str
+    lesson_type: LessonType
+    reason: str
+
+
+@dataclass(frozen=True)
+class SolveResult:
+    """The solver's output (SPEC §7): the schedule, its optimisation status and gap, and every
+    unscheduled request with a reason. `status` is "OPTIMAL" or "FEASIBLE"."""
+
+    schedule: Schedule
+    status: str
+    objective_gap: float
+    unscheduled: tuple[Unscheduled, ...]
