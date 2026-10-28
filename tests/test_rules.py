@@ -206,6 +206,116 @@ def test_requested_counts_omitted_skips_that_check():
     assert "H3_OVER_REQUESTED" not in _codes(issues)
 
 
+# --- H2 overlap and unchained transfers -----------------------------------------------------
+
+
+def _fixed_travel(minutes):
+    """A travel_minutes double that always returns the same raw (unscaled) drive time."""
+    return lambda origin, destination: minutes
+
+
+def test_overlapping_lessons_fail_even_without_travel_minutes():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 500, 560, LessonType.STANDARD, HOME, HOME),  # starts before S1 ends
+    )
+    issues = validate(Schedule(lessons), _parsed(student, other), _settings())
+    assert "H2_OVERLAP" in _codes(issues)
+
+
+def test_unchained_gap_too_short_fails():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 545, 605, LessonType.STANDARD, HOME, HOME),  # only 5 min gap
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(7),
+    )
+    assert "H2_GAP_TOO_SHORT" in _codes(issues)
+
+
+def test_unchained_gap_exactly_enough_passes():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 547, 607, LessonType.STANDARD, HOME, HOME),  # 7-min gap
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(7),
+    )
+    assert "H2_GAP_TOO_SHORT" not in _codes(issues)
+
+
+def test_unchained_gap_includes_pickup_buffer():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 547, 607, LessonType.STANDARD, HOME, HOME),  # 7-min gap, no more
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(pickup_buffer_minutes=2),
+        travel_minutes=_fixed_travel(7),
+    )
+    assert "H2_GAP_TOO_SHORT" in _codes(issues)  # needs 7 + 2 = 9 now
+
+
+def test_travel_minutes_omitted_skips_transfer_checks():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 541, 601, LessonType.STANDARD, HOME, HOME),  # 1-min gap, clearly short
+    )
+    issues = validate(Schedule(lessons), _parsed(student, other), _settings())
+    assert "H2_GAP_TOO_SHORT" not in _codes(issues)
+    assert "H2_TRAVEL_UNKNOWN" not in _codes(issues)
+
+
+def test_travel_minutes_returning_none_is_an_issue_not_an_exception():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 600, 660, LessonType.STANDARD, HOME, HOME),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(None),
+    )
+    assert "H2_TRAVEL_UNKNOWN" in _codes(issues)
+
+
+def test_travel_time_scale_is_applied_exactly_once():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    # raw drive time is 5 min; scale 2.0 means 10 min is required -- not 5 (unscaled) or
+    # 20 (scaled twice).
+    lessons_short = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 549, 609, LessonType.STANDARD, HOME, HOME),  # 9-min gap: fails
+    )
+    issues_short = validate(
+        Schedule(lessons_short), _parsed(student, other), _settings(travel_time_scale=2.0),
+        travel_minutes=_fixed_travel(5),
+    )
+    assert "H2_GAP_TOO_SHORT" in _codes(issues_short)
+
+    lessons_ok = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 550, 610, LessonType.STANDARD, HOME, HOME),  # 10-min gap: passes
+    )
+    issues_ok = validate(
+        Schedule(lessons_ok), _parsed(student, other), _settings(travel_time_scale=2.0),
+        travel_minutes=_fixed_travel(5),
+    )
+    assert "H2_GAP_TOO_SHORT" not in _codes(issues_ok)
+
+
 def test_valid_schedule_has_no_issues():
     student = _student("S1", [Window(0, 480, 540, (HOME,))])
     lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)

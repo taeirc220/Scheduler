@@ -7,12 +7,15 @@ Built up across M2's steps; this step covers the lesson-shape check, H1 (window 
 student). H2, H4, H5 and H6 follow in later steps.
 """
 
+import math
 from collections import defaultdict
+from collections.abc import Callable
 
 from scheduler.models import (
     Issue,
     Lesson,
     LessonType,
+    Location,
     ParseResult,
     Place,
     Schedule,
@@ -22,6 +25,8 @@ from scheduler.models import (
 )
 
 _DOUBLE_OPPOSITE = {Place.HOME: Place.MALL, Place.MALL: Place.HOME}
+
+TravelMinutes = Callable[[Location, Location], float | None]
 
 
 def _student_by_id(parsed: ParseResult, student_id: str) -> Student | None:
@@ -111,14 +116,76 @@ def _check_requests(
     return issues
 
 
+def _by_day(schedule: Schedule) -> dict[int, list[Lesson]]:
+    by_day: dict[int, list[Lesson]] = defaultdict(list)
+    for lesson in schedule.lessons:
+        by_day[lesson.day].append(lesson)
+    return {
+        day: sorted(lessons, key=lambda lesson: lesson.start) for day, lessons in by_day.items()
+    }
+
+
+def _check_overlap(schedule: Schedule) -> list[Issue]:
+    """H2 One car: lessons on a day never overlap. Needs no travel time, so it always runs."""
+    issues: list[Issue] = []
+    for day, lessons in _by_day(schedule).items():
+        for prev, curr in zip(lessons, lessons[1:], strict=False):
+            if curr.start < prev.end:
+                issues.append(Issue(
+                    Severity.ERROR, "H2_OVERLAP", student_id=curr.student_id,
+                    detail=f"day {day}: overlaps the previous lesson",
+                ))
+    return issues
+
+
+def _drive_minutes(
+    origin: Location, destination: Location, travel_minutes: TravelMinutes, settings: Settings,
+) -> float | None:
+    """The scaled, whole-minute drive time for one leg (SPEC §5.1 `travel_time_scale`). Scaling
+    happens exactly once, here, regardless of which rule needs a drive time."""
+    raw = travel_minutes(origin, destination)
+    if raw is None:
+        return None
+    return math.ceil(raw * settings.travel_time_scale)
+
+
+def _check_transfers(
+    schedule: Schedule, settings: Settings, travel_minutes: TravelMinutes,
+) -> list[Issue]:
+    """H2 unchained transfers: the instructor drives alone, with at least enough time to get
+    there plus the buffer (SPEC §6.1). Chained pairs are checked in a later step."""
+    issues: list[Issue] = []
+    for day, lessons in _by_day(schedule).items():
+        for prev, curr in zip(lessons, lessons[1:], strict=False):
+            if curr.start < prev.end or curr.chained:
+                continue  # overlap is _check_overlap's job; chained pairs come later
+            drive = _drive_minutes(prev.drop, curr.pickup, travel_minutes, settings)
+            if drive is None:
+                issues.append(Issue(
+                    Severity.ERROR, "H2_TRAVEL_UNKNOWN", student_id=curr.student_id,
+                    detail=f"day {day}: no travel time available for this transfer",
+                ))
+                continue
+            required_gap = drive + settings.pickup_buffer_minutes
+            gap = curr.start - prev.end
+            if gap < required_gap:
+                issues.append(Issue(
+                    Severity.ERROR, "H2_GAP_TOO_SHORT", student_id=curr.student_id,
+                    detail=f"day {day}: gap {gap} min, needs {required_gap} min",
+                ))
+    return issues
+
+
 def validate(
     schedule: Schedule,
     parsed: ParseResult,
     settings: Settings,
+    travel_minutes: TravelMinutes | None = None,
     requested_counts: dict[str, int] | None = None,
 ) -> list[Issue]:
     """Check every hard constraint (SPEC §6.1). Returns one `Issue` per violation; an empty list
-    means the schedule is valid."""
+    means the schedule is valid. `travel_minutes` is required for the H2 transfer checks; without
+    it (e.g. in a test that doesn't need them), those checks are skipped."""
     issues: list[Issue] = []
 
     for lesson in schedule.lessons:
@@ -137,6 +204,9 @@ def validate(
         if window_issue is not None:
             issues.append(window_issue)
 
+    issues.extend(_check_overlap(schedule))
+    if travel_minutes is not None:
+        issues.extend(_check_transfers(schedule, settings, travel_minutes))
     issues.extend(_check_requests(schedule, requested_counts))
 
     return issues
