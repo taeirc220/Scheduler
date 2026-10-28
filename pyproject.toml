@@ -8,7 +8,8 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "python-multipart>=0.0.9",
     "openpyxl>=3.1",
-    "ortools>=9.10",
+    "ortools==9.15.6755",  # pinned: CP-SAT's search behaviour can change between versions,
+                            # and determinism (SPEC §11) means solving on the exact same solver
     "httpx>=0.27",
     "python-dotenv>=1.0",
 ]
