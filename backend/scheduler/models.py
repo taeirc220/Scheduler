@@ -18,6 +18,13 @@ class Severity(StrEnum):
     WARNING = "warning"
 
 
+class LessonType(StrEnum):
+    """SPEC §3.1. Durations are settings, not constants; see `Settings.minutes_for`."""
+
+    STANDARD = "STANDARD"
+    DOUBLE = "DOUBLE"
+
+
 @dataclass(frozen=True)
 class Window:
     """One availability window as written in the export; times are minutes after midnight."""
@@ -74,6 +81,73 @@ class Student:
     @property
     def options(self) -> tuple[Option, ...]:
         return merge_windows(self.windows)
+
+
+@dataclass(frozen=True)
+class WorkingRange:
+    """One working-hours range on one day (SPEC §5.1 `working_hours`)."""
+
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Per-run settings (SPEC §5.1). `working_hours` is a required input, not a default (§2):
+    a day missing from it, or mapped to an empty tuple, is a day off."""
+
+    working_hours: dict[int, tuple[WorkingRange, ...]]
+    standard_minutes: int = 60
+    double_minutes: int = 80
+    time_step_minutes: int = 5
+    transfer_target_minutes: int = 7
+    transfer_max_minutes: int = 10
+    pickup_buffer_minutes: int = 0
+    travel_time_scale: float = 1.0
+    first_lesson_weight: int = 3
+    extra_lesson_weight: int = 1
+    solver_time_limit_seconds: int = 60
+
+    def minutes_for(self, lesson_type: LessonType) -> int:
+        return self.standard_minutes if lesson_type == LessonType.STANDARD else self.double_minutes
+
+    def ranges_for(self, day: int) -> tuple[WorkingRange, ...]:
+        return self.working_hours.get(day, ())
+
+
+@dataclass(frozen=True)
+class Location:
+    """A pickup or drop point used by a lesson.
+
+    `key` identifies the point for the routing provider / test doubles (e.g. a student ID plus
+    place, or a Places-list entry); it is never an address (CLAUDE.md). `verified` is H5's
+    verified-location flag (SPEC §6.1): a lesson may only use a `Location` with `verified=True`.
+    """
+
+    place: Place
+    key: str
+    verified: bool = True
+
+
+@dataclass(frozen=True)
+class Lesson:
+    """One scheduled lesson (SPEC §6). `chained` marks a lesson whose first leg (H2) carries the
+    previous student to their drop-off; `end` is this lesson's own end, including that leg."""
+
+    student_id: str
+    day: int
+    start: int
+    end: int
+    lesson_type: LessonType
+    pickup: Location
+    drop: Location
+    chained: bool = False
+    locked: bool = False
+
+
+@dataclass(frozen=True)
+class Schedule:
+    lessons: tuple[Lesson, ...]
 
 
 @dataclass(frozen=True)
