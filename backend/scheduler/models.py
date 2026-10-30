@@ -25,18 +25,22 @@ class LessonType(StrEnum):
     DOUBLE = "DOUBLE"
 
 
-_DOUBLE_OPPOSITE = {Place.HOME: Place.MALL, Place.MALL: Place.HOME}
+_STANDARD_DROP = {Place.HOME: Place.HOME, Place.MALL: Place.MALL, Place.SCHOOL: Place.HOME}
+_DOUBLE_DROP = {Place.HOME: Place.MALL, Place.MALL: Place.HOME, Place.SCHOOL: Place.MALL}
 
 
 def drop_place_for(lesson_type: LessonType, pickup_place: Place) -> Place | None:
     """The required drop-off place for a lesson of this type, picked up at this place (SPEC
-    §3.1, A1/A2): the same place for STANDARD, the opposite of home/mall for DOUBLE. `None`
-    means this pickup place isn't legal for this type (e.g. DOUBLE picked up at school) -- shared
-    by `rules.validate()`'s shape check and the solver's candidate generation, so the rule is
-    defined once."""
-    if lesson_type == LessonType.STANDARD:
-        return pickup_place
-    return _DOUBLE_OPPOSITE.get(pickup_place)
+    §3.1, A1/A2). `None` means this pickup place isn't legal for this type -- shared by
+    `rules.validate()`'s shape check and the solver's candidate generation, so the rule is
+    defined once.
+
+    STANDARD: home -> home, mall -> mall, school -> home (the instructor's correction: not
+    school -> school). DOUBLE: home -> mall, mall -> home, school -> mall. Every pickup place is
+    legal for both types now; `None` is currently unreachable but kept for a future place this
+    mapping doesn't cover."""
+    table = _STANDARD_DROP if lesson_type == LessonType.STANDARD else _DOUBLE_DROP
+    return table.get(pickup_place)
 
 
 @dataclass(frozen=True)

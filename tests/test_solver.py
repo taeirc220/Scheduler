@@ -106,25 +106,33 @@ def test_double_candidate_from_mall_drops_at_home():
     assert candidates[0].drop.place == HOME
 
 
-def test_standard_candidate_from_school_option():
+def test_standard_candidate_from_school_option_drops_at_home():
+    # The instructor's correction: STANDARD from school drops at home, not school.
     student = _student("S1", [Window(0, 480, 600, (SCHOOL,))])
     requests = (Request("S1", LessonType.STANDARD),)
-    locations = _locations({("S1", SCHOOL): _verified(SCHOOL)})
+    locations = _locations({
+        ("S1", SCHOOL): _verified(SCHOOL), ("S1", HOME): _verified(HOME, ":S1"),
+    })
     candidates = build_candidates(_parsed(student), requests, _settings(), locations)
     assert len(candidates) == 1
     assert candidates[0].pickup.place == SCHOOL
-    assert candidates[0].drop.place == SCHOOL
+    assert candidates[0].drop.place == HOME
+
+
+def test_double_candidate_from_school_option_drops_at_mall():
+    # The instructor's correction: DOUBLE from school drops at the mall.
+    student = _student("S1", [Window(0, 480, 600, (SCHOOL,))])
+    requests = (Request("S1", LessonType.DOUBLE),)
+    locations = _locations({
+        ("S1", SCHOOL): _verified(SCHOOL), ("S1", MALL): _verified(MALL),
+    })
+    candidates = build_candidates(_parsed(student), requests, _settings(), locations)
+    assert len(candidates) == 1
+    assert candidates[0].pickup.place == SCHOOL
+    assert candidates[0].drop.place == MALL
 
 
 # --- A1/A2 legality -----------------------------------------------------------------------------
-
-
-def test_double_from_school_option_produces_no_candidate():
-    student = _student("S1", [Window(0, 480, 600, (SCHOOL,))])
-    requests = (Request("S1", LessonType.DOUBLE),)
-    locations = _locations({("S1", SCHOOL): _verified(SCHOOL)})
-    candidates = build_candidates(_parsed(student), requests, _settings(), locations)
-    assert candidates == []
 
 
 def test_unrequested_type_produces_no_candidate():

@@ -31,8 +31,8 @@ One lesson unit = 40 minutes.
 
 | Type | Hebrew label | Duration | Route |
 |---|---|---|---|
-| `STANDARD` ("1.5 lesson") | שיעור וחצי | 60 min | Drop-off = pickup place (home → home) **[A1]** |
-| `DOUBLE` | שיעור כפול | 80 min | Pickup at home or mall; drop-off at the *opposite* one (home → mall, or mall → home) **[A2]** |
+| `STANDARD` ("1.5 lesson") | שיעור וחצי | 60 min | Drop-off = pickup place, except from school: home → home, mall → mall, school → **home** **[A1]** |
+| `DOUBLE` | שיעור כפול | 80 min | Pickup at home, mall, or school; drop-off at the *opposite* one for home/mall, or at the mall for school: home → mall, mall → home, school → **mall** **[A2]** |
 
 Durations are settings, not constants.
 
@@ -40,7 +40,7 @@ Durations are settings, not constants.
 
 - `HOME`: the student's home (from the export's home-address column).
 - `MALL`: קניון איילון, a single fixed place from the Places list.
-- `SCHOOL`: from the student's school text, resolved through the Places list (§5.2). Used only when a student offers a school window. School windows apply to `STANDARD` lessons only (school → school) **[A1]**.
+- `SCHOOL`: from the student's school text, resolved through the Places list (§5.2). Used only when a student offers a school window. A school window can host either lesson type: `STANDARD` drops at home, `DOUBLE` at the mall (§3.1, A1/A2) — not school → school.
 
 ### 3.3 Terminology used by the export
 
@@ -215,11 +215,11 @@ Python 3.12, FastAPI, OR-Tools; React + TypeScript (Vite) frontend with RTL supp
 | M5 | Export | Workbook and print view generated and correct |
 | M6 | Hardening + deploy | Login, no PII in logs, no data stored, deployed and used for one real week alongside the instructor's manual planning |
 
-**Status (2026-10-28).** **M0 done:** the repo is pushed to a private GitHub repo, CI runs green, and local tests pass from `C:\Scheduler`. **M1 closed**: the fixture parses to 25 / 74 / 84 and the malformed-input tests pass (`tests/test_parser.py`); the geocoding spike reports are written (`docs/geocoding-spike.md`, `docs/geocoding-spike-google.md`); the provider is chosen, provisionally: Google for both. Part B of the instructor's question sheet is answered (`docs/instructor-answers.md`); Part A (5 real drive-time pairs) is deferred until real-data testing, which must happen before the solver runs on real data, and the provider decision stays provisional until then (`docs/decision-provider.md`). Not met, and not hidden: the geocoding bars set in advance (homes 19 of 25 against 23, schools 6 of 9 against 7), on a fixture whose addresses are synthetic and may not all exist. **M2 closed**: `backend/scheduler/rules.py` implements `validate()` for every hard constraint (lesson shape, H1, H2 overlap/chained/unchained, H3, H4, H5, H6), each with passing unit tests (`tests/test_rules.py`), including SPEC's own required examples (a 30-minute window can't host a 60-minute lesson; both `DOUBLE` directions; the transfer gap enforced) plus one integration test against the real anonymised fixture. The two follow-up edge cases are answered too: a chained passenger leg may end after its student's own window (Q11, §4), and school-to-school lessons don't happen in practice (Q12, A1) — though see Open decisions for what a school-tagged option means given that. Open before launch: the Place Details SKU and quota; the current Google terms clauses on caching and on non-Google maps; which tier bills the no-traffic matrix.
+**Status (2026-10-28).** **M0 done:** the repo is pushed to a private GitHub repo, CI runs green, and local tests pass from `C:\Scheduler`. **M1 closed**: the fixture parses to 25 / 74 / 84 and the malformed-input tests pass (`tests/test_parser.py`); the geocoding spike reports are written (`docs/geocoding-spike.md`, `docs/geocoding-spike-google.md`); the provider is chosen, provisionally: Google for both. Part B of the instructor's question sheet is answered (`docs/instructor-answers.md`); Part A (5 real drive-time pairs) is deferred until real-data testing, which must happen before the solver runs on real data, and the provider decision stays provisional until then (`docs/decision-provider.md`). Not met, and not hidden: the geocoding bars set in advance (homes 19 of 25 against 23, schools 6 of 9 against 7), on a fixture whose addresses are synthetic and may not all exist. **M2 closed**: `backend/scheduler/rules.py` implements `validate()` for every hard constraint (lesson shape, H1, H2 overlap/chained/unchained, H3, H4, H5, H6), each with passing unit tests (`tests/test_rules.py`), including SPEC's own required examples (a 30-minute window can't host a 60-minute lesson; both `DOUBLE` directions; the transfer gap enforced) plus one integration test against the real anonymised fixture. The two follow-up edge cases are answered too: a chained passenger leg may end after its student's own window (Q11, §4), and what a school-tagged option means (Q12): `STANDARD` drops at home, `DOUBLE` at the mall, not school → school (A1/A2) — applied to the lesson-shape check, candidate generation and the greedy baseline alike. `STANDARD` picked up at the mall is its own, still-open item (see Open decisions). Open before launch: the Place Details SKU and quota; the current Google terms clauses on caching and on non-Google maps; which tier bills the no-traffic matrix.
 
 **Open decisions.** How the final schedule reaches students: through the existing Base44 site, through this app's own frontend, or by export only (Excel/print, sent manually). Not decided — must be settled before M4, since it shapes what the review/export screens need to produce.
 
-Students do mark school as a pickup option (fixture `S018`), but the instructor says school-to-school lessons don't happen (Q12, A1). Pending: what a school-tagged option means in practice. The `Place` model is unaffected either way — the rules stay generic over places, so this doesn't block M2.
+`STANDARD` picked up at the mall (mall → mall, A1): not yet addressed by the instructor. Left unchanged for now; confirm before relying on it.
 
 **Later (not v1):** publish button sending each student their personal schedule (email first, e.g. Resend; WhatsApp click-to-chat links; calendar `.ics` attachments; send test to the instructor first; re-send only affected students; reply-to the instructor); direct connection to the website; per-student privacy rules for shared drop-offs; cross-week fairness (needs stored history); traffic-aware times.
 
@@ -227,8 +227,8 @@ Students do mark school as a pickup option (fixture `S018`), but the instructor 
 
 | ID | Assumption |
 |---|---|
-| A1 | A `STANDARD` lesson drops off at its pickup place (home → home, mall → mall, school → school). School windows are used for `STANDARD` only — **confirmed** for home/mall; the instructor says school-to-school lessons don't happen in practice (Q12), though the data format and rules still support them |
-| A2 | For `DOUBLE`, the pickup must be an offered place (home or mall); the drop-off is the opposite place regardless of what the student offered for it — **confirmed**: a chained lesson's leg always runs to that drop-off place, whichever side it's on |
+| A1 | A `STANDARD` lesson drops off at its pickup place, except from school: home → home, mall → mall — **mall → mall not yet addressed by the instructor, see Open decisions**; school → home — **confirmed**, the instructor's correction (Q12), replacing the earlier school → school guess |
+| A2 | For `DOUBLE`, the pickup may be home, mall, or school; the drop-off is the opposite place for home/mall (confirmed), or the mall for school — **confirmed**, the instructor's correction (Q12). A chained lesson's leg always runs to that drop-off place, whichever one it is |
 | A3 | Superseded by `transfer_target_minutes` (7, soft) and `transfer_max_minutes` (10, hard) on a chained leg (H2, §6.1); unchained transfers have no target or cap beyond the basic drive-time gap — **confirmed** (Q1, Q2, Q9) |
 | A4 | One lesson per student per day; the default request is one `STANDARD` lesson — **confirmed** (Q7) |
 | A5 | No transfer constraint before the day's first lesson or after its last — **confirmed** (Q8) |

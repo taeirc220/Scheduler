@@ -17,7 +17,6 @@ from collections.abc import Callable
 from scheduler.models import (
     Issue,
     Lesson,
-    LessonType,
     Location,
     ParseResult,
     Schedule,
@@ -48,16 +47,15 @@ def _check_lesson_shape(lesson: Lesson, settings: Settings) -> Issue | None:
     if required_drop is None:
         return Issue(
             Severity.ERROR, "H1_SHAPE_PICKUP", student_id=lesson.student_id,
-            detail="DOUBLE pickup must be home or mall",
+            detail=f"no legal drop-off for a {lesson.lesson_type.value} "
+                   f"picked up at {lesson.pickup.place.value}",
         )
     if lesson.drop.place != required_drop:
-        code = "H1_SHAPE_DROP"
-        detail = (
-            "STANDARD must drop off at the pickup place"
-            if lesson.lesson_type == LessonType.STANDARD
-            else "DOUBLE must drop off at the opposite place"
+        return Issue(
+            Severity.ERROR, "H1_SHAPE_DROP", student_id=lesson.student_id,
+            detail=f"{lesson.lesson_type.value} picked up at {lesson.pickup.place.value} "
+                   f"must drop off at {required_drop.value}",
         )
-        return Issue(Severity.ERROR, code, student_id=lesson.student_id, detail=detail)
     return None
 
 

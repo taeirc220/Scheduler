@@ -106,11 +106,37 @@ def test_double_wrong_direction_fails_shape():
     assert "H1_SHAPE_DROP" in _codes(issues)
 
 
-def test_double_pickup_at_school_fails_shape():
-    lesson = _lesson("S1", 0, 480, 560, LessonType.DOUBLE, Place.SCHOOL, HOME)
+def test_double_pickup_at_school_drops_at_mall():
+    # The instructor's correction: a DOUBLE picked up at school drops at the mall, not home.
+    lesson = _lesson("S1", 0, 480, 560, LessonType.DOUBLE, Place.SCHOOL, MALL)
     student = _student("S1", [Window(0, 480, 600, (Place.SCHOOL,))])
     issues = validate(Schedule((lesson,)), _parsed(student), _settings())
-    assert "H1_SHAPE_PICKUP" in _codes(issues)
+    assert "H1_SHAPE_PICKUP" not in _codes(issues)
+    assert "H1_SHAPE_DROP" not in _codes(issues)
+
+
+def test_double_pickup_at_school_dropping_at_home_fails_shape():
+    lesson = _lesson("S1", 0, 480, 560, LessonType.DOUBLE, Place.SCHOOL, HOME)  # should be mall
+    student = _student("S1", [Window(0, 480, 600, (Place.SCHOOL,))])
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    assert "H1_SHAPE_DROP" in _codes(issues)
+
+
+def test_standard_pickup_at_school_drops_at_home():
+    # The instructor's correction: a STANDARD picked up at school drops at home, not school.
+    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, Place.SCHOOL, HOME)
+    student = _student("S1", [Window(0, 480, 600, (Place.SCHOOL,))])
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    assert "H1_SHAPE_DROP" not in _codes(issues)
+
+
+def test_standard_pickup_at_school_dropping_at_school_fails_shape():
+    lesson = _lesson(
+        "S1", 0, 480, 540, LessonType.STANDARD, Place.SCHOOL, Place.SCHOOL,
+    )  # should be home, per the correction -- not school -> school
+    student = _student("S1", [Window(0, 480, 600, (Place.SCHOOL,))])
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    assert "H1_SHAPE_DROP" in _codes(issues)
 
 
 # --- H1 window fit -----------------------------------------------------------------------------

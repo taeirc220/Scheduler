@@ -39,7 +39,14 @@ questions.
 **Q11 (chained leg vs. availability window):** Yes. A chained student's passenger leg may end
 after their availability window.
 
-**Q12 (school-to-school chaining):** School-to-school lessons do not happen.
+**Q12 (school-to-school chaining; what a school-tagged option means):** School-to-school lessons
+do not happen. What actually happens: a `STANDARD` picked up at school drops the student at home
+(school → home, not school → school). A `DOUBLE` picked up at school drops at the mall (school →
+mall). Home and mall lessons are unchanged (home → home / mall → mall for `STANDARD`; home ↔ mall
+for `DOUBLE`). Approved before M3 started; applied to SPEC and the code in M3 (previously
+recorded as just "doesn't happen," without the drop-place detail).
+
+`STANDARD` picked up at the mall (mall → mall) was not addressed and stays open.
 
 ## Part A (5 real drive-time pairs)
 
