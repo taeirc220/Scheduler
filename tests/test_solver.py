@@ -1,8 +1,10 @@
 """Tests for the solver (SPEC §7)."""
 
+import dataclasses
 import time
 from pathlib import Path
 
+from scheduler.greedy import greedy_solve
 from scheduler.models import (
     Lesson,
     LessonType,
@@ -470,6 +472,7 @@ def test_deterministic_when_cut_off_by_the_time_limit():
 
     first = solve(parsed, requests, settings, travel, locations)
     assert first.status == "FEASIBLE"  # confirms the budget actually cut it off
+    assert first.objective_gap > 0  # status and gap are both reported, and agree with each other
     second = solve(parsed, requests, settings, travel, locations)
     assert first.schedule == second.schedule
     assert first.objective_gap == second.objective_gap
@@ -557,3 +560,52 @@ def test_fully_scheduled_request_has_no_unscheduled_entry():
     locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
     result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
     assert result.unscheduled == ()
+
+
+# --- partial re-solve, beating the greedy baseline, final wrap-up -------------------------------
+
+
+def test_partial_resolve_keeps_the_locked_lesson_and_adds_the_new_request():
+    student1 = _student("S1", [Window(0, 480, 600, (HOME,))])
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+
+    first_pass = solve(
+        _parsed(student1), (Request("S1", LessonType.STANDARD),), _settings(),
+        _fixed_travel(0), locations,
+    )
+    assert len(first_pass.schedule.lessons) == 1
+    locked = first_pass.schedule.lessons
+
+    # Re-solve: S1's lesson is locked, and a new student (S2) joins with a non-conflicting day.
+    student2 = _student("S2", [Window(1, 480, 600, (HOME,))])
+    locations2 = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    requests = (Request("S1", LessonType.STANDARD), Request("S2", LessonType.STANDARD))
+    second_pass = solve(
+        _parsed(student1, student2), requests, _settings(), _fixed_travel(0), locations2,
+        locked_lessons=locked,
+    )
+
+    # Unchanged per H4 -- except `locked`, which correctly flips to True now that it's actually
+    # locked in this solve (it wasn't yet, in the schedule it came from).
+    assert dataclasses.replace(locked[0], locked=True) in second_pass.schedule.lessons
+    assert len(second_pass.schedule.lessons) == 2  # the rest was still re-optimised around it
+    issues = validate(
+        second_pass.schedule, _parsed(student1, student2), _settings(),
+        travel_minutes=_fixed_travel(0),
+    )
+    assert [i for i in issues if i.severity == Severity.ERROR] == []
+
+
+def test_cp_sat_is_at_least_as_good_as_greedy_on_the_fixture():
+    parsed = parse_workbook(FIXTURE)
+    candidates_students = [s for s in parsed.students if any(o.place == HOME for o in s.options)]
+    chosen = candidates_students[:15]
+    requests = tuple(Request(s.id, LessonType.STANDARD) for s in chosen)
+    locations = _locations({(s.id, HOME): _verified(HOME, f":{s.id}") for s in chosen})
+
+    cp_result = solve(parsed, requests, _settings(), _fixed_travel(7), locations)
+    greedy_result = greedy_solve(parsed, requests, _settings(), _fixed_travel(7), locations)
+
+    assert len(cp_result.schedule.lessons) >= len(greedy_result.schedule.lessons)

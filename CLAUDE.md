@@ -11,8 +11,10 @@ backend/scheduler/   Python 3.12, FastAPI, OR-Tools. Now: main.py, models.py, pa
                      geo.py (shared client base + ORS), google.py (Google client),
                      geo_quality.py (result checks), providers.py (Google by default;
                      ORS only if named or GEO_PROVIDER=ors), rules.py (validate(), SPEC §6 --
-                     the only place scheduling rules are implemented).
-                     solver, export are added in their milestones
+                     the only place scheduling rules are implemented), solver.py (solve(),
+                     SPEC §7 -- the production CP-SAT solver), greedy.py (comparison-only
+                     baseline, never called by the real API).
+                     export is added in its milestone
 scripts/             one-off tools: geocode_spike.py (ORS) and google_spike.py (Google + matrix
                      comparison), transfer_times.py (3 shortest transfers per student, for
                      calibration); need ORS_API_KEY / GOOGLE_MAPS_API_KEY in .env
@@ -47,7 +49,7 @@ Local setup notes: Node 24 LTS and Python 3.12 are required. pytest's cache is d
 
 ## Domain cheat sheet
 
-- One lesson unit = 40 min. `STANDARD` ("1.5") = 60 min, drop-off at the pickup place. `DOUBLE` = 80 min, pickup at home or mall, drop-off at the opposite one.
+- One lesson unit = 40 min. `STANDARD` ("1.5") = 60 min, drop-off at the pickup place -- except from school, which drops at home. `DOUBLE` = 80 min, pickup at home, mall, or school; drop-off is the opposite of home/mall, or the mall if picked up at school. `STANDARD` picked up at the mall (mall → mall) isn't yet confirmed by the instructor (SPEC Open decisions).
 - A student's window means the **whole lesson** must fit inside a window that lists the pickup place.
 - Consecutive lessons are either **chained** (the student drives the previous student to their drop-off; no gap; that leg is part of the next lesson's time, soft target 7 min / hard cap 10 min) or **unchained** (the instructor drives alone to the next pickup; no target, just enough time to get there; minimising this alone-driving time is a solver objective). The solver picks freely per pair — see H2, SPEC §6.1, and `docs/instructor-answers.md`.
 - One car, one instructor; one lesson per student per day.
