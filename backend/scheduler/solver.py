@@ -414,13 +414,18 @@ def _build_model(
     )
 
 
-def _configure_determinism(solver: cp_model.CpSolver, settings: Settings) -> None:
+_MIN_TIER_BUDGET = 1.0  # deterministic-time floor per tier, so a nearly-exhausted budget can't
+                        # starve a later tier down to zero and risk UNKNOWN (SPEC §7's own
+                        # time limit is a whole-solve budget, not a per-tier one)
+
+
+def _configure_determinism(solver: cp_model.CpSolver, max_deterministic_time: float) -> None:
     """Fixed seed and a single worker, plus a deterministic time limit (SPEC §11): CP-SAT's
     `max_deterministic_time` counts internal work, not wall-clock seconds, so a time-limited
     solve gives the same result on any machine -- `max_time_in_seconds` would not."""
     solver.parameters.random_seed = 0
     solver.parameters.num_search_workers = 1
-    solver.parameters.max_deterministic_time = settings.solver_time_limit_seconds
+    solver.parameters.max_deterministic_time = max_deterministic_time
 
 
 def _tier_gap(solver: cp_model.CpSolver, status) -> float:
@@ -444,7 +449,14 @@ def solve(
     on through tier 5. A single combined weighted objective was considered and rejected: the
     coefficients needed to guarantee tier priority span about 14 orders of magnitude, which
     risks both overflow and a much slower solve, so each tier gets its own small, well-scaled
-    solve instead. The unscheduled report is a later step."""
+    solve instead.
+
+    `solver_time_limit_seconds` (SPEC §5.1) is a budget for the *whole* solve, not each tier:
+    tier 1 gets first claim on the full budget (so a genuinely hard instance can use most of
+    it), and each later tier gets only what the earlier ones didn't actually use, down to
+    `_MIN_TIER_BUDGET` so a later tier is never starved to zero. A tier that exhausts its share
+    is cut off at its best feasible solution so far (status FEASIBLE), not treated as a failure
+    -- the unscheduled report is a later step."""
     candidates = build_candidates(parsed, requests, settings, location_for)
     model, nodes, tier1, tier2, tier3, tier4, tier5 = _build_model(
         candidates, requests, settings, travel_minutes, locked_lessons,
@@ -453,12 +465,16 @@ def solve(
     all_optimal = True
     worst_gap = 0.0
     solver = None
+    deterministic_time_used = 0.0
     tiers = (
         (tier1, False), (tier2, True), (tier3, True), (tier4, True), (tier5, True),
     )
     for objective, minimize in tiers:
+        remaining = max(
+            _MIN_TIER_BUDGET, settings.solver_time_limit_seconds - deterministic_time_used,
+        )
         solver = cp_model.CpSolver()
-        _configure_determinism(solver, settings)
+        _configure_determinism(solver, remaining)
         if minimize:
             model.Minimize(objective)
         else:
@@ -468,6 +484,7 @@ def solve(
             raise RuntimeError(f"solver returned {solver.StatusName(status)}: no schedule found")
         all_optimal = all_optimal and status == cp_model.OPTIMAL
         worst_gap = max(worst_gap, _tier_gap(solver, status))
+        deterministic_time_used += solver.deterministic_time
         model.Add(objective == solver.Value(objective))
 
     lessons = []
