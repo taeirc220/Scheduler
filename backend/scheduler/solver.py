@@ -112,21 +112,35 @@ class _Node:
     candidate: Candidate
     scheduled: cp_model.IntVar  # a BoolVar, or its negation -- both usable as literals/in sums
     start: cp_model.IntVar
+    # 1 if this candidate's active incoming arc (if any) is chained, else 0. Set once the day's
+    # arcs are built; None for a candidate whose day has no other candidates, where it's always 0.
+    chained_incoming: cp_model.IntVar | None = None
 
 
 def _allowed_domain(candidate: Candidate, settings: Settings) -> cp_model.Domain | None:
-    """The candidate's own window intersected with the day's working hours (H1 + H6). `None` if
-    no working-hours range accommodates it at all -- such a candidate is dropped from the model
-    entirely (it can never be scheduled; step 7 turns this into OUTSIDE_WORKING_HOURS)."""
-    intervals = []
+    """The candidate's own window intersected with the day's working hours (H1 + H6), restricted
+    to the time_step_minutes grid. `None` if no working-hours range accommodates it at all --
+    such a candidate is dropped from the model entirely (it can never be scheduled; step 7 turns
+    this into OUTSIDE_WORKING_HOURS).
+
+    A plain `[lo, hi]` interval isn't enough: `candidate.earliest_start` is grid-aligned, but a
+    working-hours boundary (instructor-entered, not grid-snapped) might not be, so intersecting
+    with it can shift the allowed range off the grid. Each sub-range is enumerated explicitly on
+    the grid instead -- cheap at this scale (at most a few hundred points per candidate)."""
+    step = settings.time_step_minutes
+    values: list[int] = []
     for working_range in settings.ranges_for(candidate.day):
         lo = max(candidate.earliest_start, working_range.start)
         hi = min(candidate.latest_start, working_range.end - candidate.duration)
-        if lo <= hi:
-            intervals.append([lo, hi])
-    if not intervals:
+        if lo > hi:
+            continue
+        lo = _grid_earliest(lo, step)
+        if lo > hi:
+            continue
+        values.extend(range(lo, hi + 1, step))
+    if not values:
         return None
-    return cp_model.Domain.FromIntervals(intervals)
+    return cp_model.Domain.FromValues(values)
 
 
 def _unchained_gap(
@@ -140,15 +154,26 @@ def _unchained_gap(
     return drive + settings.pickup_buffer_minutes
 
 
+def _chain_leg(
+    first: Candidate, second: Candidate, settings: Settings, travel_minutes: TravelMinutes,
+) -> int | None:
+    """The chain leg's minutes if `second` is chained onto `first` (H2's chained case): the
+    drive from `second`'s pickup to `first`'s drop, which `second`'s own student makes."""
+    return drive_minutes(second.pickup, first.drop, travel_minutes, settings)
+
+
 def _build_model(
     candidates: list[Candidate],
     requests: tuple[Request, ...],
     settings: Settings,
     travel_minutes: TravelMinutes,
     locked_lessons: tuple[Lesson, ...],
-) -> tuple[cp_model.CpModel, list[_Node], cp_model.LinearExpr]:
+) -> tuple[
+    cp_model.CpModel, list[_Node], cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
+]:
     """The full CP-SAT model for one solve: variables, H3/H4/H6 (H5 is already guaranteed by
-    candidate generation), per-day sequencing, and tier 1's objective expression."""
+    candidate generation), per-day sequencing (chained and unchained, H2), and objective tiers
+    1-3's expressions. Returns `(model, nodes, tier1, tier2, tier3)`."""
     model = cp_model.CpModel()
     nodes: list[_Node] = []
     by_day: dict[int, list[int]] = defaultdict(list)
@@ -163,9 +188,15 @@ def _build_model(
         nodes.append(_Node(candidate=candidate, scheduled=not_scheduled.Not(), start=start_var))
         by_day[candidate.day].append(idx)
 
-    # Per-day sequencing (H2 overlap + unchained gap), via one circuit per day: START -> a
-    # sequence of scheduled candidates, in order -> END -> (closing arc back to) START. A
-    # candidate not on the path that day uses its self-loop instead.
+    # Per-day sequencing (H2), via one circuit per day: START -> a sequence of scheduled
+    # candidates, in order -> END -> (closing arc back to) START. A candidate not on the path
+    # that day uses its self-loop instead. Each arc between two real candidates is either
+    # chained or unchained (H2); which one, if either, is available is data (precomputed drive
+    # times), not a free choice -- only an arc where at least one is available can be used.
+    tier2_terms = []  # total minutes driving alone (unchained)
+    tier3_terms = []  # total minutes each chained leg exceeds transfer_target_minutes
+    chained_in_sum: dict[int, list] = defaultdict(list)
+
     for day, indices in by_day.items():
         n = len(indices)
         start_node, end_node = n, n + 1
@@ -183,20 +214,61 @@ def _build_model(
             for local_j, global_j in enumerate(indices):
                 if local_i == local_j:
                     continue
-                gap = _unchained_gap(
-                    nodes[global_i].candidate, nodes[global_j].candidate,
-                    settings, travel_minutes,
-                )
-                lit = model.NewBoolVar(f"arc_d{day}_{local_i}_{local_j}")
-                arcs.append((local_i, local_j, lit))
-                if gap is None:
-                    model.Add(lit == 0)  # no known travel time for this pair: never adjacent
-                else:
+                node_i, node_j = nodes[global_i], nodes[global_j]
+                gap = _unchained_gap(node_i.candidate, node_j.candidate, settings, travel_minutes)
+                leg = _chain_leg(node_i.candidate, node_j.candidate, settings, travel_minutes)
+                chain_ok = leg is not None and leg <= settings.transfer_max_minutes
+
+                adjacent = model.NewBoolVar(f"arc_d{day}_{local_i}_{local_j}")
+                arcs.append((local_i, local_j, adjacent))
+
+                if not chain_ok and gap is None:
+                    model.Add(adjacent == 0)  # neither timing is possible: never adjacent
+                    continue
+
+                if chain_ok and gap is None:
+                    # Only chaining works for this pair: being adjacent means being chained.
+                    model.Add(node_j.start == node_i.start + node_i.candidate.duration).\
+                        OnlyEnforceIf(adjacent)
+                    chained_in_sum[global_j].append(adjacent)
+                    overage = max(0, leg - settings.transfer_target_minutes)
+                    if overage:
+                        tier3_terms.append(overage * adjacent)
+                elif gap is not None and not chain_ok:
+                    # Only the unchained gap works: being adjacent means driving alone.
                     model.Add(
-                        nodes[global_j].start
-                        >= nodes[global_i].start + nodes[global_i].candidate.duration + gap,
-                    ).OnlyEnforceIf(lit)
+                        node_j.start >= node_i.start + node_i.candidate.duration + gap,
+                    ).OnlyEnforceIf(adjacent)
+                    tier2_terms.append((gap - settings.pickup_buffer_minutes) * adjacent)
+                else:
+                    # Both are legal: the solver picks freely per pair (H2).
+                    chained = model.NewBoolVar(f"chained_d{day}_{local_i}_{local_j}")
+                    model.Add(node_j.start == node_i.start + node_i.candidate.duration).\
+                        OnlyEnforceIf([adjacent, chained])
+                    model.Add(
+                        node_j.start >= node_i.start + node_i.candidate.duration + gap,
+                    ).OnlyEnforceIf([adjacent, chained.Not()])
+                    both = model.NewBoolVar(f"both_d{day}_{local_i}_{local_j}")
+                    model.AddMultiplicationEquality(both, [adjacent, chained])
+                    chained_in_sum[global_j].append(both)
+                    overage = max(0, leg - settings.transfer_target_minutes)
+                    if overage:
+                        tier3_terms.append(overage * both)
+                    unchained_adjacent = model.NewIntVar(
+                        0, 1, f"unchained_d{day}_{local_i}_{local_j}",
+                    )
+                    model.Add(unchained_adjacent == adjacent - both)
+                    tier2_terms.append(
+                        (gap - settings.pickup_buffer_minutes) * unchained_adjacent,
+                    )
         model.AddCircuit(arcs)
+
+    for idx, node in enumerate(nodes):
+        terms = chained_in_sum.get(idx, [])
+        if terms:
+            chained_var = model.NewIntVar(0, 1, f"chained_in_{idx}")
+            model.Add(chained_var == sum(terms))
+            node.chained_incoming = chained_var
 
     # H3 Per student: at most one lesson a day, and no more than requested per (student, type).
     by_student_day: dict[tuple[str, int], list[int]] = defaultdict(list)
@@ -261,7 +333,7 @@ def _build_model(
             multiplier * (settings.first_lesson_weight - settings.extra_lesson_weight) * has_any
         )
 
-    return model, nodes, sum(tier1_terms)
+    return model, nodes, sum(tier1_terms), sum(tier2_terms), sum(tier3_terms)
 
 
 def _configure_determinism(solver: cp_model.CpSolver, settings: Settings) -> None:
@@ -273,6 +345,14 @@ def _configure_determinism(solver: cp_model.CpSolver, settings: Settings) -> Non
     solver.parameters.max_deterministic_time = settings.solver_time_limit_seconds
 
 
+def _tier_gap(solver: cp_model.CpSolver, status) -> float:
+    if status == cp_model.OPTIMAL:
+        return 0.0
+    objective = solver.ObjectiveValue()
+    bound = solver.BestObjectiveBound()
+    return abs(objective - bound) / max(1.0, abs(objective))
+
+
 def solve(
     parsed: ParseResult,
     requests: tuple[Request, ...],
@@ -281,27 +361,42 @@ def solve(
     location_for: LocationFor,
     locked_lessons: tuple[Lesson, ...] = (),
 ) -> SolveResult:
-    """The production solver (SPEC §7): exact CP-SAT optimisation. This step: tier 1 only
-    (maximise weighted lessons); every lesson is unchained. Later steps add the remaining
-    objective tiers and the unscheduled report."""
+    """The production solver (SPEC §7): exact CP-SAT optimisation, staged lexicographically by
+    objective tier (§6.2) -- solve tier 1, fix its achieved value, solve tier 2, fix it, solve
+    tier 3. A single combined weighted objective was considered and rejected: the coefficients
+    needed to guarantee tier priority span about 14 orders of magnitude, which risks both
+    overflow and a much slower solve, so each tier gets its own small, well-scaled solve
+    instead. Tiers 4-5 and the unscheduled report are later steps."""
     candidates = build_candidates(parsed, requests, settings, location_for)
-    model, nodes, tier1 = _build_model(
+    model, nodes, tier1, tier2, tier3 = _build_model(
         candidates, requests, settings, travel_minutes, locked_lessons,
     )
 
-    solver = cp_model.CpSolver()
-    _configure_determinism(solver, settings)
-    model.Maximize(tier1)
-    status = solver.Solve(model)
-
-    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        raise RuntimeError(f"solver returned {solver.StatusName(status)}: no schedule found")
+    all_optimal = True
+    worst_gap = 0.0
+    solver = None
+    for objective, minimize in ((tier1, False), (tier2, True), (tier3, True)):
+        solver = cp_model.CpSolver()
+        _configure_determinism(solver, settings)
+        if minimize:
+            model.Minimize(objective)
+        else:
+            model.Maximize(objective)
+        status = solver.Solve(model)
+        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            raise RuntimeError(f"solver returned {solver.StatusName(status)}: no schedule found")
+        all_optimal = all_optimal and status == cp_model.OPTIMAL
+        worst_gap = max(worst_gap, _tier_gap(solver, status))
+        model.Add(objective == solver.Value(objective))
 
     lessons = []
     for node in nodes:
         if solver.Value(node.scheduled):
             c = node.candidate
             start = solver.Value(node.start)
+            chained = bool(
+                node.chained_incoming is not None and solver.Value(node.chained_incoming)
+            )
             is_locked = any(
                 lk.student_id == c.student_id and lk.day == c.day and lk.start == start
                 for lk in locked_lessons
@@ -309,17 +404,12 @@ def solve(
             lessons.append(Lesson(
                 student_id=c.student_id, day=c.day, start=start, end=start + c.duration,
                 lesson_type=c.lesson_type, pickup=c.pickup, drop=c.drop,
-                chained=False, locked=is_locked,
+                chained=chained, locked=is_locked,
             ))
 
-    if status == cp_model.OPTIMAL:
-        gap = 0.0
-    else:
-        objective = solver.ObjectiveValue()
-        bound = solver.BestObjectiveBound()
-        gap = abs(objective - bound) / max(1.0, abs(objective))
-
-    status_name = "OPTIMAL" if status == cp_model.OPTIMAL else "FEASIBLE"
     return SolveResult(
-        schedule=Schedule(tuple(lessons)), status=status_name, objective_gap=gap, unscheduled=(),
+        schedule=Schedule(tuple(lessons)),
+        status="OPTIMAL" if all_optimal else "FEASIBLE",
+        objective_gap=worst_gap,
+        unscheduled=(),
     )

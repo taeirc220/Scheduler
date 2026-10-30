@@ -1,8 +1,7 @@
-"""Tests for the solver (SPEC §7).
+"""Tests for the solver (SPEC §7)."""
 
-This step covers candidate generation (`build_candidates`) only -- no optimisation yet. Each
-test builds a minimal parsed input and requests by hand.
-"""
+import time
+from pathlib import Path
 
 from scheduler.models import (
     Lesson,
@@ -12,12 +11,16 @@ from scheduler.models import (
     Place,
     Request,
     Settings,
+    Severity,
     Student,
     Window,
     WorkingRange,
 )
+from scheduler.parser import parse_workbook
 from scheduler.rules import validate
 from scheduler.solver import build_candidates, solve
+
+FIXTURE = Path(__file__).parent / "fixtures" / "sample_week_anonymized.xlsx"
 
 HOME = Place.HOME
 MALL = Place.MALL
@@ -222,6 +225,12 @@ def _fixed_travel(minutes):
     return lambda origin, destination: minutes
 
 
+def _travel_table(table):
+    """A travel_minutes double keyed by (origin.key, destination.key); missing pairs return
+    None, so a pair not listed is simply infeasible rather than silently defaulting."""
+    return lambda origin, destination: table.get((origin.key, destination.key))
+
+
 def test_trivial_single_student_is_scheduled_optimally():
     student = _student("S1", [Window(0, 480, 600, (HOME,))])
     requests = (Request("S1", LessonType.STANDARD),)
@@ -303,9 +312,12 @@ def test_solver_output_passes_validate_cleanly():
         _parsed(student1, student2), requests, _settings(), _fixed_travel(10), locations,
     )
     issues = validate(
-        result.schedule, _parsed(student1, student2), _settings(), travel_minutes=_fixed_travel(10),
+        result.schedule, _parsed(student1, student2), _settings(),
+        travel_minutes=_fixed_travel(10),
     )
-    assert issues == []
+    # a 10-min fixed travel time can legitimately chain with a warning (over target, at max);
+    # the real bar is no *errors*, not zero issues of any severity.
+    assert [i for i in issues if i.severity == Severity.ERROR] == []
 
 
 def test_solve_is_deterministic():
@@ -318,3 +330,80 @@ def test_solve_is_deterministic():
     first = solve(_parsed(student1, student2), requests, _settings(), _fixed_travel(5), locations)
     second = solve(_parsed(student1, student2), requests, _settings(), _fixed_travel(5), locations)
     assert first.schedule == second.schedule
+
+
+# --- H2 chaining (tiers 2-3) ---------------------------------------------------------------------
+
+
+def test_chains_when_it_strictly_reduces_alone_driving_time():
+    # Chaining (S2's pickup -> S1's drop) is cheap (2 min); driving alone (S1's drop -> S2's
+    # pickup) is expensive (15 min). Tier 2 (minimise alone-driving) must prefer chaining.
+    student1 = _student("S1", [Window(0, 480, 600, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 700, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD), Request("S2", LessonType.STANDARD))
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    travel = _travel_table({
+        ("HOME:S2", "HOME:S1"): 2,
+        ("HOME:S1", "HOME:S2"): 15,
+    })
+    result = solve(_parsed(student1, student2), requests, _settings(), travel, locations)
+    lessons = sorted(result.schedule.lessons, key=lambda lesson: lesson.start)
+    assert len(lessons) == 2
+    assert lessons[1].chained is True
+    assert lessons[1].start == lessons[0].end
+
+
+def test_does_not_chain_when_leg_exceeds_max_but_still_schedules_unchained():
+    student1 = _student("S1", [Window(0, 480, 600, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 800, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD), Request("S2", LessonType.STANDARD))
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    settings = _settings(transfer_max_minutes=10)
+    result = solve(
+        _parsed(student1, student2), requests, settings, _fixed_travel(20), locations,
+    )
+    lessons = sorted(result.schedule.lessons, key=lambda lesson: lesson.start)
+    assert len(lessons) == 2
+    assert lessons[1].chained is False
+    assert lessons[1].start - lessons[0].end >= 20
+
+
+def test_chain_leg_over_target_still_schedules_with_a_warning_only():
+    student1 = _student("S1", [Window(0, 480, 600, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 700, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD), Request("S2", LessonType.STANDARD))
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    result = solve(
+        _parsed(student1, student2), requests, _settings(), _fixed_travel(9), locations,
+    )
+    lessons = sorted(result.schedule.lessons, key=lambda lesson: lesson.start)
+    assert lessons[1].chained is True
+    issues = validate(
+        result.schedule, _parsed(student1, student2), _settings(), travel_minutes=_fixed_travel(9),
+    )
+    assert [i for i in issues if i.severity == Severity.ERROR] == []
+    assert any(i.code == "H2_CHAIN_LEG_OVER_TARGET" for i in issues)
+
+
+def test_fixture_solve_is_fast_and_validate_clean():
+    """A first runtime check on the real fixture: 10 students, each a 1st STANDARD request on
+    their own best home option, solved end to end and checked against validate()."""
+    parsed = parse_workbook(FIXTURE)
+    candidates_students = [s for s in parsed.students if any(o.place == HOME for o in s.options)]
+    chosen = candidates_students[:10]
+    requests = tuple(Request(s.id, LessonType.STANDARD) for s in chosen)
+    locations = _locations({(s.id, HOME): _verified(HOME, f":{s.id}") for s in chosen})
+
+    start_time = time.monotonic()
+    result = solve(parsed, requests, _settings(), _fixed_travel(7), locations)
+    elapsed = time.monotonic() - start_time
+
+    assert elapsed < 30, f"solve took {elapsed:.1f}s, expected well under the time limit"
+    issues = validate(result.schedule, parsed, _settings(), travel_minutes=_fixed_travel(7))
+    assert [i for i in issues if i.severity == Severity.ERROR] == []
