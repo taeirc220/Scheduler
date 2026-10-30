@@ -415,3 +415,61 @@ def test_fixture_solve_is_fast_and_validate_clean():
     assert elapsed < 30, f"solve took {elapsed:.1f}s, expected well under the time limit"
     issues = validate(result.schedule, parsed, _settings(), travel_minutes=_fixed_travel(7))
     assert [i for i in issues if i.severity == Severity.ERROR] == []
+
+
+# --- objective tiers 4-5 and determinism ---------------------------------------------------------
+
+
+def test_tier4_minimises_idle_gap_when_nothing_else_cares():
+    # S1 fixed to day 0, 480-540. S2's window is wide open (480-700). Chaining is deliberately
+    # unavailable (no travel time given for S2's pickup -> S1's drop), forcing the unchained
+    # gap -- so once that's feasible, nothing but tier 4 says exactly when S2 should start.
+    student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 700, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD), Request("S2", LessonType.STANDARD))
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    travel = _travel_table({("HOME:S1", "HOME:S2"): 10})  # only the unchained direction
+    result = solve(_parsed(student1, student2), requests, _settings(), travel, locations)
+    lessons = sorted(result.schedule.lessons, key=lambda lesson: lesson.start)
+    assert lessons[1].chained is False
+    assert lessons[1].start == lessons[0].end + 10  # no slack: the earliest feasible start
+
+
+def test_deterministic_across_independent_model_builds_with_many_students():
+    # A larger, genuinely contested instance (not just 2 students), to check tier 5's tie-break
+    # holds up beyond the simplest case.
+    students = [_student(f"S{i}", [Window(0, 480, 480 + 60 * 8, (HOME,))]) for i in range(8)]
+    requests = tuple(Request(s.id, LessonType.STANDARD) for s in students)
+    locations = _locations({(s.id, HOME): _verified(HOME, f":{s.id}") for s in students})
+    travel = _travel_table({
+        (f"HOME:S{i}", f"HOME:S{j}"): ((i * 7 + j * 13) % 20) + 1
+        for i in range(8) for j in range(8) if i != j
+    })
+    parsed = _parsed(*students)
+    first = solve(parsed, requests, _settings(), travel, locations)
+    second = solve(parsed, requests, _settings(), travel, locations)
+    assert first.schedule == second.schedule
+
+
+def test_deterministic_when_cut_off_by_the_time_limit():
+    # A deliberately tight deterministic time budget on a genuinely hard instance (12 students,
+    # all contending for one day, varied travel times): the solve should not reach OPTIMAL, but
+    # must still reproduce the exact same (good-enough) schedule on an independent rebuild --
+    # that's the point of max_deterministic_time over wall-clock seconds (addition a).
+    students = [_student(f"S{i}", [Window(0, 480, 480 + 60 * 12, (HOME,))]) for i in range(12)]
+    requests = tuple(Request(s.id, LessonType.STANDARD) for s in students)
+    locations = _locations({(s.id, HOME): _verified(HOME, f":{s.id}") for s in students})
+    travel = _travel_table({
+        (f"HOME:S{i}", f"HOME:S{j}"): ((i * 7 + j * 13) % 29) + 1
+        for i in range(12) for j in range(12) if i != j
+    })
+    settings = _settings(solver_time_limit_seconds=0.05)
+    parsed = _parsed(*students)
+
+    first = solve(parsed, requests, settings, travel, locations)
+    assert first.status == "FEASIBLE"  # confirms the budget actually cut it off
+    second = solve(parsed, requests, settings, travel, locations)
+    assert first.schedule == second.schedule
+    assert first.objective_gap == second.objective_gap

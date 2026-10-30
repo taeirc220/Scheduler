@@ -169,11 +169,13 @@ def _build_model(
     travel_minutes: TravelMinutes,
     locked_lessons: tuple[Lesson, ...],
 ) -> tuple[
-    cp_model.CpModel, list[_Node], cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
+    cp_model.CpModel, list[_Node],
+    cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
+    cp_model.LinearExpr, cp_model.LinearExpr,
 ]:
     """The full CP-SAT model for one solve: variables, H3/H4/H6 (H5 is already guaranteed by
-    candidate generation), per-day sequencing (chained and unchained, H2), and objective tiers
-    1-3's expressions. Returns `(model, nodes, tier1, tier2, tier3)`."""
+    candidate generation), per-day sequencing (chained and unchained, H2), and all five
+    objective tiers' expressions. Returns `(model, nodes, tier1, tier2, tier3, tier4, tier5)`."""
     model = cp_model.CpModel()
     nodes: list[_Node] = []
     by_day: dict[int, list[int]] = defaultdict(list)
@@ -188,6 +190,13 @@ def _build_model(
         nodes.append(_Node(candidate=candidate, scheduled=not_scheduled.Not(), start=start_var))
         by_day[candidate.day].append(idx)
 
+    # Objective tier 5 (SPEC §6.2): an explicit, fixed tie-break, so "same input and settings
+    # give the same schedule" doesn't rely on CP-SAT's own internal tie-breaking. `nodes` is
+    # built in a fixed order (from `candidates`, itself built in a fixed order from `parsed` and
+    # `requests`), so weighting each node's start by its index is an arbitrary but reproducible
+    # preference -- its only job is to make an otherwise-tied optimum unique.
+    tier5 = sum((idx + 1) * node.start for idx, node in enumerate(nodes))
+
     # Per-day sequencing (H2), via one circuit per day: START -> a sequence of scheduled
     # candidates, in order -> END -> (closing arc back to) START. A candidate not on the path
     # that day uses its self-loop instead. Each arc between two real candidates is either
@@ -195,7 +204,9 @@ def _build_model(
     # times), not a free choice -- only an arc where at least one is available can be used.
     tier2_terms = []  # total minutes driving alone (unchained)
     tier3_terms = []  # total minutes each chained leg exceeds transfer_target_minutes
+    tier4_terms = []  # total idle minutes beyond the minimum needed gap (unchained only)
     chained_in_sum: dict[int, list] = defaultdict(list)
+    max_idle = 24 * 60  # a day's worth of minutes -- idle can never exceed that
 
     for day, indices in by_day.items():
         n = len(indices)
@@ -240,6 +251,12 @@ def _build_model(
                         node_j.start >= node_i.start + node_i.candidate.duration + gap,
                     ).OnlyEnforceIf(adjacent)
                     tier2_terms.append((gap - settings.pickup_buffer_minutes) * adjacent)
+                    idle = model.NewIntVar(0, max_idle, f"idle_d{day}_{local_i}_{local_j}")
+                    model.Add(
+                        idle == node_j.start - node_i.start - node_i.candidate.duration - gap,
+                    ).OnlyEnforceIf(adjacent)
+                    model.Add(idle == 0).OnlyEnforceIf(adjacent.Not())
+                    tier4_terms.append(idle)
                 else:
                     # Both are legal: the solver picks freely per pair (H2).
                     chained = model.NewBoolVar(f"chained_d{day}_{local_i}_{local_j}")
@@ -261,6 +278,12 @@ def _build_model(
                     tier2_terms.append(
                         (gap - settings.pickup_buffer_minutes) * unchained_adjacent,
                     )
+                    idle = model.NewIntVar(0, max_idle, f"idle_d{day}_{local_i}_{local_j}")
+                    model.Add(
+                        idle == node_j.start - node_i.start - node_i.candidate.duration - gap,
+                    ).OnlyEnforceIf(unchained_adjacent)
+                    model.Add(idle == 0).OnlyEnforceIf(unchained_adjacent.Not())
+                    tier4_terms.append(idle)
         model.AddCircuit(arcs)
 
     for idx, node in enumerate(nodes):
@@ -333,7 +356,10 @@ def _build_model(
             multiplier * (settings.first_lesson_weight - settings.extra_lesson_weight) * has_any
         )
 
-    return model, nodes, sum(tier1_terms), sum(tier2_terms), sum(tier3_terms)
+    return (
+        model, nodes,
+        sum(tier1_terms), sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier5,
+    )
 
 
 def _configure_determinism(solver: cp_model.CpSolver, settings: Settings) -> None:
@@ -362,20 +388,23 @@ def solve(
     locked_lessons: tuple[Lesson, ...] = (),
 ) -> SolveResult:
     """The production solver (SPEC §7): exact CP-SAT optimisation, staged lexicographically by
-    objective tier (§6.2) -- solve tier 1, fix its achieved value, solve tier 2, fix it, solve
-    tier 3. A single combined weighted objective was considered and rejected: the coefficients
-    needed to guarantee tier priority span about 14 orders of magnitude, which risks both
-    overflow and a much slower solve, so each tier gets its own small, well-scaled solve
-    instead. Tiers 4-5 and the unscheduled report are later steps."""
+    objective tier (§6.2) -- solve tier 1, fix its achieved value, solve tier 2, fix it, and so
+    on through tier 5. A single combined weighted objective was considered and rejected: the
+    coefficients needed to guarantee tier priority span about 14 orders of magnitude, which
+    risks both overflow and a much slower solve, so each tier gets its own small, well-scaled
+    solve instead. The unscheduled report is a later step."""
     candidates = build_candidates(parsed, requests, settings, location_for)
-    model, nodes, tier1, tier2, tier3 = _build_model(
+    model, nodes, tier1, tier2, tier3, tier4, tier5 = _build_model(
         candidates, requests, settings, travel_minutes, locked_lessons,
     )
 
     all_optimal = True
     worst_gap = 0.0
     solver = None
-    for objective, minimize in ((tier1, False), (tier2, True), (tier3, True)):
+    tiers = (
+        (tier1, False), (tier2, True), (tier3, True), (tier4, True), (tier5, True),
+    )
+    for objective, minimize in tiers:
         solver = cp_model.CpSolver()
         _configure_determinism(solver, settings)
         if minimize:
