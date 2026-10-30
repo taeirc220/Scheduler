@@ -423,6 +423,10 @@ _TIER5_MAX_BUDGET = 3.0  # tier 5 is only a tie-break among already-tied optima;
                          # (SPEC §11), not from tier 5 proving its own optimum, so it never needs
                          # more than a few seconds even when a lot of budget is still unused
 
+_TIER1_BUDGET_SHARE = 0.8  # tier 1 may use at most this share of the total budget, reserving
+                           # the rest for tiers 2-5 -- otherwise a hard instance can let tier 1
+                           # consume the whole budget and starve every later tier to UNKNOWN
+
 
 def _configure_determinism(solver: cp_model.CpSolver, max_deterministic_time: float) -> None:
     """Fixed seed and a single worker, plus a deterministic time limit (SPEC §11): CP-SAT's
@@ -457,11 +461,16 @@ def solve(
     solve instead.
 
     `solver_time_limit_seconds` (SPEC §5.1) is a budget for the *whole* solve, not each tier:
-    tier 1 gets first claim on the full budget (so a genuinely hard instance can use most of
-    it), and each later tier gets only what the earlier ones didn't actually use, down to
-    `_MIN_TIER_BUDGET` so a later tier is never starved to zero. A tier that exhausts its share
-    is cut off at its best feasible solution so far (status FEASIBLE), not treated as a failure
-    -- the unscheduled report is a later step."""
+    tier 1 may use at most `_TIER1_BUDGET_SHARE` of it (so a hard instance can't starve every
+    later tier to nothing), and each later tier gets only what the earlier ones didn't actually
+    use, down to `_MIN_TIER_BUDGET`. Each tier is hinted with the previous tier's solution (the
+    same model, now more constrained, so re-solving from a known-good point is usually fast),
+    and constrains that earlier tier to be *at least as good as* what it achieved (not pinned to
+    exactly that value), leaving room for a later tier's search to improve on it too if it can.
+
+    If a later tier is cut short without even reaching FEASIBLE, the schedule from the last tier
+    that *did* succeed is returned as-is (`tiers_completed` says how many ran); the tiers after
+    it simply never got a say. Only tier 1 finding nothing at all is a hard failure."""
     candidates = build_candidates(parsed, requests, settings, location_for)
     model, nodes, tier1, tier2, tier3, tier4, tier5 = _build_model(
         candidates, requests, settings, travel_minutes, locked_lessons,
@@ -469,18 +478,20 @@ def solve(
 
     all_optimal = True
     worst_gap = 0.0
-    solver = None
     deterministic_time_used = 0.0
+    last_good_solver: cp_model.CpSolver | None = None
+    tiers_completed = 0
+    total_budget = settings.solver_time_limit_seconds
     tiers = (
-        (tier1, False, None), (tier2, True, None), (tier3, True, None), (tier4, True, None),
+        (tier1, False, total_budget * _TIER1_BUDGET_SHARE),
+        (tier2, True, None), (tier3, True, None), (tier4, True, None),
         (tier5, True, _TIER5_MAX_BUDGET),
     )
-    for objective, minimize, cap in tiers:
-        remaining = max(
-            _MIN_TIER_BUDGET, settings.solver_time_limit_seconds - deterministic_time_used,
-        )
+    for tier_index, (objective, minimize, cap) in enumerate(tiers):
+        remaining = max(_MIN_TIER_BUDGET, total_budget - deterministic_time_used)
         if cap is not None:
             remaining = min(remaining, cap)
+
         solver = cp_model.CpSolver()
         _configure_determinism(solver, remaining)
         if minimize:
@@ -488,20 +499,37 @@ def solve(
         else:
             model.Maximize(objective)
         status = solver.Solve(model)
+
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            raise RuntimeError(f"solver returned {solver.StatusName(status)}: no schedule found")
+            if last_good_solver is None:
+                raise RuntimeError(
+                    f"solver returned {solver.StatusName(status)} on tier 1: no schedule found"
+                )
+            break  # keep the last tier that succeeded; the rest never ran
+
         all_optimal = all_optimal and status == cp_model.OPTIMAL
         worst_gap = max(worst_gap, _tier_gap(solver, status))
         deterministic_time_used += solver.deterministic_time
-        model.Add(objective == solver.Value(objective))
+        tiers_completed = tier_index + 1
+        last_good_solver = solver
+
+        model.ClearHints()
+        for node in nodes:
+            model.AddHint(node.scheduled, solver.Value(node.scheduled))
+            model.AddHint(node.start, solver.Value(node.start))
+        if minimize:
+            model.Add(objective <= solver.Value(objective))
+        else:
+            model.Add(objective >= solver.Value(objective))
 
     lessons = []
     for node in nodes:
-        if solver.Value(node.scheduled):
+        if last_good_solver.Value(node.scheduled):
             c = node.candidate
-            start = solver.Value(node.start)
+            start = last_good_solver.Value(node.start)
             chained = bool(
-                node.chained_incoming is not None and solver.Value(node.chained_incoming)
+                node.chained_incoming is not None
+                and last_good_solver.Value(node.chained_incoming)
             )
             is_locked = any(
                 lk.student_id == c.student_id and lk.day == c.day and lk.start == start
@@ -542,4 +570,5 @@ def solve(
         status="OPTIMAL" if all_optimal else "FEASIBLE",
         objective_gap=worst_gap,
         unscheduled=tuple(unscheduled),
+        tiers_completed=tiers_completed,
     )
