@@ -1,9 +1,8 @@
 """The solver (SPEC §7): CP-SAT is the production solver.
 
-Built up across M3's steps. This step adds the CP-SAT core: per-day sequencing via `AddCircuit`,
-H3/H4/H6 as direct constraints, H5 already guaranteed by candidate generation, and objective
-tier 1 (maximise weighted lessons) only -- every transfer is still the plain H2 unchained gap;
-chaining is step 5.
+`solve()`: candidate generation, a per-day `AddCircuit` for sequencing (H2, chained and
+unchained), H3/H4/H6 as direct constraints (H5 via candidate generation), all five objective
+tiers (§6.2) staged lexicographically, and a reason code for every unscheduled request.
 """
 
 from collections import Counter, defaultdict
@@ -16,6 +15,7 @@ from scheduler.models import (
     Lesson,
     LessonType,
     Location,
+    Option,
     ParseResult,
     Place,
     Request,
@@ -23,6 +23,7 @@ from scheduler.models import (
     Settings,
     SolveResult,
     Student,
+    Unscheduled,
     drop_place_for,
 )
 from scheduler.rules import TravelMinutes, drive_minutes
@@ -74,35 +75,86 @@ def build_candidates(
             continue
         for option in student.options:
             for lesson_type in types:
-                required_drop = drop_place_for(lesson_type, option.place)
-                if required_drop is None:
-                    continue  # not a legal pickup place for this type (A1/A2)
-
-                pickup_location = location_for(student, option.place)
-                if pickup_location is None or not pickup_location.verified:
-                    continue  # missing/unresolved (upstream) or unverified (H5)
-                drop_location = location_for(student, required_drop)
-                if drop_location is None or not drop_location.verified:
-                    continue
-
-                duration = settings.minutes_for(lesson_type)
-                earliest = _grid_earliest(option.start, settings.time_step_minutes)
-                latest = option.end - duration
-                if earliest > latest:
-                    continue  # window too short for this lesson type, even on the grid
-
-                candidates.append(Candidate(
-                    student_id=student.id,
-                    lesson_type=lesson_type,
-                    day=option.day,
-                    pickup=pickup_location,
-                    drop=drop_location,
-                    duration=duration,
-                    earliest_start=earliest,
-                    latest_start=latest,
-                ))
+                result = _classify_option(option, lesson_type, settings, location_for, student)
+                if isinstance(result, Candidate):
+                    candidates.append(result)
 
     return candidates
+
+
+# Reasons _classify_option can fail with, in SPEC §7's checked order (the two success-adjacent
+# cases -- OUTSIDE_WORKING_HOURS and NO_FREE_SLOT -- aren't decided per-option, so aren't here).
+_NO_LEGAL_PLACE = "NO_LEGAL_PLACE"  # internal only: folds into NO_AVAILABILITY
+
+
+def _classify_option(
+    option: Option, lesson_type: LessonType, settings: Settings, location_for: LocationFor,
+    student: Student,
+) -> "Candidate | str":
+    """Build a candidate from one option, or say why not. Used both to build the real candidate
+    list and, in `solve()`, to explain an unscheduled request (SPEC §7)."""
+    required_drop = drop_place_for(lesson_type, option.place)
+    if required_drop is None:
+        return _NO_LEGAL_PLACE  # not a legal pickup place for this type (A1/A2)
+
+    duration = settings.minutes_for(lesson_type)
+    earliest = _grid_earliest(option.start, settings.time_step_minutes)
+    latest = option.end - duration
+    if earliest > latest:
+        return "WINDOW_TOO_SHORT"  # too short for this lesson type, even on the grid
+
+    pickup_location = location_for(student, option.place)
+    if pickup_location is None:
+        return "SCHOOL_UNRESOLVED" if option.place == Place.SCHOOL else "ADDRESS_MISSING_OR_FAILED"
+    drop_location = location_for(student, required_drop)
+    if drop_location is None:
+        return "SCHOOL_UNRESOLVED" if required_drop == Place.SCHOOL else "ADDRESS_MISSING_OR_FAILED"
+    if not pickup_location.verified or not drop_location.verified:
+        return "LOCATION_UNVERIFIED"  # H5: flagged and neither fixed nor overridden
+
+    return Candidate(
+        student_id=student.id,
+        lesson_type=lesson_type,
+        day=option.day,
+        pickup=pickup_location,
+        drop=drop_location,
+        duration=duration,
+        earliest_start=earliest,
+        latest_start=latest,
+    )
+
+
+def _unscheduled_reason(
+    student: Student,
+    lesson_type: LessonType,
+    settings: Settings,
+    location_for: LocationFor,
+    has_model_candidate: bool,
+) -> str:
+    """The most specific SPEC §7 reason for one unscheduled (student, type) unit, checked in
+    the documented order."""
+    if has_model_candidate:
+        return "NO_FREE_SLOT"  # a schedulable candidate existed; it lost to higher-value lessons
+
+    results = [
+        _classify_option(option, lesson_type, settings, location_for, student)
+        for option in student.options
+    ]
+    if not results or all(r == _NO_LEGAL_PLACE for r in results):
+        return "NO_AVAILABILITY"
+    results = [r for r in results if r != _NO_LEGAL_PLACE]
+    if all(r == "WINDOW_TOO_SHORT" for r in results):
+        return "WINDOW_TOO_SHORT"
+    results = [r for r in results if r != "WINDOW_TOO_SHORT"]
+
+    real_candidates = [r for r in results if isinstance(r, Candidate)]
+    if not real_candidates:
+        for code in ("ADDRESS_MISSING_OR_FAILED", "SCHOOL_UNRESOLVED", "LOCATION_UNVERIFIED"):
+            if code in results:
+                return code
+    # Every remaining option produced a real candidate (legal, long enough, verified), but none
+    # reached the model (`has_model_candidate` is False): every one failed on working hours.
+    return "OUTSIDE_WORKING_HOURS"
 
 
 @dataclass
@@ -436,9 +488,33 @@ def solve(
                 chained=chained, locked=is_locked,
             ))
 
+    # Unscheduled report (SPEC §7): one entry per request-unit still short of its requested
+    # count, with the most specific reason.
+    students_by_id = {s.id: s for s in parsed.students}
+    scheduled_counts = Counter((lesson.student_id, lesson.lesson_type) for lesson in lessons)
+    requested_counts = Counter((r.student_id, r.lesson_type) for r in requests)
+    node_types = {(n.candidate.student_id, n.candidate.lesson_type) for n in nodes}
+
+    unscheduled: list[Unscheduled] = []
+    for (student_id, lesson_type), requested in sorted(
+        requested_counts.items(), key=lambda item: (item[0][0], item[0][1].value),
+    ):
+        missing = requested - scheduled_counts.get((student_id, lesson_type), 0)
+        if missing <= 0:
+            continue
+        student = students_by_id.get(student_id)
+        if student is None:
+            reason = "NO_AVAILABILITY"
+        else:
+            has_model_candidate = (student_id, lesson_type) in node_types
+            reason = _unscheduled_reason(
+                student, lesson_type, settings, location_for, has_model_candidate,
+            )
+        unscheduled.extend(Unscheduled(student_id, lesson_type, reason) for _ in range(missing))
+
     return SolveResult(
         schedule=Schedule(tuple(lessons)),
         status="OPTIMAL" if all_optimal else "FEASIBLE",
         objective_gap=worst_gap,
-        unscheduled=(),
+        unscheduled=tuple(unscheduled),
     )

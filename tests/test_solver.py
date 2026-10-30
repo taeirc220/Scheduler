@@ -473,3 +473,87 @@ def test_deterministic_when_cut_off_by_the_time_limit():
     second = solve(parsed, requests, settings, travel, locations)
     assert first.schedule == second.schedule
     assert first.objective_gap == second.objective_gap
+
+
+# --- unscheduled reasons (SPEC §7) ---------------------------------------------------------------
+
+
+def _reasons(result):
+    return [(u.student_id, u.lesson_type, u.reason) for u in result.unscheduled]
+
+
+def test_no_availability_when_student_has_no_compatible_option():
+    student = _student("S1", [])  # no windows at all
+    requests = (Request("S1", LessonType.STANDARD),)
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), _locations({}))
+    assert _reasons(result) == [("S1", LessonType.STANDARD, "NO_AVAILABILITY")]
+
+
+def test_window_too_short_reason():
+    student = _student("S1", [Window(0, 480, 510, (HOME,))])  # 30 min, needs 60
+    requests = (Request("S1", LessonType.STANDARD),)
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
+    assert _reasons(result) == [("S1", LessonType.STANDARD, "WINDOW_TOO_SHORT")]
+
+
+def test_address_missing_or_failed_reason():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD),)
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), _locations({}))
+    assert _reasons(result) == [("S1", LessonType.STANDARD, "ADDRESS_MISSING_OR_FAILED")]
+
+
+def test_school_unresolved_reason():
+    student = _student("S1", [Window(0, 480, 600, (SCHOOL,))])
+    requests = (Request("S1", LessonType.STANDARD),)
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), _locations({}))
+    assert _reasons(result) == [("S1", LessonType.STANDARD, "SCHOOL_UNRESOLVED")]
+
+
+def test_location_unverified_reason():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD),)
+    locations = _locations({("S1", HOME): Location(HOME, "HOME:S1", verified=False)})
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
+    assert _reasons(result) == [("S1", LessonType.STANDARD, "LOCATION_UNVERIFIED")]
+
+
+def test_outside_working_hours_reason():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD),)
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    settings = _settings(working_hours={0: (WorkingRange(0, 100),)})  # day ends before it starts
+    result = solve(_parsed(student), requests, settings, _fixed_travel(0), locations)
+    assert _reasons(result) == [("S1", LessonType.STANDARD, "OUTSIDE_WORKING_HOURS")]
+
+
+def test_no_free_slot_reason():
+    # Same single-slot window for both -- only one can ever be scheduled; the loser has a real
+    # candidate that simply lost to the higher-value one.
+    student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 540, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD), Request("S2", LessonType.STANDARD))
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    result = solve(_parsed(student1, student2), requests, _settings(), _fixed_travel(0), locations)
+    assert len(result.unscheduled) == 1
+    assert result.unscheduled[0].reason == "NO_FREE_SLOT"
+
+
+def test_unscheduled_count_matches_requested_minus_scheduled():
+    student = _student("S1", [Window(0, 480, 540, (HOME,))])  # only one day available
+    requests = (Request("S1", LessonType.STANDARD), Request("S1", LessonType.STANDARD))
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
+    assert len(result.schedule.lessons) == 1
+    assert _reasons(result) == [("S1", LessonType.STANDARD, "NO_FREE_SLOT")]
+
+
+def test_fully_scheduled_request_has_no_unscheduled_entry():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD),)
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
+    assert result.unscheduled == ()
