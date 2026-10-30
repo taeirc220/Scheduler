@@ -49,7 +49,7 @@ Local setup notes: Node 24 LTS and Python 3.12 are required. pytest's cache is d
 
 ## Domain cheat sheet
 
-- One lesson unit = 40 min. `STANDARD` ("1.5") = 60 min, drop-off at the pickup place -- except from school, which drops at home. `DOUBLE` = 80 min, pickup at home, mall, or school; drop-off is the opposite of home/mall, or the mall if picked up at school. `STANDARD` picked up at the mall (mall → mall) isn't yet confirmed by the instructor (SPEC Open decisions).
+- One lesson unit = 40 min. `STANDARD` ("1.5") = 60 min, drop-off at the pickup place (home → home, mall → mall, school → home). `DOUBLE` = 80 min, pickup at home, mall, or school; drop-off is the opposite of home/mall, or the mall if picked up at school.
 - A student's window means the **whole lesson** must fit inside a window that lists the pickup place.
 - Consecutive lessons are either **chained** (the student drives the previous student to their drop-off; no gap; that leg is part of the next lesson's time, soft target 7 min / hard cap 10 min) or **unchained** (the instructor drives alone to the next pickup; no target, just enough time to get there; minimising this alone-driving time is a solver objective). The solver picks freely per pair — see H2, SPEC §6.1, and `docs/instructor-answers.md`.
 - One car, one instructor; one lesson per student per day.

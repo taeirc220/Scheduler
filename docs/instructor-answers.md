@@ -46,7 +46,8 @@ mall). Home and mall lessons are unchanged (home → home / mall → mall for `S
 for `DOUBLE`). Approved before M3 started; applied to SPEC and the code in M3 (previously
 recorded as just "doesn't happen," without the drop-place detail).
 
-`STANDARD` picked up at the mall (mall → mall) was not addressed and stays open.
+**Q13 (`STANDARD` picked up at the mall):** Confirmed: mall → mall, unchanged from the original
+default.
 
 ## Part A (5 real drive-time pairs)
 
