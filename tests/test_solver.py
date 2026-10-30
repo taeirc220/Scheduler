@@ -2,6 +2,7 @@
 
 import dataclasses
 import time
+import zlib
 from pathlib import Path
 
 from scheduler.greedy import greedy_solve
@@ -27,6 +28,21 @@ FIXTURE = Path(__file__).parent / "fixtures" / "sample_week_anonymized.xlsx"
 HOME = Place.HOME
 MALL = Place.MALL
 SCHOOL = Place.SCHOOL
+
+
+def synthetic_travel_minutes(seed: int = 0):
+    """A travel_minutes double with plausible-looking, varied times across many (origin,
+    destination) pairs -- for performance/stress tests where a hand-written `_travel_table`
+    isn't practical. Deterministic via `zlib.crc32`, never Python's built-in `hash()`: str
+    hashing is randomised per process by default (`PYTHONHASHSEED`), which would make any
+    measurement that depends on it silently unreproducible from one run to the next. Not real
+    drive times -- reusable by one-off profiling scripts too, not just tests."""
+    def travel(origin, destination):
+        if origin.key == destination.key:
+            return 0
+        digest = zlib.crc32(f"{seed}:{origin.key}:{destination.key}".encode())
+        return 1 + (digest % 20)
+    return travel
 
 
 def _settings(**overrides):
@@ -416,6 +432,31 @@ def test_fixture_solve_is_fast_and_validate_clean():
 
     assert elapsed < 30, f"solve took {elapsed:.1f}s, expected well under the time limit"
     issues = validate(result.schedule, parsed, _settings(), travel_minutes=_fixed_travel(7))
+    assert [i for i in issues if i.severity == Severity.ERROR] == []
+
+
+def test_full_fixture_schedules_everyone_under_30_seconds():
+    """The real target: all 25 fixture students, one STANDARD request each, varied synthetic
+    travel times (not a flat constant, so the search is actually exercised), a realistic full
+    working week -- solved and fully scheduled well inside the shared time budget."""
+    parsed = parse_workbook(FIXTURE)
+    requests = tuple(Request(s.id, LessonType.STANDARD) for s in parsed.students)
+    locations = _locations({
+        (s.id, place): _verified(place, f":{s.id}")
+        for s in parsed.students for place in (HOME, MALL, SCHOOL)
+    })
+    settings = _settings(working_hours={day: (WorkingRange(7 * 60, 21 * 60),) for day in range(6)})
+
+    start_time = time.monotonic()
+    result = solve(parsed, requests, settings, synthetic_travel_minutes(), locations)
+    elapsed = time.monotonic() - start_time
+
+    assert elapsed < 30, f"solve took {elapsed:.1f}s, expected under 30s"
+    assert len(result.schedule.lessons) == len(requests) == 25
+    assert result.unscheduled == ()
+    issues = validate(
+        result.schedule, parsed, settings, travel_minutes=synthetic_travel_minutes(),
+    )
     assert [i for i in issues if i.severity == Severity.ERROR] == []
 
 

@@ -418,6 +418,11 @@ _MIN_TIER_BUDGET = 1.0  # deterministic-time floor per tier, so a nearly-exhaust
                         # starve a later tier down to zero and risk UNKNOWN (SPEC §7's own
                         # time limit is a whole-solve budget, not a per-tier one)
 
+_TIER5_MAX_BUDGET = 3.0  # tier 5 is only a tie-break among already-tied optima; determinism
+                         # itself comes from the fixed seed, one worker and deterministic time
+                         # (SPEC §11), not from tier 5 proving its own optimum, so it never needs
+                         # more than a few seconds even when a lot of budget is still unused
+
 
 def _configure_determinism(solver: cp_model.CpSolver, max_deterministic_time: float) -> None:
     """Fixed seed and a single worker, plus a deterministic time limit (SPEC §11): CP-SAT's
@@ -467,12 +472,15 @@ def solve(
     solver = None
     deterministic_time_used = 0.0
     tiers = (
-        (tier1, False), (tier2, True), (tier3, True), (tier4, True), (tier5, True),
+        (tier1, False, None), (tier2, True, None), (tier3, True, None), (tier4, True, None),
+        (tier5, True, _TIER5_MAX_BUDGET),
     )
-    for objective, minimize in tiers:
+    for objective, minimize, cap in tiers:
         remaining = max(
             _MIN_TIER_BUDGET, settings.solver_time_limit_seconds - deterministic_time_used,
         )
+        if cap is not None:
+            remaining = min(remaining, cap)
         solver = cp_model.CpSolver()
         _configure_determinism(solver, remaining)
         if minimize:
