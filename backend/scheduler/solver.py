@@ -318,8 +318,12 @@ def _build_model(
                     model.Add(
                         node_j.start >= node_i.start + node_i.candidate.duration + gap,
                     ).OnlyEnforceIf([adjacent, chained.Not()])
+                    # both = adjacent AND chained, linearized (propagates better than
+                    # AddMultiplicationEquality for a 0/1-by-0/1 product).
                     both = model.NewBoolVar(f"both_d{day}_{local_i}_{local_j}")
-                    model.AddMultiplicationEquality(both, [adjacent, chained])
+                    model.Add(both <= adjacent)
+                    model.Add(both <= chained)
+                    model.Add(both >= adjacent + chained - 1)
                     chained_in_sum[global_j].append(both)
                     overage = max(0, leg - settings.transfer_target_minutes)
                     if overage:
