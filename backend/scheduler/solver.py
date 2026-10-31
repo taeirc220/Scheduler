@@ -279,8 +279,18 @@ def _build_model(
                 if local_i == local_j:
                     continue
                 node_i, node_j = nodes[global_i], nodes[global_j]
-                gap = _unchained_gap(node_i.candidate, node_j.candidate, settings, travel_minutes)
-                leg = _chain_leg(node_i.candidate, node_j.candidate, settings, travel_minutes)
+                ci, cj = node_i.candidate, node_j.candidate
+
+                # Prune on time-window arithmetic alone: even in the best case (i starts at its
+                # earliest, j at its latest, zero transfer time), j must still be able to start
+                # no earlier than i ends. If even that's impossible, no travel time -- however
+                # small -- could ever make this arc feasible, so skip it instead of adding a
+                # variable AddCircuit has to search over.
+                if cj.latest_start < ci.earliest_start + ci.duration:
+                    continue
+
+                gap = _unchained_gap(ci, cj, settings, travel_minutes)
+                leg = _chain_leg(ci, cj, settings, travel_minutes)
                 chain_ok = leg is not None and leg <= settings.transfer_max_minutes
 
                 adjacent = model.NewBoolVar(f"arc_d{day}_{local_i}_{local_j}")
