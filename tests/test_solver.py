@@ -438,16 +438,16 @@ def test_fixture_solve_is_fast_and_validate_clean():
     assert [i for i in issues if i.severity == Severity.ERROR] == []
 
 
-def test_full_fixture_schedules_everyone_quickly():
+def test_full_fixture_schedules_everyone_within_deterministic_time_budget():
     """All 25 fixture students, one STANDARD request each, varied synthetic travel times (not a
     flat constant, so the search is actually exercised), a realistic full working week -- fully
     scheduled.
 
-    Threshold note: this was under 30s before the robustness fix (hints, >= instead of ==,
-    reserved tier-1 share, graceful cutoff) and is now ~50s on this fixture -- the >= relaxation
-    gives later tiers a bigger feasible region to search/prove over than an exact pin did, which
-    costs time on an *easy* instance even though it's what makes a *hard* one no longer crash
-    (see the hard-week tests below). Not chased further here; flagged as a known trade-off."""
+    Asserts on deterministic_time_used, not wall-clock: wall-clock on this machine varied
+    2.5-7.8x run to run during development (confirmed by instrumenting solve() directly, same
+    code and scenario, back to back), purely from machine load -- it's not a meaningful signal
+    for "did a change make this faster or slower." Measured deterministic total at the time this
+    threshold was set: ~12.3s; 20s leaves headroom without being meaningless."""
     parsed = parse_workbook(FIXTURE)
     requests = tuple(Request(s.id, LessonType.STANDARD) for s in parsed.students)
     locations = _locations({
@@ -456,11 +456,12 @@ def test_full_fixture_schedules_everyone_quickly():
     })
     settings = _settings(working_hours={day: (WorkingRange(7 * 60, 21 * 60),) for day in range(6)})
 
-    start_time = time.monotonic()
     result = solve(parsed, requests, settings, synthetic_travel_minutes(), locations)
-    elapsed = time.monotonic() - start_time
 
-    assert elapsed < 90, f"solve took {elapsed:.1f}s, expected comfortably under the time limit"
+    assert result.deterministic_time_used < 20.0, (
+        f"solve used {result.deterministic_time_used:.1f}s of deterministic time, "
+        f"expected under 20.0s"
+    )
     assert len(result.schedule.lessons) == len(requests) == 25
     assert result.unscheduled == ()
     issues = validate(

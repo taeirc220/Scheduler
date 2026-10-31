@@ -190,7 +190,7 @@ Excel workbook, Hebrew, RTL:
 - `לו״ז שבועי`: date, day, start, end, student, type, pickup, drop-off, chained/unchained and the leg/transfer minutes. For a chained lesson, the "drop-off" shown is still the student's own drop-off place (H2, §6.1); they are physically dropped off during the *next* lesson's first leg, not at their own lesson's end.
 - `לפי תלמיד`: one row per student with their lessons.
 - `לא שובצו`: unscheduled requests with reasons.
-- `פרטי הרצה`: week start, settings, solver status, timestamp, and any per-option unverified-location overrides (H5, §6.1, §8).
+- `פרטי הרצה`: week start, settings, solver status, timestamp, any per-option unverified-location overrides (H5, §6.1, §8), and the solve's deterministic time alongside its wall-clock time (the former is the stable, comparable number; the latter varies with machine load and is recorded for reference only).
 
 Plus a print-friendly daily view. Later: per-student message text (see §12).
 

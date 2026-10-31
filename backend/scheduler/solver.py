@@ -593,4 +593,5 @@ def solve(
         objective_gap=worst_gap,
         unscheduled=tuple(unscheduled),
         tiers_completed=tiers_completed,
+        deterministic_time_used=deterministic_time_used,
     )

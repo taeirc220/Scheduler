@@ -250,10 +250,14 @@ class SolveResult:
     unscheduled request with a reason. `status` is "OPTIMAL" or "FEASIBLE". `tiers_completed`
     is how many of the six §6.2 objective tiers were actually solved and locked in (0-6); any
     tier beyond it was cut short by the time budget and never ran, so the returned schedule
-    reflects only the tiers that did."""
+    reflects only the tiers that did. `deterministic_time_used` is the summed deterministic
+    time (CP-SAT's own stable unit, not wall-clock) across every tier that ran -- the reliable
+    number for comparing solver changes; wall-clock varies with machine load and should only be
+    recorded alongside it in the run log (§10), never compared across runs on its own."""
 
     schedule: Schedule
     status: str
     objective_gap: float
     unscheduled: tuple[Unscheduled, ...]
     tiers_completed: int = 6
+    deterministic_time_used: float = 0.0
