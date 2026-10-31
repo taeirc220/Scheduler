@@ -1,7 +1,7 @@
 """The solver (SPEC §7): CP-SAT is the production solver.
 
 `solve()`: candidate generation, a per-day `AddCircuit` for sequencing (H2, chained and
-unchained), H3/H4/H6 as direct constraints (H5 via candidate generation), all five objective
+unchained), H3/H4/H6 as direct constraints (H5 via candidate generation), all six objective
 tiers (§6.2) staged lexicographically, and a reason code for every unscheduled request.
 """
 
@@ -223,11 +223,12 @@ def _build_model(
 ) -> tuple[
     cp_model.CpModel, list[_Node],
     cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
-    cp_model.LinearExpr, cp_model.LinearExpr,
+    cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
 ]:
     """The full CP-SAT model for one solve: variables, H3/H4/H6 (H5 is already guaranteed by
-    candidate generation), per-day sequencing (chained and unchained, H2), and all five
-    objective tiers' expressions. Returns `(model, nodes, tier1, tier2, tier3, tier4, tier5)`."""
+    candidate generation), per-day sequencing (chained and unchained, H2), and all six objective
+    tiers' expressions (§6.2 now splits "maximise lessons" into firsts strictly before extras).
+    Returns `(model, nodes, tier_firsts, tier_extras, tier2, tier3, tier4, tier_tiebreak)`."""
     model = cp_model.CpModel()
     nodes: list[_Node] = []
     by_day: dict[int, list[int]] = defaultdict(list)
@@ -242,12 +243,12 @@ def _build_model(
         nodes.append(_Node(candidate=candidate, scheduled=not_scheduled.Not(), start=start_var))
         by_day[candidate.day].append(idx)
 
-    # Objective tier 5 (SPEC §6.2): an explicit, fixed tie-break, so "same input and settings
+    # Objective tier 6 (SPEC §6.2): an explicit, fixed tie-break, so "same input and settings
     # give the same schedule" doesn't rely on CP-SAT's own internal tie-breaking. `nodes` is
     # built in a fixed order (from `candidates`, itself built in a fixed order from `parsed` and
     # `requests`), so weighting each node's start by its index is an arbitrary but reproducible
     # preference -- its only job is to make an otherwise-tied optimum unique.
-    tier5 = sum((idx + 1) * node.start for idx, node in enumerate(nodes))
+    tier_tiebreak = sum((idx + 1) * node.start for idx, node in enumerate(nodes))
 
     # Per-day sequencing (H2), via one circuit per day: START -> a sequence of scheduled
     # candidates, in order -> END -> (closing arc back to) START. A candidate not on the path
@@ -380,10 +381,14 @@ def _build_model(
         model.AddBoolOr([match.scheduled])
         model.Add(match.start == locked.start)
 
-    # Objective tier 1 (SPEC §6.2): weighted scheduled-lesson count, first lesson of each
-    # student worth more than their extra ones, times an optional per-student priority
-    # multiplier (currently must be a whole number -- the CP-SAT objective needs integer
-    # coefficients, and no UI sets a fractional one yet).
+    # Objective tiers 1-2 (SPEC §6.2): Q7's fairness strictly, not as a weighted blend --
+    # maximise the number of students with at least one lesson (tier 1) before maximising any
+    # extra lessons at all (tier 2), so no student's 2nd/3rd can outweigh another's 1st no
+    # matter how large a gap `first_lesson_weight`/`extra_lesson_weight` used to encode (those
+    # settings are no longer read here: tier order now enforces the priority exactly, where a
+    # single blended objective could only approximate it). An optional per-student priority
+    # multiplier still applies within each tier (currently must be a whole number -- the CP-SAT
+    # objective needs integer coefficients, and no UI sets a fractional one yet).
     by_student: dict[str, list[int]] = defaultdict(list)
     for idx, node in enumerate(nodes):
         by_student[node.candidate.student_id].append(idx)
@@ -391,7 +396,8 @@ def _build_model(
     for request in requests:
         multiplier_by_student.setdefault(request.student_id, request.priority_multiplier)
 
-    tier1_terms = []
+    tier_firsts_terms = []
+    tier_extras_terms = []
     for student_id, indices in by_student.items():
         multiplier = multiplier_by_student.get(student_id, 1.0)
         if multiplier != int(multiplier):
@@ -403,14 +409,13 @@ def _build_model(
         has_any = model.NewBoolVar(f"has_any_{student_id}")
         model.Add(total >= 1).OnlyEnforceIf(has_any)
         model.Add(total == 0).OnlyEnforceIf(has_any.Not())
-        tier1_terms.append(multiplier * settings.extra_lesson_weight * total)
-        tier1_terms.append(
-            multiplier * (settings.first_lesson_weight - settings.extra_lesson_weight) * has_any
-        )
+        tier_firsts_terms.append(multiplier * has_any)
+        tier_extras_terms.append(multiplier * (total - has_any))
 
     return (
         model, nodes,
-        sum(tier1_terms), sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier5,
+        sum(tier_firsts_terms), sum(tier_extras_terms),
+        sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier_tiebreak,
     )
 
 
@@ -418,10 +423,11 @@ _MIN_TIER_BUDGET = 1.0  # deterministic-time floor per tier, so a nearly-exhaust
                         # starve a later tier down to zero and risk UNKNOWN (SPEC §7's own
                         # time limit is a whole-solve budget, not a per-tier one)
 
-_TIER5_MAX_BUDGET = 3.0  # tier 5 is only a tie-break among already-tied optima; determinism
-                         # itself comes from the fixed seed, one worker and deterministic time
-                         # (SPEC §11), not from tier 5 proving its own optimum, so it never needs
-                         # more than a few seconds even when a lot of budget is still unused
+_TIEBREAK_MAX_BUDGET = 3.0  # the final tie-break tier only breaks ties among already-tied
+                            # optima; determinism itself comes from the fixed seed, one worker
+                            # and deterministic time (SPEC §11), not from that tier proving its
+                            # own optimum, so it never needs more than a few seconds even when a
+                            # lot of budget is still unused
 
 _TIER1_BUDGET_SHARE = 0.8  # tier 1 may use at most this share of the total budget, reserving
                            # the rest for tiers 2-5 -- otherwise a hard instance can let tier 1
@@ -454,9 +460,10 @@ def solve(
     locked_lessons: tuple[Lesson, ...] = (),
 ) -> SolveResult:
     """The production solver (SPEC §7): exact CP-SAT optimisation, staged lexicographically by
-    objective tier (§6.2) -- solve tier 1, fix its achieved value, solve tier 2, fix it, and so
-    on through tier 5. A single combined weighted objective was considered and rejected: the
-    coefficients needed to guarantee tier priority span about 14 orders of magnitude, which
+    objective tier (§6.2) -- solve the firsts tier, fix its achieved value, solve the extras
+    tier, fix it, and so on through the tie-break tier. A single combined weighted objective
+    was considered and rejected: the coefficients needed to guarantee tier priority span about
+    14 orders of magnitude, which
     risks both overflow and a much slower solve, so each tier gets its own small, well-scaled
     solve instead.
 
@@ -472,7 +479,7 @@ def solve(
     that *did* succeed is returned as-is (`tiers_completed` says how many ran); the tiers after
     it simply never got a say. Only tier 1 finding nothing at all is a hard failure."""
     candidates = build_candidates(parsed, requests, settings, location_for)
-    model, nodes, tier1, tier2, tier3, tier4, tier5 = _build_model(
+    model, nodes, tier_firsts, tier_extras, tier2, tier3, tier4, tier_tiebreak = _build_model(
         candidates, requests, settings, travel_minutes, locked_lessons,
     )
 
@@ -483,9 +490,10 @@ def solve(
     tiers_completed = 0
     total_budget = settings.solver_time_limit_seconds
     tiers = (
-        (tier1, False, total_budget * _TIER1_BUDGET_SHARE),
+        (tier_firsts, False, total_budget * _TIER1_BUDGET_SHARE),
+        (tier_extras, False, None),
         (tier2, True, None), (tier3, True, None), (tier4, True, None),
-        (tier5, True, _TIER5_MAX_BUDGET),
+        (tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
     )
     for tier_index, (objective, minimize, cap) in enumerate(tiers):
         remaining = max(_MIN_TIER_BUDGET, total_budget - deterministic_time_used)

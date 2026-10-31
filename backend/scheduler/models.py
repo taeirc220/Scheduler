@@ -248,7 +248,7 @@ class Unscheduled:
 class SolveResult:
     """The solver's output (SPEC §7): the schedule, its optimisation status and gap, and every
     unscheduled request with a reason. `status` is "OPTIMAL" or "FEASIBLE". `tiers_completed`
-    is how many of the five §6.2 objective tiers were actually solved and locked in (0-5); any
+    is how many of the six §6.2 objective tiers were actually solved and locked in (0-6); any
     tier beyond it was cut short by the time budget and never ran, so the returned schedule
     reflects only the tiers that did."""
 
@@ -256,4 +256,4 @@ class SolveResult:
     status: str
     objective_gap: float
     unscheduled: tuple[Unscheduled, ...]
-    tiers_completed: int = 5
+    tiers_completed: int = 6

@@ -100,7 +100,7 @@ The export has **no calendar dates**, only weekdays. The instructor picks the we
 | `transfer_max_minutes` | 10 | Hard cap on a chained lesson's first leg (H2). Over this, the pair cannot be chained. Unchained transfers (driving alone) have no target or cap beyond the basic drive-time gap — minimising total alone-driving time is an objective instead (§6.2). Configurable; confirmed default (Q2, Q9) |
 | `pickup_buffer_minutes` | 0 | Extra time added to every **unchained** transfer. Confirmed 0 (Q3) |
 | `travel_time_scale` | 1.0 | Multiplies every drive time from the routing provider (before rounding up to whole minutes). Shown in the review screen beside the transfer times, so the instructor always sees what was assumed. Calibrated against his real driving with `scripts/transfer_times.py`, which prints each student's 3 shortest transfers on the fixture; `transfer_target_minutes`/`transfer_max_minutes` are calibrated the same way |
-| `first_lesson_weight` / `extra_lesson_weight` | 3 / 1 | Value of a student's first vs. additional lessons. Confirmed (Q7) |
+| `first_lesson_weight` / `extra_lesson_weight` | 3 / 1 | **Inert** -- superseded by §6.2's strict firsts-before-extras objective order; kept, not removed |
 | `solver_time_limit_seconds` | 60 | Solver budget |
 | `working_hours` | empty | **Required per-run input** (not a default): a list of time ranges per day, Sunday to Friday. A day with no ranges is a day off. Pre-filled from last week's run; the instructor confirms or edits it before Solve (§2). Enforced by H6 (§6.1). Replaces the earlier `extra_blocked_ranges` idea — a day's working hours now cover last-minute changes too |
 
@@ -128,11 +128,14 @@ Holds the mall (fixed address) and schools: `name_as_typed`, normalised name, ad
 
 ### 6.2 Objectives (in priority order)
 
-1. Maximise the weighted number of scheduled lessons (§5.1 weights; optional per-student priority multiplier set in the review screen).
-2. Minimise total time spent driving alone (unchained transfers, H2).
-3. Minimise chain legs that exceed `transfer_target_minutes` (H2); chain legs can't exceed `transfer_max_minutes` at all, since that's hard.
-4. Minimise idle gaps between consecutive lessons (compact days).
-5. Deterministic tie-breaking: same input and settings always give the same schedule.
+1. Maximise the number of students with at least one scheduled lesson (optional per-student priority multiplier set in the review screen), **strictly** before any extra lesson for anyone (Q7): no student's 2nd or 3rd lesson is ever worth trading away another student's 1st, however many such trades there are.
+2. Maximise the number of extra lessons scheduled (each student's 2nd, 3rd, ... beyond their first), once objective 1's count can't be improved. Same optional priority multiplier.
+3. Minimise total time spent driving alone (unchained transfers, H2).
+4. Minimise chain legs that exceed `transfer_target_minutes` (H2); chain legs can't exceed `transfer_max_minutes` at all, since that's hard.
+5. Minimise idle gaps between consecutive lessons (compact days).
+6. Deterministic tie-breaking: same input and settings always give the same schedule.
+
+Objectives 1-2 replace the single weighted-count objective ("first lesson worth `first_lesson_weight`, extra worth `extra_lesson_weight`") the solver used through M3's first pass: a single number can only *approximate* "never trade a first for extras," since some large-enough number of extras would always outweigh it. Splitting firsts and extras into two strictly-ordered objectives makes the Q7 priority exact. `first_lesson_weight`/`extra_lesson_weight` (§5.1) are no longer read by the objective; kept for now as inert settings, not removed.
 
 Note: a `DOUBLE` lesson ending at the mall (`drop_i` = mall) chains naturally into a lesson whose pickup is also the mall, giving a zero-minute chain leg, so mall chaining should emerge naturally.
 
