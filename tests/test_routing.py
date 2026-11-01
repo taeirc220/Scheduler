@@ -5,7 +5,7 @@ import pytest
 
 from scheduler.geo import GeoError, GeoResult, MatrixResult
 from scheduler.geo_quality import normalize
-from scheduler.models import LessonType, Location, Place, Student
+from scheduler.models import LessonType, Location, Place, Settings, Student, WorkingRange
 from scheduler.places import PlaceEntry
 from scheduler.routing import (
     MALL_DISPLAY_NAME,
@@ -29,6 +29,12 @@ MALL_ENTRY = PlaceEntry(
     name_as_typed=MALL_DISPLAY_NAME, normalized_name=normalize(MALL_DISPLAY_NAME),
     address="דרך בר יהודה, רמת גן", place_id="ChIJ_mall_fake_id",
 )
+
+
+def _settings(**overrides):
+    base = {"working_hours": {day: (WorkingRange(0, 24 * 60),) for day in range(6)}}
+    base.update(overrides)
+    return Settings(**base)
 
 
 def _student(home_address=ADDRESS, school_text=None):
@@ -325,7 +331,7 @@ def _week_with_coordinates(coordinates: dict) -> WeekRouting:
     return week
 
 
-def test_build_travel_minutes_requests_one_rectangle_per_day():
+def test_build_travel_minutes_requests_one_rectangle_for_the_whole_week():
     candidates = [
         _candidate(0, pickup=HOME_B, drop=HOME_A),
         _candidate(1, pickup=HOME_A, drop=HOME_B),
@@ -335,7 +341,11 @@ def test_build_travel_minutes_requests_one_rectangle_per_day():
 
     build_travel_minutes(provider, week, candidates)
 
-    assert len(provider.calls) == 2  # one rectangle per day, not one big matrix
+    # Batched once for the whole week, not once per day (re-bills recurring locations less).
+    assert len(provider.calls) == 1
+    origins, destinations = provider.calls[0]
+    assert len(origins) == 2
+    assert len(destinations) == 2
 
 
 def test_build_travel_minutes_converts_seconds_to_minutes_raw_and_unscaled():
@@ -359,7 +369,7 @@ def test_build_travel_minutes_returns_none_for_a_pair_outside_every_day():
     assert travel_minutes(MALL, HOME_A) is None
 
 
-def test_build_travel_minutes_skips_a_day_whose_rectangle_is_already_fully_known():
+def test_build_travel_minutes_skips_the_call_when_everything_is_already_known():
     candidates = [_candidate(0, pickup=HOME_B, drop=HOME_A)]
     week = _week_with_coordinates({"home:A": (32.0, 34.8), "home:B": (32.0, 34.81)})
     week.drive_times[("home:A", "home:B")] = 5.0  # already known from an earlier call
@@ -368,6 +378,25 @@ def test_build_travel_minutes_skips_a_day_whose_rectangle_is_already_fully_known
     build_travel_minutes(provider, week, candidates)
 
     assert provider.calls == []  # nothing new needed, nothing requested
+
+
+def test_a_location_recurring_on_several_days_is_billed_once_not_once_per_day():
+    """The whole reason for week-wide (not per-day) batching: a location recurring across days
+    with different partners each time must not be re-requested for each day it appears."""
+    candidates = [
+        _candidate(0, pickup=HOME_B, drop=HOME_A),
+        _candidate(1, pickup=MALL, drop=HOME_A),  # HOME_A recurs as a drop point on day 1
+    ]
+    week = _week_with_coordinates({
+        "home:A": (32.0, 34.8), "home:B": (32.01, 34.81), "place:mall": (32.02, 34.82),
+    })
+    provider = RecordingMatrixProvider()
+
+    build_travel_minutes(provider, week, candidates)
+
+    assert len(provider.calls) == 1
+    origins, _destinations = provider.calls[0]
+    assert len(origins) == 1  # HOME_A requested once, not once per day it recurs
 
 
 def test_a_second_build_travel_minutes_call_with_the_same_candidates_makes_no_provider_calls():
@@ -382,3 +411,95 @@ def test_a_second_build_travel_minutes_call_with_the_same_candidates_makes_no_pr
 
     build_travel_minutes(provider, week, candidates)  # a second solve, same WeekRouting
     assert len(provider.calls) == 1  # unchanged: nothing new to fetch
+
+
+# --- Fixture integration (mocked provider, no network) -------------------------------------
+
+
+def test_fixture_routing_pipeline_schedules_students_and_uses_far_fewer_elements_than_a_full_matrix(
+    monkeypatch,
+):
+    """End-to-end: real parsed fixture -> build_location_for -> solver.build_candidates ->
+    build_travel_minutes -> solve(), entirely behind a mocked provider (no network). Reports the
+    week-wide rectangular element count against a full NxN matrix over every distinct location in
+    the week, backing SPEC M3.5's quota estimate."""
+    import zlib
+
+    from scheduler.geo_quality import Verdict
+    from scheduler.models import Request, WorkingRange
+    from scheduler.parser import parse_workbook
+    from scheduler.solver import build_candidates, solve
+
+    # classify_home is geo_quality's own job (tested in test_geo_quality.py); here every
+    # synthetic address is simply treated as OK, so this test can focus on the routing wiring.
+    monkeypatch.setattr(
+        "scheduler.routing.classify_home", lambda address, results: Verdict("OK"),
+    )
+
+    def synthetic_point(key: str) -> tuple[float, float]:
+        digest = zlib.crc32(key.encode())
+        return (32.0 + (digest % 1000) / 10000, 34.8 + ((digest // 1000) % 1000) / 10000)
+
+    class FixtureProvider:
+        def __init__(self):
+            self.matrix_calls: list[tuple[int, int]] = []
+
+        def geocode(self, text):
+            return [GeoResult(lat=synthetic_point(text)[0], lng=synthetic_point(text)[1])]
+
+        def place_details(self, place_id):
+            lat, lng = synthetic_point(place_id)
+            return GeoResult(lat=lat, lng=lng, place_id=place_id)
+
+        def matrix_rect(self, origins, destinations):
+            self.matrix_calls.append((len(origins), len(destinations)))
+            durations = [
+                [(abs(o[0] - d[0]) + abs(o[1] - d[1])) * 36000 for d in destinations]
+                for o in origins
+            ]
+            return MatrixResult(durations_s=durations, distances_m=None,
+                                snapped_m=[None] * len(origins), elapsed_s=0.0)
+
+        def matrix(self, points):
+            raise NotImplementedError
+
+    parsed = parse_workbook(
+        __import__("pathlib").Path(__file__).parent / "fixtures" / "sample_week_anonymized.xlsx",
+    )
+    distinct_schools = {s.school_text for s in parsed.students if s.school_text}
+    places = {
+        normalize(text): PlaceEntry(text, normalize(text), "", f"place_id:{normalize(text)}")
+        for text in distinct_schools
+    }
+    places[normalize(MALL_DISPLAY_NAME)] = PlaceEntry(
+        MALL_DISPLAY_NAME, normalize(MALL_DISPLAY_NAME), "",
+        f"place_id:{normalize(MALL_DISPLAY_NAME)}",
+    )
+
+    provider = FixtureProvider()
+    week = build_location_for(provider, parsed.students, places)
+    requests = tuple(Request(s.id, LessonType.STANDARD) for s in parsed.students)
+    settings = _settings(working_hours={day: (WorkingRange(7 * 60, 21 * 60),) for day in range(6)})
+
+    candidates = build_candidates(parsed, requests, settings, week.location_for)
+    travel_minutes = build_travel_minutes(provider, week, candidates)
+    result = solve(parsed, requests, settings, travel_minutes, week.location_for)
+
+    assert len(result.schedule.lessons) > 0
+
+    full_matrix_elements = len(week.coordinates) ** 2
+    week_wide_elements = week.matrix_elements_used
+    # A strict per-day batching was measured on this same fixture to use *more* than a full
+    # matrix (766-798 elements) -- locations recur across several different days, re-billed
+    # every time since each day's destination set differs (see build_travel_minutes). The
+    # week-wide rectangle avoids that, at the cost of occasionally pricing in a pair that turns
+    # out to never be needed on any single day.
+    assert week_wide_elements < full_matrix_elements
+    print(  # noqa: T201 -- the whole point of this test is to report these two numbers
+        f"\nfixture routing: {len(week.coordinates)} distinct locations, "
+        f"full matrix would be {full_matrix_elements} elements, "
+        f"week-wide rectangle used {week_wide_elements} elements "
+        f"({week_wide_elements / full_matrix_elements:.0%} of a full matrix), "
+        f"{len(provider.matrix_calls)} matrix_rect call(s), "
+        f"scheduled {len(result.schedule.lessons)}/{len(requests)}",
+    )

@@ -178,30 +178,47 @@ def candidate_location_pairs(
 def build_travel_minutes(
     provider: GeoProvider, week: WeekRouting, candidates: list[Candidate],
 ) -> TravelMinutes:
-    """Fills in `week.travel_minutes` and `week.drive_times` with one rectangular matrix call
-    per day (origins = that day's drop points, destinations = its pickup points, SPEC §9, M3.5)
-    -- never a square matrix over every location in the week. An origin or destination already
-    covered against every point on the other side, in `week.drive_times`, is dropped from that
-    day's request first (e.g. an unchanged re-solve costs nothing further); a provider call is
-    only an all-or-nothing rectangle, though, so a pair can still be re-fetched if it shares a
-    request with a genuinely new origin or destination.
+    """Fills in `week.travel_minutes` and `week.drive_times` with one rectangular matrix call for
+    the whole week: origins = every location that is ever a drop point on some day, destinations
+    = every location that is ever a pickup point on some day (SPEC §9, M3.5) -- never a square
+    matrix over every location regardless of role.
+
+    `candidate_location_pairs` still groups by day first, so a location that is never a drop or
+    pickup point on *any* day never enters the request at all; but the request itself is batched
+    once per week, not once per day. Measured on the real fixture: a strict per-day batching
+    re-bills locations that recur across several different days so heavily that it used *more*
+    elements than a single full matrix over every distinct location (766-798 vs. 484); one
+    week-wide rectangle used 462 -- fewer than the full matrix, at the cost of occasionally
+    pricing in a pair that, it turns out, is never actually needed on any single day (an origin
+    and a destination that are each real on some day, just never the *same* day).
+
+    An origin or destination already covered against everything on the other side, in
+    `week.drive_times`, is dropped from the request first (e.g. an unchanged re-solve costs
+    nothing further); a provider call is only an all-or-nothing rectangle, though, so a pair can
+    still be re-fetched if it shares a request with a genuinely new origin or destination.
 
     Must run after `solver.build_candidates()` has already called `week.location_for` for every
     candidate here -- that's what populates `week.coordinates` for `candidate.pickup`/`.drop`.
     `MatrixResult.durations_s` is seconds (SPEC §9's matrix response); converted to minutes here
     since that's `TravelMinutes`'s contract, but otherwise raw and unscaled:
     `travel_time_scale` is applied exactly once, in `rules.drive_minutes`, never here."""
-    for origins, destinations in candidate_location_pairs(candidates).values():
-        needed_origins = [
-            origin for origin in origins
-            if any((origin.key, d.key) not in week.drive_times for d in destinations)
-        ]
-        needed_destinations = [
-            destination for destination in destinations
-            if any((o.key, destination.key) not in week.drive_times for o in origins)
-        ]
-        if not needed_origins or not needed_destinations:
-            continue
+    origins: dict[str, Location] = {}
+    destinations: dict[str, Location] = {}
+    for day_origins, day_destinations in candidate_location_pairs(candidates).values():
+        for origin in day_origins:
+            origins.setdefault(origin.key, origin)
+        for destination in day_destinations:
+            destinations.setdefault(destination.key, destination)
+
+    needed_origins = [
+        origin for origin in origins.values()
+        if any((origin.key, d.key) not in week.drive_times for d in destinations.values())
+    ]
+    needed_destinations = [
+        destination for destination in destinations.values()
+        if any((o.key, destination.key) not in week.drive_times for o in origins.values())
+    ]
+    if needed_origins and needed_destinations:
         result = provider.matrix_rect(
             [week.coordinates[origin.key] for origin in needed_origins],
             [week.coordinates[destination.key] for destination in needed_destinations],
