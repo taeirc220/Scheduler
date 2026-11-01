@@ -564,11 +564,25 @@ def solve(
             ))
 
     # Unscheduled report (SPEC §7): one entry per request-unit still short of its requested
-    # count, with the most specific reason.
+    # count, with the most specific reason. MORE_REQUESTS_THAN_DAYS is checked before the
+    # NO_FREE_SLOT catch-all: H3 allows at most one lesson per day regardless of type, so a
+    # student who requested more lessons (any type combined) than they offered distinct days
+    # has some number of units that are mathematically unschedulable no matter how well the
+    # solver converges -- not genuine contention with other students.
     students_by_id = {s.id: s for s in parsed.students}
     scheduled_counts = Counter((lesson.student_id, lesson.lesson_type) for lesson in lessons)
     requested_counts = Counter((r.student_id, r.lesson_type) for r in requests)
     node_types = {(n.candidate.student_id, n.candidate.lesson_type) for n in nodes}
+
+    total_requested_by_student = Counter(r.student_id for r in requests)
+    structural_remaining: dict[str, int] = {}
+    for student_id, total in total_requested_by_student.items():
+        student = students_by_id.get(student_id)
+        distinct_days = len({option.day for option in student.options}) if student else 0
+        # A student with zero days offered gets NO_AVAILABILITY from the normal cascade below,
+        # not MORE_REQUESTS_THAN_DAYS -- that code is for "some days, just not enough of them",
+        # a more specific condition than "nothing at all".
+        structural_remaining[student_id] = max(0, total - distinct_days) if distinct_days else 0
 
     unscheduled: list[Unscheduled] = []
     for (student_id, lesson_type), requested in sorted(
@@ -576,6 +590,17 @@ def solve(
     ):
         missing = requested - scheduled_counts.get((student_id, lesson_type), 0)
         if missing <= 0:
+            continue
+
+        structural_here = min(missing, structural_remaining.get(student_id, 0))
+        structural_remaining[student_id] -= structural_here
+        unscheduled.extend(
+            Unscheduled(student_id, lesson_type, "MORE_REQUESTS_THAN_DAYS")
+            for _ in range(structural_here)
+        )
+
+        contention_here = missing - structural_here
+        if contention_here <= 0:
             continue
         student = students_by_id.get(student_id)
         if student is None:
@@ -585,7 +610,9 @@ def solve(
             reason = _unscheduled_reason(
                 student, lesson_type, settings, location_for, has_model_candidate,
             )
-        unscheduled.extend(Unscheduled(student_id, lesson_type, reason) for _ in range(missing))
+        unscheduled.extend(
+            Unscheduled(student_id, lesson_type, reason) for _ in range(contention_here)
+        )
 
     return SolveResult(
         schedule=Schedule(tuple(lessons)),

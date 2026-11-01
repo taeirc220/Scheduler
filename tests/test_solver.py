@@ -597,12 +597,43 @@ def test_no_free_slot_reason():
 
 
 def test_unscheduled_count_matches_requested_minus_scheduled():
+    # Only one day available for 2 requests: H3 caps 1 lesson/day, so the 2nd is mathematically
+    # unschedulable -- MORE_REQUESTS_THAN_DAYS, not NO_FREE_SLOT (not genuine contention).
     student = _student("S1", [Window(0, 480, 540, (HOME,))])  # only one day available
     requests = (Request("S1", LessonType.STANDARD), Request("S1", LessonType.STANDARD))
     locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
     result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
     assert len(result.schedule.lessons) == 1
-    assert _reasons(result) == [("S1", LessonType.STANDARD, "NO_FREE_SLOT")]
+    assert _reasons(result) == [("S1", LessonType.STANDARD, "MORE_REQUESTS_THAN_DAYS")]
+
+
+def test_more_requests_than_days_reason():
+    # 2 distinct days offered, 3 requested (mixed types): exactly 1 unit is structurally
+    # impossible regardless of search quality.
+    student = _student("S1", [
+        Window(0, 480, 540, (HOME,)), Window(1, 480, 560, (HOME,)),
+    ])
+    requests = (
+        Request("S1", LessonType.STANDARD),
+        Request("S1", LessonType.STANDARD),
+        Request("S1", LessonType.DOUBLE),
+    )
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL),
+    })
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
+    assert len(result.schedule.lessons) == 2
+    reasons = [u.reason for u in result.unscheduled]
+    assert reasons == ["MORE_REQUESTS_THAN_DAYS"]
+
+
+def test_zero_availability_is_no_availability_not_more_requests_than_days():
+    # A student with zero windows should say NO_AVAILABILITY (more informative), not
+    # MORE_REQUESTS_THAN_DAYS, even though 1 requested > 0 days offered is technically true.
+    student = _student("S1", [])
+    requests = (Request("S1", LessonType.STANDARD),)
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), _locations({}))
+    assert _reasons(result) == [("S1", LessonType.STANDARD, "NO_AVAILABILITY")]
 
 
 def test_fully_scheduled_request_has_no_unscheduled_entry():
