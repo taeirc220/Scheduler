@@ -7,6 +7,7 @@ from scheduler.models import Location, Place, Student
 from scheduler.places import PlaceEntry
 from scheduler.routing import (
     MALL_DISPLAY_NAME,
+    build_location_for,
     resolve_home_location,
     resolve_mall_location,
     resolve_school_location,
@@ -50,6 +51,28 @@ class FakeProvider:
         if self._place_details_error is not None:
             raise self._place_details_error
         return self._place_details_result
+
+    def matrix(self, points):
+        raise NotImplementedError
+
+
+class RecordingProvider:
+    """geocode()/place_details() keyed by input, recording call counts so dedup is verifiable.
+    Raises KeyError for any call the test didn't expect."""
+
+    def __init__(self, geocode_by_address=None, place_details_by_id=None):
+        self.geocode_by_address = geocode_by_address or {}
+        self.place_details_by_id = place_details_by_id or {}
+        self.geocode_calls: list[str] = []
+        self.place_details_calls: list[str] = []
+
+    def geocode(self, text):
+        self.geocode_calls.append(text)
+        return self.geocode_by_address[text]
+
+    def place_details(self, place_id):
+        self.place_details_calls.append(place_id)
+        return self.place_details_by_id[place_id]
 
     def matrix(self, points):
         raise NotImplementedError
@@ -154,3 +177,77 @@ def test_school_text_matches_the_places_list_after_normalizing():
         provider, places, _student(school_text=f"  {SCHOOL_TEXT}, "),
     )
     assert location is not None
+
+
+# --- build_location_for (WeekRouting) ------------------------------------------------------
+
+
+def test_home_is_resolved_once_per_student_even_if_asked_for_twice():
+    provider = RecordingProvider(geocode_by_address={ADDRESS: [_exact_result()]})
+    week = build_location_for(provider, [_student()], {})
+
+    first = week.location_for(_student(), Place.HOME)
+    second = week.location_for(_student(), Place.HOME)
+
+    assert first == second == Location(Place.HOME, key="home:S1", verified=True)
+    assert provider.geocode_calls == [ADDRESS]  # only one call despite two lookups
+
+
+def test_mall_shared_by_two_students_is_resolved_once():
+    provider = RecordingProvider(
+        place_details_by_id={MALL_ENTRY.place_id: GeoResult(lat=32.1004, lng=34.8266)},
+    )
+    places = {MALL_ENTRY.normalized_name: MALL_ENTRY}
+    week = build_location_for(provider, [], places)
+    student1 = Student(id="S1", name="A", row=2, windows=())
+    student2 = Student(id="S2", name="B", row=3, windows=())
+
+    week.location_for(student1, Place.MALL)
+    week.location_for(student2, Place.MALL)
+
+    assert provider.place_details_calls == [MALL_ENTRY.place_id]
+
+
+def test_school_shared_by_two_students_with_the_same_text_is_resolved_once():
+    provider = RecordingProvider(
+        place_details_by_id={SCHOOL_ENTRY.place_id: GeoResult(lat=32.0558, lng=34.8175)},
+    )
+    places = {SCHOOL_ENTRY.normalized_name: SCHOOL_ENTRY}
+    week = build_location_for(provider, [], places)
+    student1 = Student(id="S1", name="A", row=2, windows=(), school_text=SCHOOL_TEXT)
+    student2 = Student(id="S2", name="B", row=3, windows=(), school_text=SCHOOL_TEXT)
+
+    week.location_for(student1, Place.SCHOOL)
+    week.location_for(student2, Place.SCHOOL)
+
+    assert provider.place_details_calls == [SCHOOL_ENTRY.place_id]
+
+
+def test_coordinates_are_populated_for_build_travel_minutes():
+    provider = RecordingProvider(geocode_by_address={ADDRESS: [_exact_result()]})
+    week = build_location_for(provider, [_student()], {})
+
+    location = week.location_for(_student(), Place.HOME)
+
+    assert week.coordinates[location.key] == (_exact_result().lat, _exact_result().lng)
+
+
+def test_a_place_never_asked_for_is_never_looked_up():
+    class ExplodingProvider(RecordingProvider):
+        def geocode(self, text):
+            raise AssertionError("home was never referenced, should not be geocoded")
+
+        def place_details(self, place_id):
+            raise AssertionError("mall was never referenced, should not be looked up")
+
+    week = build_location_for(ExplodingProvider(), [_student()], {})
+    # No call to week.location_for at all -- build_location_for itself must stay lazy.
+    assert week.coordinates == {}
+
+
+def test_missing_school_text_never_counts_as_a_geocode_call():
+    provider = RecordingProvider()
+    week = build_location_for(provider, [_student(school_text=None)], {})
+
+    assert week.location_for(_student(school_text=None), Place.SCHOOL) is None
+    assert provider.place_details_calls == []
