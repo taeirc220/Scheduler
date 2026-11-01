@@ -21,6 +21,7 @@ from scheduler.geo import GeoError, GeoResult, HttpProvider, MatrixResult
 
 GEOCODE_URL = "https://geocode.googleapis.com/v4/geocode/address/"
 PLACES_URL = "https://places.googleapis.com/v1/places:searchText"
+PLACE_DETAILS_URL = "https://places.googleapis.com/v1/places/"
 ROUTES_URL = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
 
 # The product owner's daily caps, enforced locally on top of the Google console caps
@@ -33,6 +34,10 @@ MAX_ELEMENTS_PER_REQUEST = 625  # Routes API documented limit for non-transit ro
 # rest puts a request in the Pro tier (5,000 free per month at the time of writing).
 PLACES_FIELD_MASK = ("places.id,places.displayName,places.formattedAddress,"
                      "places.location,places.types")
+# Only the coordinates: a listed place's non-coordinate fields (name, address) were already
+# confirmed by the instructor when it was added to the Places list (SPEC §5.2) and are stored
+# there -- Place Details is called solely to get coordinates fresh for this run, never persisted.
+PLACE_DETAILS_FIELD_MASK = "id,location"
 MATRIX_FIELD_MASK = "originIndex,destinationIndex,duration,distanceMeters,status,condition"
 
 _ADDRESS_TYPES = {"street_address", "premise", "subpremise"}
@@ -87,6 +92,24 @@ class GoogleProvider(HttpProvider):
         try:
             return [self._parse_place(item) for item in places]
         except (KeyError, TypeError, ValueError, AttributeError):
+            raise GeoError("BAD_RESPONSE") from None
+
+    def place_details(self, place_id: str) -> GeoResult:
+        """Fresh coordinates for a Places-list entry (SPEC §5.2): only the place ID is stored
+        indefinitely, so its coordinates are re-fetched for every run rather than cached to
+        disk. Counted against the same `places` daily cap as text search -- both are Places API
+        calls."""
+        body, _ = self._call(
+            "places", "GET", PLACE_DETAILS_URL + quote(place_id, safe=""), {},
+            headers={"X-Goog-FieldMask": PLACE_DETAILS_FIELD_MASK},
+        )
+        try:
+            location = body["location"]
+            return GeoResult(
+                lat=float(location["latitude"]), lng=float(location["longitude"]),
+                layer="venue", place_id=body.get("id", place_id),
+            )
+        except (KeyError, TypeError, ValueError):
             raise GeoError("BAD_RESPONSE") from None
 
     def matrix(self, points: list[tuple[float, float]]) -> MatrixResult:

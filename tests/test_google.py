@@ -340,6 +340,60 @@ def test_field_mask_is_part_of_the_places_cache_key(tmp_path):
     assert len(recorder.requests) == 1
 
 
+# --- Place Details ------------------------------------------------------------------------
+
+
+def test_place_details_key_in_header_id_in_the_path():
+    recorder = Recorder(ok({"id": "ChIJabc", "location": {"latitude": 32.07, "longitude": 34.81}}))
+    provider(recorder).place_details("ChIJabc")
+    (request,) = recorder.requests
+    assert request.method == "GET"
+    assert (request.url.host, request.url.path) == ("places.googleapis.com", "/v1/places/ChIJabc")
+    assert request.headers["X-Goog-Api-Key"] == KEY
+    assert KEY not in str(request.url)
+
+
+def test_place_details_uses_a_minimal_field_mask():
+    recorder = Recorder(ok({"id": "P1", "location": {"latitude": 32.0, "longitude": 34.8}}))
+    provider(recorder).place_details("P1")
+    assert recorder.requests[0].headers["X-Goog-FieldMask"] == "id,location"
+
+
+def test_place_details_returns_coordinates_only():
+    recorder = Recorder(ok({"id": "P1", "location": {"latitude": 32.0558, "longitude": 34.8175}}))
+    result = provider(recorder).place_details("P1")
+    assert (result.lat, result.lng) == (32.0558, 34.8175)
+    assert (result.place_id, result.layer) == ("P1", "venue")
+
+
+def test_place_details_missing_id_falls_back_to_the_requested_one():
+    recorder = Recorder(ok({"location": {"latitude": 32.0, "longitude": 34.8}}))
+    result = provider(recorder).place_details("P1")
+    assert result.place_id == "P1"
+
+
+def test_place_details_without_a_location_is_a_bad_response():
+    recorder = Recorder(ok({"id": "P1"}))
+    with pytest.raises(GeoError) as excinfo:
+        provider(recorder).place_details("P1")
+    assert excinfo.value.category == "BAD_RESPONSE"
+
+
+def test_place_details_counts_against_the_same_cap_as_places_text_search(tmp_path):
+    google = provider(Recorder(ok({"id": "P1", "location": {"latitude": 32.0, "longitude": 34.8}})),
+                      tmp_path)
+    google.quota.use("places", PLACES_DAILY_CAP - 1)
+    google.place_details("P1")
+    assert google.quota.remaining("places") == 0
+
+
+def test_place_details_errors_carry_only_a_category():
+    recorder = Recorder(httpx.Response(403, json=[{"error": {"status": "PERMISSION_DENIED"}}]))
+    with pytest.raises(GeoError) as excinfo:
+        provider(recorder).place_details("P1")
+    assert (excinfo.value.category, excinfo.value.api_status) == ("AUTH", "PERMISSION_DENIED")
+
+
 # --- Route matrix -----------------------------------------------------------------------
 
 

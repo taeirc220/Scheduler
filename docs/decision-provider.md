@@ -68,7 +68,19 @@ setting it to about 0.54 gives ORS-like times.
   restrictions"). The design stores place IDs and fetches coordinates per run.
 - The current "no use with a non-Google map" clause: only the archived 2018 §3.3 was seen. The
   tool shows no map at all, and using Google for both avoids the question.
-- Which tier bills the no-traffic matrix, and the Place Details SKU and quota.
+- Which tier bills the no-traffic matrix.
+- **Place Details (New) spike (2026-11-01, M3.5, 3 real calls against the mall and one real
+  school place ID already resolved in the M1 spike cache):** `GET
+  https://places.googleapis.com/v1/places/{place_id}` with field mask `id,location` (the key in
+  the `X-Goog-Api-Key` header, never the URL) returns exactly `{"id": ..., "location":
+  {"latitude": ..., "longitude": ...}}` — the field mask works as documented, no extra fields
+  came back. No rate-limit or quota headers were present in the response (same as geocode and
+  Places text search in the M1 spike), so the daily cap stays enforced only by `google.py`'s own
+  local counter. **Still unverified: which SKU/billing tier this call falls under** — the
+  response carries no billing information, so this can only be confirmed from the Google Cloud
+  Console's own usage/billing report once the project has real call volume; `place_details()` is
+  billed locally against the same `places` daily cap (20/day) as Places text search until shown
+  otherwise.
 
 ## What would change the decision
 
