@@ -2,27 +2,54 @@
 No network -- a hand-written fake GeoProvider stands in for Google/ORS."""
 
 from scheduler.geo import GeoError, GeoResult
+from scheduler.geo_quality import normalize
 from scheduler.models import Location, Place, Student
-from scheduler.routing import resolve_home_location
+from scheduler.places import PlaceEntry
+from scheduler.routing import (
+    MALL_DISPLAY_NAME,
+    resolve_home_location,
+    resolve_mall_location,
+    resolve_school_location,
+)
 
 ADDRESS = "ביאליק 42, רמת גן"
+SCHOOL_TEXT = "תיכון בליך"
+SCHOOL_ENTRY = PlaceEntry(
+    name_as_typed=SCHOOL_TEXT, normalized_name=normalize(SCHOOL_TEXT),
+    address="בליך 9, רמת גן", place_id="ChIJ_school_fake_id",
+)
+MALL_ENTRY = PlaceEntry(
+    name_as_typed=MALL_DISPLAY_NAME, normalized_name=normalize(MALL_DISPLAY_NAME),
+    address="דרך בר יהודה, רמת גן", place_id="ChIJ_mall_fake_id",
+)
 
 
-def _student(home_address=ADDRESS):
-    return Student(id="S1", name="Student", row=2, windows=(), home_address=home_address)
+def _student(home_address=ADDRESS, school_text=None):
+    return Student(
+        id="S1", name="Student", row=2, windows=(),
+        home_address=home_address, school_text=school_text,
+    )
 
 
 class FakeProvider:
-    """geocode()/matrix() stand-ins: a canned result list or an exception to raise."""
+    """geocode()/matrix()/place_details() stand-ins: a canned result or an exception to raise."""
 
-    def __init__(self, geocode_results=None, geocode_error=None):
+    def __init__(self, geocode_results=None, geocode_error=None,
+                 place_details_result=None, place_details_error=None):
         self._geocode_results = geocode_results if geocode_results is not None else []
         self._geocode_error = geocode_error
+        self._place_details_result = place_details_result
+        self._place_details_error = place_details_error
 
     def geocode(self, text):
         if self._geocode_error is not None:
             raise self._geocode_error
         return self._geocode_results
+
+    def place_details(self, place_id):
+        if self._place_details_error is not None:
+            raise self._place_details_error
+        return self._place_details_result
 
     def matrix(self, points):
         raise NotImplementedError
@@ -78,3 +105,52 @@ def test_location_key_never_contains_the_address():
     location = resolve_home_location(FakeProvider([_exact_result()]), _student())
     assert ADDRESS not in location.key
     assert "ביאליק" not in location.key
+
+
+# --- School / mall (Places list) -----------------------------------------------------------
+
+
+def test_school_in_the_places_list_is_verified_without_judging_it_again():
+    provider = FakeProvider(place_details_result=GeoResult(lat=32.0558, lng=34.8175))
+    places = {SCHOOL_ENTRY.normalized_name: SCHOOL_ENTRY}
+    location = resolve_school_location(provider, places, _student(school_text=SCHOOL_TEXT))
+    assert location == Location(Place.SCHOOL, key=f"place:{SCHOOL_ENTRY.place_id}", verified=True)
+
+
+def test_school_not_yet_in_the_places_list_is_none():
+    provider = FakeProvider(place_details_result=GeoResult(lat=0, lng=0))
+    location = resolve_school_location(provider, {}, _student(school_text="בית ספר אחר"))
+    assert location is None
+
+
+def test_missing_school_text_is_none_without_calling_the_provider():
+    class ExplodingProvider(FakeProvider):
+        def place_details(self, place_id):
+            raise AssertionError("should not be called without a school text")
+
+    places = {SCHOOL_ENTRY.normalized_name: SCHOOL_ENTRY}
+    assert resolve_school_location(ExplodingProvider(), places, _student(school_text=None)) is None
+
+
+def test_place_details_failure_for_a_school_is_none_not_a_raise():
+    provider = FakeProvider(place_details_error=GeoError("NETWORK"))
+    places = {SCHOOL_ENTRY.normalized_name: SCHOOL_ENTRY}
+    location = resolve_school_location(provider, places, _student(school_text=SCHOOL_TEXT))
+    assert location is None
+
+
+def test_mall_is_resolved_from_a_fixed_name_not_per_student_text():
+    provider = FakeProvider(place_details_result=GeoResult(lat=32.1004, lng=34.8266))
+    places = {MALL_ENTRY.normalized_name: MALL_ENTRY}
+    location = resolve_mall_location(provider, places)
+    assert location == Location(Place.MALL, key=f"place:{MALL_ENTRY.place_id}", verified=True)
+
+
+def test_school_text_matches_the_places_list_after_normalizing():
+    provider = FakeProvider(place_details_result=GeoResult(lat=32.0558, lng=34.8175))
+    places = {SCHOOL_ENTRY.normalized_name: SCHOOL_ENTRY}
+    # Different spacing/punctuation of the same name still matches via geo_quality.normalize.
+    location = resolve_school_location(
+        provider, places, _student(school_text=f"  {SCHOOL_TEXT}, "),
+    )
+    assert location is not None
