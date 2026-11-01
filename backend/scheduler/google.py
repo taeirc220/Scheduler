@@ -45,6 +45,10 @@ _VENUE_TYPES = {"establishment", "point_of_interest"}
 _DURATION = re.compile(r"^(\d+(?:\.\d+)?)s$")
 
 
+def _waypoint(lat: float, lng: float) -> dict:
+    return {"waypoint": {"location": {"latLng": {"latitude": lat, "longitude": lng}}}}
+
+
 class GoogleProvider(HttpProvider):
     def __init__(self, api_key: str, *, cache_dir: str | Path | None = None,
                  client: httpx.Client | None = None, min_interval: float = 0.1,
@@ -115,38 +119,52 @@ class GoogleProvider(HttpProvider):
     def matrix(self, points: list[tuple[float, float]]) -> MatrixResult:
         """Free-flow driving durations between (lat, lng) points, in requests of at most 625
         elements. The whole matrix is refused up front if it would pass the daily cap."""
-        n = len(points)
-        if n == 0 or n > MAX_ELEMENTS_PER_REQUEST:
+        return self._matrix_rect(points, points)
+
+    def matrix_rect(
+        self, origins: list[tuple[float, float]], destinations: list[tuple[float, float]],
+    ) -> MatrixResult:
+        """Free-flow driving durations from each origin to each destination (SPEC §9, M3.5): a
+        rectangular request, billed at `len(origins) * len(destinations)` elements rather than
+        the square of their union -- for one day's drop points to its pickup points, origins and
+        destinations are usually different, often much smaller, sets."""
+        return self._matrix_rect(origins, destinations)
+
+    def _matrix_rect(
+        self, origins: list[tuple[float, float]], destinations: list[tuple[float, float]],
+    ) -> MatrixResult:
+        n_o, n_d = len(origins), len(destinations)
+        if n_o == 0 or n_d == 0 or n_d > MAX_ELEMENTS_PER_REQUEST:
             raise GeoError("BAD_RESPONSE")
-        rows = max(1, MAX_ELEMENTS_PER_REQUEST // n)
-        chunks = [(start, min(start + rows, n)) for start in range(0, n, rows)]
+        rows = max(1, MAX_ELEMENTS_PER_REQUEST // n_d)
+        chunks = [(start, min(start + rows, n_o)) for start in range(0, n_o, rows)]
         headers = {"X-Goog-FieldMask": MATRIX_FIELD_MASK}
-        waypoints = [{"waypoint": {"location": {"latLng": {"latitude": lat, "longitude": lng}}}}
-                     for lat, lng in points]
+        origin_waypoints = [_waypoint(lat, lng) for lat, lng in origins]
+        dest_waypoints = [_waypoint(lat, lng) for lat, lng in destinations]
 
         def payload(start: int, end: int) -> dict:
-            return {"origins": waypoints[start:end], "destinations": waypoints,
+            return {"origins": origin_waypoints[start:end], "destinations": dest_waypoints,
                     "travelMode": "DRIVE", "routingPreference": "TRAFFIC_UNAWARE"}
 
-        needed = sum((end - start) * n for start, end in chunks
+        needed = sum((end - start) * n_d for start, end in chunks
                      if not self._is_cached("matrix", "POST", ROUTES_URL, payload(start, end),
                                             headers))
         if needed > self.quota.remaining("matrix"):
             raise GeoError("QUOTA_LOCAL")
 
-        durations: list[list[float | None]] = [[None] * n for _ in range(n)]
-        distances: list[list[float | None]] = [[None] * n for _ in range(n)]
+        durations: list[list[float | None]] = [[None] * n_d for _ in range(n_o)]
+        distances: list[list[float | None]] = [[None] * n_d for _ in range(n_o)]
         seen: set[tuple[int, int]] = set()
         total_elapsed = 0.0
         for start, end in chunks:
             body, elapsed = self._call("matrix", "POST", ROUTES_URL, payload(start, end),
-                                       headers=headers, cost=(end - start) * n, expect=list)
+                                       headers=headers, cost=(end - start) * n_d, expect=list)
             total_elapsed += elapsed
             try:
                 for element in body:
                     origin = start + element["originIndex"]
                     destination = element["destinationIndex"]
-                    if not (start <= origin < end and 0 <= destination < n):
+                    if not (start <= origin < end and 0 <= destination < n_d):
                         raise ValueError
                     seen.add((origin, destination))
                     if element.get("condition") != "ROUTE_EXISTS" or element.get("status"):
@@ -159,10 +177,10 @@ class GoogleProvider(HttpProvider):
                     distances[origin][destination] = None if meters is None else float(meters)
             except (KeyError, TypeError, ValueError, AttributeError):
                 raise GeoError("BAD_RESPONSE") from None
-        if len(seen) != n * n:
+        if len(seen) != n_o * n_d:
             raise GeoError("BAD_RESPONSE")
         return MatrixResult(durations_s=durations, distances_m=distances,
-                            snapped_m=[None] * n, elapsed_s=total_elapsed)
+                            snapped_m=[None] * n_o, elapsed_s=total_elapsed)
 
     # --- Parsing ------------------------------------------------------------------------
 

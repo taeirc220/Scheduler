@@ -401,6 +401,10 @@ def points(n):
     return [(32.0 + i * 0.001, 34.8) for i in range(n)]
 
 
+def points_from(start, n):
+    return [(32.0 + i * 0.001, 34.8) for i in range(start, start + n)]
+
+
 def seconds(o, d):
     return 0 if o == d else 100 + 10 * o + d
 
@@ -518,6 +522,57 @@ def test_matrix_is_cached_per_chunk(tmp_path):
     google.matrix(points(26))
     assert len(recorder.requests) == 2
     assert google.quota.used("matrix") == 676
+
+
+# --- Rectangular matrix (matrix_rect, SPEC §9, M3.5) -------------------------------------
+
+
+def test_matrix_rect_bills_origins_times_destinations_not_the_union_squared(tmp_path):
+    recorder = Recorder(matrix_handler())
+    google = provider(recorder, tmp_path)
+    google.matrix_rect(points_from(0, 3), points_from(10, 2))  # 3 drops x 2 pickups = 6
+    assert google.quota.used("matrix") == 6
+
+
+def test_matrix_rect_shape_is_origins_by_destinations_not_square():
+    matrix = provider(Recorder(matrix_handler())).matrix_rect(points_from(0, 3), points_from(10, 2))
+    assert len(matrix.durations_s) == 3
+    assert all(len(row) == 2 for row in matrix.durations_s)
+
+
+def test_matrix_rect_uses_the_right_global_indices_on_each_side():
+    matrix = provider(Recorder(matrix_handler())).matrix_rect(points_from(0, 3), points_from(10, 2))
+    assert matrix.durations_s[0][0] == seconds(0, 10)
+    assert matrix.durations_s[2][1] == seconds(2, 11)
+
+
+def test_matrix_rect_chunks_on_the_origin_side_for_the_request_limit(tmp_path):
+    recorder = Recorder(matrix_handler())
+    google = provider(recorder, tmp_path)
+    # 50 origins x 20 destinations = 1000 elements, chunked at 625 (31 origins/chunk here)
+    google.matrix_rect(points_from(0, 50), points_from(100, 20))
+    sizes = [len(json.loads(r.content)["origins"]) * len(json.loads(r.content)["destinations"])
+             for r in recorder.requests]
+    assert len(recorder.requests) == 2
+    assert max(sizes) <= 625
+    assert sum(sizes) == 1000
+
+
+def test_matrix_rect_over_the_cap_is_refused_before_any_request(tmp_path):
+    recorder = Recorder(matrix_handler())
+    google = provider(recorder, tmp_path, matrix_cap=5)
+    with pytest.raises(GeoError) as caught:
+        google.matrix_rect(points_from(0, 3), points_from(10, 2))  # needs 6
+    assert caught.value.category == "QUOTA_LOCAL"
+    assert recorder.requests == []
+
+
+def test_matrix_rect_and_matrix_share_the_same_matrix_quota_counter(tmp_path):
+    recorder = Recorder(matrix_handler())
+    google = provider(recorder, tmp_path)
+    google.matrix(points(3))  # 9 elements
+    google.matrix_rect(points_from(0, 3), points_from(10, 2))  # 6 elements
+    assert google.quota.used("matrix") == 15
 
 
 def test_matrix_with_a_missing_element_is_a_bad_response():
