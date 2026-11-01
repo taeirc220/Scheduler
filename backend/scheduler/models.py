@@ -254,7 +254,10 @@ class SolveResult:
     reflects only the tiers that did. `deterministic_time_used` is the summed deterministic
     time (CP-SAT's own stable unit, not wall-clock) across every tier that ran -- the reliable
     number for comparing solver changes; wall-clock varies with machine load and should only be
-    recorded alongside it in the run log (§10), never compared across runs on its own."""
+    recorded alongside it in the run log (§10), never compared across runs on its own.
+    `possibly_nonreproducible` is True if some tier was cut short by its wall-clock safety net
+    (SPEC §11) rather than by its deterministic budget -- a sign the machine was under unusual
+    load or stalled, so re-running the same input and settings might not give the same result."""
 
     schedule: Schedule
     status: str
@@ -262,3 +265,4 @@ class SolveResult:
     unscheduled: tuple[Unscheduled, ...]
     tiers_completed: int = 6
     deterministic_time_used: float = 0.0
+    possibly_nonreproducible: bool = False

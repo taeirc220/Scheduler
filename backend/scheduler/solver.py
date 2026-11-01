@@ -447,14 +447,28 @@ _TIER1_BUDGET_SHARE = 0.8  # tier 1 may use at most this share of the total budg
                            # the rest for tiers 2-5 -- otherwise a hard instance can let tier 1
                            # consume the whole budget and starve every later tier to UNKNOWN
 
+_WALL_CLOCK_SAFETY_MULTIPLIER = 10.0  # layer 2 of SPEC §11's time budget: a secondary,
+                                      # wall-clock cap set alongside the deterministic one, at
+                                      # this many times the tier's deterministic allocation.
+                                      # Measured wall/deterministic ratio was 2.5-7.8x under
+                                      # normal machine load (one outlier near 300x, almost
+                                      # certainly the machine sleeping, not load) -- 10x is
+                                      # generous enough not to fire under ordinary contention,
+                                      # but still bounds the instructor's real wait when a tier
+                                      # is, for whatever reason, far slower in wall-clock terms
+                                      # than its deterministic budget suggests.
+
 
 def _configure_determinism(solver: cp_model.CpSolver, max_deterministic_time: float) -> None:
     """Fixed seed and a single worker, plus a deterministic time limit (SPEC §11): CP-SAT's
     `max_deterministic_time` counts internal work, not wall-clock seconds, so a time-limited
-    solve gives the same result on any machine -- `max_time_in_seconds` would not."""
+    solve gives the same result on any machine -- `max_time_in_seconds` would not. A wall-clock
+    cap is set too, as a safety net only (see `_WALL_CLOCK_SAFETY_MULTIPLIER`): CP-SAT stops at
+    whichever of the two limits is hit first."""
     solver.parameters.random_seed = 0
     solver.parameters.num_search_workers = 1
     solver.parameters.max_deterministic_time = max_deterministic_time
+    solver.parameters.max_time_in_seconds = max_deterministic_time * _WALL_CLOCK_SAFETY_MULTIPLIER
 
 
 def _tier_gap(solver: cp_model.CpSolver, status) -> float:
@@ -463,6 +477,18 @@ def _tier_gap(solver: cp_model.CpSolver, status) -> float:
     objective = solver.ObjectiveValue()
     bound = solver.BestObjectiveBound()
     return abs(objective - bound) / max(1.0, abs(objective))
+
+
+def _hit_wall_clock_cap(solver: cp_model.CpSolver, allocated_deterministic: float) -> bool:
+    """True if this tier's wall-clock safety net, not its deterministic budget, was what
+    actually stopped it (SPEC §11) -- a sign the result may not reproduce on a re-run."""
+    try:
+        wall_time = solver.wall_time
+        deterministic_time = solver.deterministic_time
+    except RuntimeError:
+        return False  # no response to read from (e.g. Solve() itself was never really called)
+    wall_cap = allocated_deterministic * _WALL_CLOCK_SAFETY_MULTIPLIER
+    return wall_time >= wall_cap * 0.99 and deterministic_time < allocated_deterministic * 0.99
 
 
 def solve(
@@ -500,6 +526,7 @@ def solve(
     all_optimal = True
     worst_gap = 0.0
     deterministic_time_used = 0.0
+    possibly_nonreproducible = False
     last_good_solver: cp_model.CpSolver | None = None
     tiers_completed = 0
     total_budget = settings.solver_time_limit_seconds
@@ -521,6 +548,8 @@ def solve(
         else:
             model.Maximize(objective)
         status = solver.Solve(model)
+        if _hit_wall_clock_cap(solver, remaining):
+            possibly_nonreproducible = True
 
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             if last_good_solver is None:
@@ -621,4 +650,5 @@ def solve(
         unscheduled=tuple(unscheduled),
         tiers_completed=tiers_completed,
         deterministic_time_used=deterministic_time_used,
+        possibly_nonreproducible=possibly_nonreproducible,
     )

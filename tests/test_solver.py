@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from ortools.sat.python import cp_model
 
+import scheduler.solver
 from scheduler.greedy import greedy_solve
 from scheduler.models import (
     Lesson,
@@ -24,7 +25,7 @@ from scheduler.models import (
 )
 from scheduler.parser import parse_workbook
 from scheduler.rules import validate
-from scheduler.solver import build_candidates, solve
+from scheduler.solver import _hit_wall_clock_cap, build_candidates, solve
 
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_week_anonymized.xlsx"
 
@@ -764,6 +765,50 @@ def test_forced_cutoff_is_deterministic(monkeypatch):
 
     assert first.schedule == second.schedule
     assert first.tiers_completed == second.tiers_completed == 2
+
+
+def test_hit_wall_clock_cap_true_when_wall_clock_was_the_binding_limit():
+    """Deterministic budget barely used, but wall-clock already at its 10x cap: the wall-clock
+    safety net, not the deterministic one, is what actually stopped this tier (SPEC §11)."""
+
+    class _Stub:
+        wall_time = 9.95
+        deterministic_time = 0.5
+
+    assert _hit_wall_clock_cap(_Stub(), allocated_deterministic=1.0)
+
+
+def test_hit_wall_clock_cap_false_when_deterministic_budget_was_exhausted_normally():
+    class _Stub:
+        wall_time = 3.0
+        deterministic_time = 1.0
+
+    assert not _hit_wall_clock_cap(_Stub(), allocated_deterministic=1.0)
+
+
+def test_possibly_nonreproducible_flag_surfaces_from_a_tier_hitting_the_wall_clock_cap(
+    monkeypatch,
+):
+    """solve() must forward whichever tier's wall-clock cap fired into the final result, not
+    just detect it locally."""
+    student = _student("S1", [Window(0, 480, 540, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD),)
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+
+    monkeypatch.setattr(scheduler.solver, "_hit_wall_clock_cap", lambda *a, **k: True)
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
+
+    assert result.possibly_nonreproducible is True
+
+
+def test_possibly_nonreproducible_is_false_on_a_normal_solve():
+    student = _student("S1", [Window(0, 480, 540, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD),)
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
+
+    assert result.possibly_nonreproducible is False
 
 
 def test_hard_week_no_longer_raises():
