@@ -1,17 +1,23 @@
 """Tests for routing.py (SPEC §9, M3.5): the real-geocoding glue behind LocationFor/TravelMinutes.
 No network -- a hand-written fake GeoProvider stands in for Google/ORS."""
 
-from scheduler.geo import GeoError, GeoResult
+import pytest
+
+from scheduler.geo import GeoError, GeoResult, MatrixResult
 from scheduler.geo_quality import normalize
-from scheduler.models import Location, Place, Student
+from scheduler.models import LessonType, Location, Place, Student
 from scheduler.places import PlaceEntry
 from scheduler.routing import (
     MALL_DISPLAY_NAME,
+    WeekRouting,
     build_location_for,
+    build_travel_minutes,
+    candidate_location_pairs,
     resolve_home_location,
     resolve_mall_location,
     resolve_school_location,
 )
+from scheduler.solver import Candidate
 
 ADDRESS = "ביאליק 42, רמת גן"
 SCHOOL_TEXT = "תיכון בליך"
@@ -251,3 +257,128 @@ def test_missing_school_text_never_counts_as_a_geocode_call():
 
     assert week.location_for(_student(school_text=None), Place.SCHOOL) is None
     assert provider.place_details_calls == []
+
+
+# --- candidate_location_pairs / build_travel_minutes --------------------------------------
+
+
+def _candidate(day, pickup, drop, student_id="S1", lesson_type=LessonType.STANDARD):
+    return Candidate(
+        student_id=student_id, lesson_type=lesson_type, day=day, pickup=pickup, drop=drop,
+        duration=60, earliest_start=480, latest_start=600,
+    )
+
+
+HOME_A = Location(Place.HOME, key="home:A")
+HOME_B = Location(Place.HOME, key="home:B")
+MALL = Location(Place.MALL, key="place:mall")
+
+
+def test_candidate_location_pairs_groups_by_day():
+    candidates = [
+        _candidate(0, pickup=HOME_B, drop=HOME_A),
+        _candidate(1, pickup=HOME_A, drop=HOME_B),
+    ]
+    pairs = candidate_location_pairs(candidates)
+    assert set(pairs) == {0, 1}
+    assert pairs[0] == ([HOME_A], [HOME_B])
+    assert pairs[1] == ([HOME_B], [HOME_A])
+
+
+def test_candidate_location_pairs_dedupes_by_location_key():
+    candidates = [
+        _candidate(0, pickup=HOME_B, drop=HOME_A, student_id="S1"),
+        _candidate(0, pickup=HOME_B, drop=HOME_A, student_id="S2"),  # same locations, new student
+        _candidate(0, pickup=MALL, drop=HOME_A),
+    ]
+    origins, destinations = candidate_location_pairs(candidates)[0]
+    assert origins == [HOME_A]  # HOME_A is the drop point for all three -- one entry
+    assert destinations == [HOME_B, MALL]
+
+
+class RecordingMatrixProvider:
+    """matrix_rect() stand-in: a deterministic duration per coordinate pair, recording shape."""
+
+    def __init__(self):
+        self.calls: list[tuple[list, list]] = []
+
+    def matrix_rect(self, origins, destinations):
+        self.calls.append((list(origins), list(destinations)))
+        durations = [[(abs(o[0] - d[0]) + abs(o[1] - d[1])) * 600 for d in destinations]
+                     for o in origins]
+        return MatrixResult(durations_s=durations, distances_m=None,
+                            snapped_m=[None] * len(origins), elapsed_s=0.0)
+
+    def geocode(self, text):
+        raise NotImplementedError
+
+    def place_details(self, place_id):
+        raise NotImplementedError
+
+    def matrix(self, points):
+        raise NotImplementedError
+
+
+def _week_with_coordinates(coordinates: dict) -> WeekRouting:
+    week = WeekRouting()
+    week.coordinates.update(coordinates)
+    return week
+
+
+def test_build_travel_minutes_requests_one_rectangle_per_day():
+    candidates = [
+        _candidate(0, pickup=HOME_B, drop=HOME_A),
+        _candidate(1, pickup=HOME_A, drop=HOME_B),
+    ]
+    week = _week_with_coordinates({"home:A": (32.0, 34.8), "home:B": (32.01, 34.81)})
+    provider = RecordingMatrixProvider()
+
+    build_travel_minutes(provider, week, candidates)
+
+    assert len(provider.calls) == 2  # one rectangle per day, not one big matrix
+
+
+def test_build_travel_minutes_converts_seconds_to_minutes_raw_and_unscaled():
+    candidates = [_candidate(0, pickup=HOME_B, drop=HOME_A)]
+    week = _week_with_coordinates({"home:A": (32.0, 34.8), "home:B": (32.0, 34.81)})
+    provider = RecordingMatrixProvider()
+
+    travel_minutes = build_travel_minutes(provider, week, candidates)
+
+    expected_seconds = abs(34.8 - 34.81) * 600
+    assert travel_minutes(HOME_A, HOME_B) == pytest.approx(expected_seconds / 60)
+
+
+def test_build_travel_minutes_returns_none_for_a_pair_outside_every_day():
+    candidates = [_candidate(0, pickup=HOME_B, drop=HOME_A)]
+    week = _week_with_coordinates({"home:A": (32.0, 34.8), "home:B": (32.0, 34.81)})
+    provider = RecordingMatrixProvider()
+
+    travel_minutes = build_travel_minutes(provider, week, candidates)
+
+    assert travel_minutes(MALL, HOME_A) is None
+
+
+def test_build_travel_minutes_skips_a_day_whose_rectangle_is_already_fully_known():
+    candidates = [_candidate(0, pickup=HOME_B, drop=HOME_A)]
+    week = _week_with_coordinates({"home:A": (32.0, 34.8), "home:B": (32.0, 34.81)})
+    week.drive_times[("home:A", "home:B")] = 5.0  # already known from an earlier call
+    provider = RecordingMatrixProvider()
+
+    build_travel_minutes(provider, week, candidates)
+
+    assert provider.calls == []  # nothing new needed, nothing requested
+
+
+def test_a_second_build_travel_minutes_call_with_the_same_candidates_makes_no_provider_calls():
+    """Reuse across re-solves (SPEC M3.5): a WeekRouting already holding this week's drive
+    times costs nothing further on a second solve with the same candidate set."""
+    candidates = [_candidate(0, pickup=HOME_B, drop=HOME_A)]
+    week = _week_with_coordinates({"home:A": (32.0, 34.8), "home:B": (32.0, 34.81)})
+    provider = RecordingMatrixProvider()
+
+    build_travel_minutes(provider, week, candidates)
+    assert len(provider.calls) == 1
+
+    build_travel_minutes(provider, week, candidates)  # a second solve, same WeekRouting
+    assert len(provider.calls) == 1  # unchanged: nothing new to fetch

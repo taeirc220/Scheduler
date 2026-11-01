@@ -5,6 +5,7 @@ through the solver's existing reason-code cascade (`ADDRESS_MISSING_OR_FAILED`,
 `SCHOOL_UNRESOLVED`, `LOCATION_UNVERIFIED`), not re-decided in this module.
 """
 
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 from scheduler.geo import GeoError, GeoProvider
@@ -12,7 +13,7 @@ from scheduler.geo_quality import classify_home, normalize
 from scheduler.models import Location, Place, Student
 from scheduler.places import PlaceEntry
 from scheduler.rules import TravelMinutes
-from scheduler.solver import LocationFor
+from scheduler.solver import Candidate, LocationFor
 
 # The literal tag `parser.TAGS` maps to Place.MALL (SPEC §4) -- there is exactly one mall, so,
 # unlike a school, it needs no per-student free text to look up in the Places list.
@@ -154,3 +155,67 @@ def build_location_for(
 
     week.location_for = location_for
     return week
+
+
+def candidate_location_pairs(
+    candidates: list[Candidate],
+) -> dict[int, tuple[list[Location], list[Location]]]:
+    """Per day: every distinct drop location (an origin, H2's chained/unchained transfer start)
+    and every distinct pickup location (a destination) among that day's candidates -- every
+    location pair that could ever be adjacent on the same day (H2), before `solver.py`'s own
+    per-pair arc pruning narrows it further. Deduped by `Location.key`, in first-seen order."""
+    origins: dict[int, dict[str, Location]] = defaultdict(dict)
+    destinations: dict[int, dict[str, Location]] = defaultdict(dict)
+    for candidate in candidates:
+        origins[candidate.day].setdefault(candidate.drop.key, candidate.drop)
+        destinations[candidate.day].setdefault(candidate.pickup.key, candidate.pickup)
+    return {
+        day: (list(origins[day].values()), list(destinations[day].values()))
+        for day in origins
+    }
+
+
+def build_travel_minutes(
+    provider: GeoProvider, week: WeekRouting, candidates: list[Candidate],
+) -> TravelMinutes:
+    """Fills in `week.travel_minutes` and `week.drive_times` with one rectangular matrix call
+    per day (origins = that day's drop points, destinations = its pickup points, SPEC §9, M3.5)
+    -- never a square matrix over every location in the week. An origin or destination already
+    covered against every point on the other side, in `week.drive_times`, is dropped from that
+    day's request first (e.g. an unchanged re-solve costs nothing further); a provider call is
+    only an all-or-nothing rectangle, though, so a pair can still be re-fetched if it shares a
+    request with a genuinely new origin or destination.
+
+    Must run after `solver.build_candidates()` has already called `week.location_for` for every
+    candidate here -- that's what populates `week.coordinates` for `candidate.pickup`/`.drop`.
+    `MatrixResult.durations_s` is seconds (SPEC §9's matrix response); converted to minutes here
+    since that's `TravelMinutes`'s contract, but otherwise raw and unscaled:
+    `travel_time_scale` is applied exactly once, in `rules.drive_minutes`, never here."""
+    for origins, destinations in candidate_location_pairs(candidates).values():
+        needed_origins = [
+            origin for origin in origins
+            if any((origin.key, d.key) not in week.drive_times for d in destinations)
+        ]
+        needed_destinations = [
+            destination for destination in destinations
+            if any((o.key, destination.key) not in week.drive_times for o in origins)
+        ]
+        if not needed_origins or not needed_destinations:
+            continue
+        result = provider.matrix_rect(
+            [week.coordinates[origin.key] for origin in needed_origins],
+            [week.coordinates[destination.key] for destination in needed_destinations],
+        )
+        week.matrix_elements_used += len(needed_origins) * len(needed_destinations)
+        for i, origin in enumerate(needed_origins):
+            for j, destination in enumerate(needed_destinations):
+                seconds = result.durations_s[i][j]
+                week.drive_times[(origin.key, destination.key)] = (
+                    None if seconds is None else seconds / 60
+                )
+
+    def travel_minutes(origin: Location, destination: Location) -> float | None:
+        return week.drive_times.get((origin.key, destination.key))
+
+    week.travel_minutes = travel_minutes
+    return travel_minutes
