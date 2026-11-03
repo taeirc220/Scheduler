@@ -811,6 +811,39 @@ def test_possibly_nonreproducible_is_false_on_a_normal_solve():
     assert result.possibly_nonreproducible is False
 
 
+def test_on_checkpoint_fires_once_per_completed_tier_with_the_final_values_last():
+    student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 540, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD), Request("S2", LessonType.STANDARD))
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    checkpoints = []
+
+    result = solve(
+        _parsed(student1, student2), requests, _settings(), _fixed_travel(5), locations,
+        on_checkpoint=checkpoints.append,
+    )
+
+    assert len(checkpoints) == result.tiers_completed  # one call per tier that actually ran
+    assert [c.tiers_completed for c in checkpoints] == list(range(1, result.tiers_completed + 1))
+    assert checkpoints[-1] == result  # the last checkpoint matches solve()'s own return exactly
+
+
+def test_on_checkpoint_none_is_the_default_and_changes_nothing():
+    student = _student("S1", [Window(0, 480, 540, (HOME,))])
+    requests = (Request("S1", LessonType.STANDARD),)
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+
+    with_default = solve(_parsed(student), requests, _settings(), _fixed_travel(0), locations)
+    with_explicit_none = solve(
+        _parsed(student), requests, _settings(), _fixed_travel(0), locations,
+        on_checkpoint=None,
+    )
+
+    assert with_default == with_explicit_none
+
+
 def test_hard_week_no_longer_raises():
     """The scenario that originally crashed solve(): STANDARD/DOUBLE mix, some students
     requesting 2-3 lessons, split working hours with a lunch gap, a short Friday -- hard enough

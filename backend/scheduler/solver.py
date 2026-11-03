@@ -498,6 +498,7 @@ def solve(
     travel_minutes: TravelMinutes,
     location_for: LocationFor,
     locked_lessons: tuple[Lesson, ...] = (),
+    on_checkpoint: Callable[[SolveResult], None] | None = None,
 ) -> SolveResult:
     """The production solver (SPEC §7): exact CP-SAT optimisation, staged lexicographically by
     objective tier (§6.2) -- solve the firsts tier, fix its achieved value, solve the extras
@@ -517,7 +518,12 @@ def solve(
 
     If a later tier is cut short without even reaching FEASIBLE, the schedule from the last tier
     that *did* succeed is returned as-is (`tiers_completed` says how many ran); the tiers after
-    it simply never got a say. Only tier 1 finding nothing at all is a hard failure."""
+    it simply never got a say. Only tier 1 finding nothing at all is a hard failure.
+
+    `on_checkpoint`, if given, is called with the result-so-far after every tier that completes
+    (SPEC §12 M4 scope note, layer 3) -- so a caller running this in a background job can
+    publish progress, or recover the last good schedule if the job itself is killed before
+    `solve()` returns. It never changes what `solve()` itself returns."""
     candidates = build_candidates(parsed, requests, settings, location_for)
     model, nodes, tier_firsts, tier_extras, tier2, tier3, tier4, tier_tiebreak = _build_model(
         candidates, requests, settings, travel_minutes, locked_lessons,
@@ -564,6 +570,13 @@ def solve(
         tiers_completed = tier_index + 1
         last_good_solver = solver
 
+        if on_checkpoint is not None:
+            on_checkpoint(_build_result(
+                last_good_solver, nodes, requests, parsed, settings, location_for,
+                locked_lessons, all_optimal, worst_gap, tiers_completed,
+                deterministic_time_used, possibly_nonreproducible,
+            ))
+
         model.ClearHints()
         for node in nodes:
             model.AddHint(node.scheduled, solver.Value(node.scheduled))
@@ -573,6 +586,30 @@ def solve(
         else:
             model.Add(objective >= solver.Value(objective))
 
+    return _build_result(
+        last_good_solver, nodes, requests, parsed, settings, location_for, locked_lessons,
+        all_optimal, worst_gap, tiers_completed, deterministic_time_used,
+        possibly_nonreproducible,
+    )
+
+
+def _build_result(
+    last_good_solver: cp_model.CpSolver,
+    nodes: list[_Node],
+    requests: tuple[Request, ...],
+    parsed: ParseResult,
+    settings: Settings,
+    location_for: LocationFor,
+    locked_lessons: tuple[Lesson, ...],
+    all_optimal: bool,
+    worst_gap: float,
+    tiers_completed: int,
+    deterministic_time_used: float,
+    possibly_nonreproducible: bool,
+) -> SolveResult:
+    """The schedule and unscheduled report for whichever tier's solver is passed in -- shared
+    by `solve()`'s own return and by every `on_checkpoint` call, so a checkpoint is built
+    exactly the same way as the final result, never a cheaper approximation of it."""
     lessons = []
     for node in nodes:
         if last_good_solver.Value(node.scheduled):
