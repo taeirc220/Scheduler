@@ -546,3 +546,120 @@ def test_school_resolution_in_a_solve_uses_the_places_list(monkeypatch, tmp_path
 
     assert status["status"] == "done"
     assert status["result"]["unscheduled_count"] == 0  # SCHOOL_UNRESOLVED would appear otherwise
+
+
+# --- Review edits (SPEC §8) -------------------------------------------------------------------
+
+
+def _solve_two_students(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    client.post("/api/solve")
+    _wait_for_solve()
+
+
+def test_lock_sets_the_flag_and_is_reflected_in_review(monkeypatch):
+    _solve_two_students(monkeypatch)
+
+    response = client.post("/api/review/lessons/0/lock", json={"locked": True})
+
+    assert response.json()["lessons"][0]["locked"] is True
+    assert client.get("/api/review").json()["lessons"][0]["locked"] is True
+
+
+def test_lock_unknown_index_is_404(monkeypatch):
+    _solve_two_students(monkeypatch)
+    response = client.post("/api/review/lessons/999/lock", json={"locked": True})
+    assert response.status_code == 404
+
+
+def test_lock_without_a_solve_result_is_400():
+    session.reset()
+    response = client.post("/api/review/lessons/0/lock", json={"locked": True})
+    assert response.status_code == 400
+
+
+def test_move_to_a_no_op_slot_succeeds(monkeypatch):
+    _solve_two_students(monkeypatch)
+    lesson = client.get("/api/review").json()["lessons"][0]
+
+    response = client.post(
+        "/api/review/lessons/0/move", json={"day": lesson["day"], "start": lesson["start"]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["lessons"][0]["start"] == lesson["start"]
+
+
+def test_move_outside_every_window_and_working_hour_is_rejected_and_leaves_the_schedule_unchanged(
+    monkeypatch,
+):
+    _solve_two_students(monkeypatch)
+    before = client.get("/api/review").json()["lessons"]
+
+    response = client.post("/api/review/lessons/0/move", json={"day": 5, "start": 1000})
+
+    assert response.status_code == 422
+    assert response.json()["detail"]  # at least one Issue explaining why
+    assert client.get("/api/review").json()["lessons"] == before  # untouched
+
+
+def test_delete_removes_the_lesson_and_does_not_add_it_to_unscheduled(monkeypatch):
+    _solve_two_students(monkeypatch)
+    before = client.get("/api/review").json()
+
+    response = client.delete("/api/review/lessons/0")
+
+    assert len(response.json()["lessons"]) == len(before["lessons"]) - 1
+    assert response.json()["unscheduled"] == []  # an edit, not a solver outcome
+
+
+def test_delete_unknown_index_is_404(monkeypatch):
+    _solve_two_students(monkeypatch)
+    assert client.delete("/api/review/lessons/999").status_code == 404
+
+
+def test_resolve_without_an_upload_reports_no_upload():
+    session.reset()
+    assert client.post("/api/review/resolve").json() == {"error": "NO_UPLOAD"}
+
+
+def test_resolve_without_a_solve_result_reports_no_result(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    assert client.post("/api/review/resolve").json() == {"error": "NO_SOLVE_RESULT"}
+
+
+def test_resolve_keeps_a_locked_lesson_exactly(monkeypatch):
+    _solve_two_students(monkeypatch)
+    locked = client.post("/api/review/lessons/0/lock", json={"locked": True}).json()["lessons"][0]
+
+    client.post("/api/review/resolve")
+    status = _wait_for_solve()
+
+    assert status["status"] == "done"
+    after = client.get("/api/review").json()["lessons"]
+    match = next(lesson for lesson in after if lesson["student_id"] == locked["student_id"])
+    assert (match["day"], match["start"], match["locked"]) == (
+        locked["day"], locked["start"], True,
+    )
+
+
+def test_resolve_reuses_week_routing_with_no_further_geocode_calls(monkeypatch):
+    provider = _FakeProvider()
+    calls = []
+    real_geocode = provider.geocode
+    provider.geocode = lambda text: (calls.append(text), real_geocode(text))[1]
+    monkeypatch.setattr(main_module, "make_provider", lambda: provider)
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    client.post("/api/solve")
+    _wait_for_solve()
+    calls_after_first_solve = len(calls)
+
+    client.post("/api/review/resolve")
+    _wait_for_solve()
+
+    assert len(calls) == calls_after_first_solve  # nothing new geocoded on the re-solve

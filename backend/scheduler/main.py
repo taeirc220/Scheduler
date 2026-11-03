@@ -14,6 +14,7 @@ from scheduler.models import (
     LessonType,
     ParseResult,
     Request,
+    Schedule,
     Settings,
     Unscheduled,
     WorkingRange,
@@ -24,6 +25,7 @@ from scheduler.places import add_alias as add_place_alias_to
 from scheduler.places import add_place as add_new_place_to
 from scheduler.providers import make_provider
 from scheduler.routing import WeekRouting, build_location_for, build_travel_minutes
+from scheduler.rules import validate
 from scheduler.session import DEFAULT_REQUEST, PLACES_FILE, session
 from scheduler.solver import build_candidates
 from scheduler.solver import solve as solve_schedule
@@ -266,6 +268,32 @@ def _run_solve(
         session.solve_status = "error"
 
 
+def _build_solve_inputs() -> tuple[ParseResult, tuple[Request, ...], Settings, dict]:
+    parsed = _effective_parsed()
+    requests = tuple(
+        Request(s.id, lesson_type)
+        for s in parsed.students
+        for lesson_type in session.requests.get(s.id, DEFAULT_REQUEST)
+    )
+    settings = Settings(working_hours=session.working_hours)
+    places = dict(session.places)
+    return parsed, requests, settings, places
+
+
+def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
+                        week_routing: WeekRouting | None = None) -> None:
+    parsed, requests, settings, places = _build_solve_inputs()
+    session.solve_status = "running"
+    session.solve_error = None
+    session.solve_started_at = time.monotonic()
+    session.solve_thread = threading.Thread(
+        target=_run_solve,
+        args=(parsed, requests, settings, places, locked_lessons, week_routing),
+        daemon=True,
+    )
+    session.solve_thread.start()
+
+
 @app.post("/api/solve")
 def start_solve() -> dict:
     """Starts the solve as a background job (SPEC §12 M4 scope note) if every gate SPEC §2
@@ -281,23 +309,8 @@ def start_solve() -> dict:
         # already going.
         return {"error": "SOLVE_ALREADY_RUNNING", **_solve_status_dict()}
 
-    parsed = _effective_parsed()
-    requests = tuple(
-        Request(s.id, lesson_type)
-        for s in parsed.students
-        for lesson_type in session.requests.get(s.id, DEFAULT_REQUEST)
-    )
-    settings = Settings(working_hours=session.working_hours)
-    places = dict(session.places)
-
-    session.solve_status = "running"
-    session.solve_result = None
-    session.solve_error = None
-    session.solve_started_at = time.monotonic()
-    session.solve_thread = threading.Thread(
-        target=_run_solve, args=(parsed, requests, settings, places), daemon=True,
-    )
-    session.solve_thread.start()
+    session.solve_result = None  # a fresh solve, not a re-solve: no stale result to keep around
+    _start_solve_thread()
     return _solve_status_dict()
 
 
@@ -415,3 +428,111 @@ def create_place(body: CreatePlace) -> dict:
         raise HTTPException(status_code=409, detail="PLACE_ALREADY_EXISTS") from None
     save_places(PLACES_FILE, session.places)
     return get_places()
+
+
+# --- Review edits (SPEC §8) -------------------------------------------------------------------
+#
+# Move, lock/unlock, and delete are implemented here. Change-type and swap-student are not yet
+# (deliberately deferred, reported separately) -- both need a fresh Location for the changed
+# side (a different pickup/drop place or a different student's own home), which is a materially
+# bigger piece than adjusting an existing Lesson's day/start/locked fields.
+
+
+def _get_schedule() -> Schedule:
+    if session.solve_result is None:
+        raise HTTPException(status_code=400, detail="NO_SOLVE_RESULT")
+    return session.solve_result.schedule
+
+
+def _lesson_at(schedule: Schedule, index: int) -> Lesson:
+    if not 0 <= index < len(schedule.lessons):
+        raise HTTPException(status_code=404, detail="LESSON_NOT_FOUND")
+    return schedule.lessons[index]
+
+
+def _validate_edit(schedule: Schedule) -> list[Issue]:
+    """Every review-screen edit goes through the one rules module (CLAUDE.md) -- never a
+    separate, UI-side notion of what's legal."""
+    settings = Settings(working_hours=session.working_hours)
+    requested_counts = {
+        s.id: len(session.requests.get(s.id, DEFAULT_REQUEST)) for s in session.parsed.students
+    }
+    travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
+    return validate(schedule, session.parsed, settings, travel_minutes, requested_counts)
+
+
+def _apply_edit(lessons: tuple[Lesson, ...]) -> list[Issue]:
+    """Validates the proposed schedule and only applies it if every hard rule still passes;
+    the session (and so GET /api/review) is left exactly as it was otherwise."""
+    issues = _validate_edit(Schedule(lessons))
+    if not issues:
+        session.solve_result = replace(session.solve_result, schedule=Schedule(lessons))
+    return issues
+
+
+def _reject_if_invalid(issues: list[Issue]) -> None:
+    if issues:
+        raise HTTPException(status_code=422, detail=[_issue_dict(i) for i in issues])
+
+
+class SetLocked(BaseModel):
+    locked: bool
+
+
+@app.post("/api/review/lessons/{index}/lock")
+def lock_lesson(index: int, body: SetLocked) -> dict:
+    """SPEC §8 lock/unlock: fixed on the next partial re-solve (H4)."""
+    schedule = _get_schedule()
+    lesson = _lesson_at(schedule, index)
+    lessons = list(schedule.lessons)
+    lessons[index] = replace(lesson, locked=body.locked)
+    _reject_if_invalid(_apply_edit(tuple(lessons)))
+    return review()
+
+
+class MoveLesson(BaseModel):
+    day: int = Field(ge=0, le=len(DAY_HEADERS) - 1)
+    start: int = Field(ge=0, le=24 * 60)
+
+
+@app.post("/api/review/lessons/{index}/move")
+def move_lesson(index: int, body: MoveLesson) -> dict:
+    """SPEC §8 move: the lesson's own length is kept; everything else (H1/H2/H5/H6...) is
+    re-checked by validate(), not assumed."""
+    schedule = _get_schedule()
+    lesson = _lesson_at(schedule, index)
+    duration = lesson.end - lesson.start
+    lessons = list(schedule.lessons)
+    lessons[index] = replace(lesson, day=body.day, start=body.start, end=body.start + duration)
+    _reject_if_invalid(_apply_edit(tuple(lessons)))
+    return review()
+
+
+@app.delete("/api/review/lessons/{index}")
+def delete_lesson(index: int) -> dict:
+    """SPEC §8 delete: removed from the schedule. It does not reappear in the unscheduled list
+    -- that list is the solver's own accounting of *its* run, not a log of instructor edits."""
+    schedule = _get_schedule()
+    _lesson_at(schedule, index)  # 404s if out of range, same as the other edit endpoints
+    lessons = list(schedule.lessons)
+    del lessons[index]
+    _reject_if_invalid(_apply_edit(tuple(lessons)))
+    return review()
+
+
+@app.post("/api/review/resolve")
+def resolve_partial() -> dict:
+    """SPEC §8 re-solve: locked lessons held exactly, the rest re-optimised -- reuses
+    session.week_routing, so anything already resolved costs no further provider calls."""
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    if session.solve_result is None:
+        return {"error": "NO_SOLVE_RESULT"}
+    if session.solve_status == "running":
+        return {"error": "SOLVE_ALREADY_RUNNING", **_solve_status_dict()}
+
+    locked_lessons = tuple(
+        lesson for lesson in session.solve_result.schedule.lessons if lesson.locked
+    )
+    _start_solve_thread(locked_lessons=locked_lessons, week_routing=session.week_routing)
+    return _solve_status_dict()
