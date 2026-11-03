@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 import scheduler.main as main_module
 from scheduler.geo import GeoResult, MatrixResult
-from scheduler.geo_quality import Verdict
+from scheduler.geo_quality import Verdict, normalize
 from scheduler.main import app
 from scheduler.models import (
     Lesson,
@@ -22,6 +22,8 @@ from scheduler.models import (
     Window,
     WorkingRange,
 )
+from scheduler.places import PlaceEntry
+from scheduler.routing import MALL_DISPLAY_NAME
 from scheduler.session import session
 
 client = TestClient(app)
@@ -279,6 +281,8 @@ def _set_minimal_ready_session():
     """Two students, one HOME window each, already past validation/working-hours gates --
     small enough that solve() finishes in well under a second."""
     session.reset()
+    session.places = {}  # session.reset() deliberately keeps places (SPEC §5.2) -- clear
+    # it explicitly here so tests don't depend on what an earlier test left behind.
     session.parsed = ParseResult(
         students=[
             Student(id="S1", name="A", row=2,
@@ -674,6 +678,7 @@ def _solve_one_student_two_windows(monkeypatch):
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
     session.reset()
+    session.places = {}
     session.parsed = ParseResult(
         students=[
             Student(id="S1", name="A", row=2,
@@ -766,4 +771,70 @@ def test_add_lesson_without_a_solve_result_is_400():
         json={"student_id": "S1", "lesson_type": "STANDARD", "day": 0, "start": 480,
              "pickup": "HOME"},
     )
+    assert response.status_code == 400
+
+
+# --- Change type (SPEC §8) --------------------------------------------------------------------
+
+
+def _solve_one_student_with_mall_known(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {
+        normalize(MALL_DISPLAY_NAME): PlaceEntry(
+            place_id="MALL1", address="", aliases=(MALL_DISPLAY_NAME,),
+        ),
+    }
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address a"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.working_hours_confirmed = True
+    client.post("/api/solve")
+    _wait_for_solve()
+
+
+def test_change_type_recomputes_duration_and_drop_place(monkeypatch):
+    _solve_one_student_with_mall_known(monkeypatch)
+    before = client.get("/api/review").json()["lessons"][0]
+    assert (before["lesson_type"], before["drop"]) == ("STANDARD", "HOME")
+
+    response = client.post("/api/review/lessons/0/type", json={"lesson_type": "DOUBLE"})
+
+    assert response.status_code == 200
+    after = response.json()["lessons"][0]
+    assert after["lesson_type"] == "DOUBLE"
+    assert after["drop"] == "MALL"  # A1/A2: DOUBLE picked up at home drops at the mall
+    assert after["end"] - after["start"] == 80  # double_minutes, not standard_minutes
+
+
+def test_change_type_to_double_without_the_mall_known_is_422(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()  # no mall in session.places here
+    client.post("/api/solve")
+    _wait_for_solve()
+
+    response = client.post("/api/review/lessons/0/type", json={"lesson_type": "DOUBLE"})
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "LOCATION_UNRESOLVED"
+
+
+def test_change_type_unknown_index_is_404(monkeypatch):
+    _solve_one_student_with_mall_known(monkeypatch)
+    response = client.post("/api/review/lessons/999/type", json={"lesson_type": "DOUBLE"})
+    assert response.status_code == 404
+
+
+def test_change_type_without_a_solve_result_is_400():
+    session.reset()
+    response = client.post("/api/review/lessons/0/type", json={"lesson_type": "DOUBLE"})
     assert response.status_code == 400

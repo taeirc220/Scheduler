@@ -579,3 +579,32 @@ def add_lesson(body: AddLesson) -> dict:
     )
     _reject_if_invalid(_apply_edit((*schedule.lessons, new_lesson)))
     return review()
+
+
+class ChangeLessonType(BaseModel):
+    lesson_type: LessonType
+
+
+@app.post("/api/review/lessons/{index}/type")
+def change_lesson_type(index: int, body: ChangeLessonType) -> dict:
+    """SPEC §8 change type: the pickup place and student are kept; the required drop-off
+    (A1/A2) can differ by type (e.g. STANDARD home->home vs. DOUBLE home->mall), so it's
+    re-derived and re-resolved, never assumed to still be the old drop-off."""
+    schedule = _get_schedule()
+    lesson = _lesson_at(schedule, index)
+    student = _find_student(lesson.student_id)
+    required_drop = drop_place_for(body.lesson_type, lesson.pickup.place)
+    if required_drop is None:
+        raise HTTPException(status_code=422, detail="ILLEGAL_PICKUP_PLACE")
+    drop_location = _resolved_location_for(student, required_drop)
+    if drop_location is None:
+        raise HTTPException(status_code=422, detail="LOCATION_UNRESOLVED")
+
+    settings = Settings(working_hours=session.working_hours)
+    duration = settings.minutes_for(body.lesson_type)
+    lessons = list(schedule.lessons)
+    lessons[index] = replace(
+        lesson, lesson_type=body.lesson_type, end=lesson.start + duration, drop=drop_location,
+    )
+    _reject_if_invalid(_apply_edit(tuple(lessons)))
+    return review()
