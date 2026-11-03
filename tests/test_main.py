@@ -354,3 +354,42 @@ def test_starting_solve_again_while_running_does_not_lose_the_first_job(monkeypa
     assert second.json()["status"] in ("running", "done")
     status = _wait_for_solve()
     assert status["status"] == "done"  # still reaches done, not stuck or overwritten into error
+
+
+# --- Review (read-only, SPEC §2 step 6) ------------------------------------------------------
+
+
+def test_review_before_a_solve_reports_no_result():
+    session.reset()
+    assert client.get("/api/review").json() == {"error": "NO_SOLVE_RESULT"}
+
+
+def test_review_while_running_reports_no_result_yet(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    session.solve_status = "running"  # simulate mid-solve without racing the real thread
+    session.solve_started_at = time.monotonic()
+
+    assert client.get("/api/review").json() == {"error": "NO_SOLVE_RESULT"}
+
+
+def test_review_after_a_solve_lists_lessons_and_unscheduled(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    body = client.get("/api/review").json()
+
+    assert body["scheduled_count"] == 2
+    assert len(body["lessons"]) == 2
+    assert body["unscheduled"] == []
+    lesson = body["lessons"][0]
+    assert set(lesson) == {
+        "student_id", "day", "start", "end", "lesson_type", "pickup", "drop",
+        "chained", "locked",
+    }
+    assert "possibly_nonreproducible" in body
+    assert "deterministic_time_used" in body

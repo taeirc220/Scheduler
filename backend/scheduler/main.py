@@ -10,10 +10,12 @@ from scheduler.geo import GeoError
 from scheduler.models import (
     DAY_HEADERS,
     Issue,
+    Lesson,
     LessonType,
     ParseResult,
     Request,
     Settings,
+    Unscheduled,
     WorkingRange,
 )
 from scheduler.parser import parse_workbook
@@ -318,3 +320,33 @@ def _solve_status_dict() -> dict:
 @app.get("/api/solve/status")
 def solve_status() -> dict:
     return _solve_status_dict()
+
+
+def _lesson_dict(lesson: Lesson) -> dict:
+    return {
+        "student_id": lesson.student_id, "day": lesson.day, "start": lesson.start,
+        "end": lesson.end, "lesson_type": lesson.lesson_type.value,
+        "pickup": lesson.pickup.place.value, "drop": lesson.drop.place.value,
+        "chained": lesson.chained, "locked": lesson.locked,
+    }
+
+
+def _unscheduled_dict(item: Unscheduled) -> dict:
+    return {
+        "student_id": item.student_id, "lesson_type": item.lesson_type.value,
+        "reason": item.reason,
+    }
+
+
+@app.get("/api/review")
+def review() -> dict:
+    """SPEC §2 step 6: the solved week, once a solve has actually finished. Editing/locking
+    lessons and re-solving are a later step -- this is the read-only calendar view."""
+    if session.solve_status != "done" or session.solve_result is None:
+        return {"error": "NO_SOLVE_RESULT"}
+    result = session.solve_result
+    return {
+        **_solve_result_dict(),
+        "lessons": [_lesson_dict(lesson) for lesson in result.schedule.lessons],
+        "unscheduled": [_unscheduled_dict(item) for item in result.unscheduled],
+    }
