@@ -838,3 +838,44 @@ def test_change_type_without_a_solve_result_is_400():
     session.reset()
     response = client.post("/api/review/lessons/0/type", json={"lesson_type": "DOUBLE"})
     assert response.status_code == 400
+
+
+# --- Swap student (SPEC §8) -------------------------------------------------------------------
+
+
+def test_swap_exchanges_students_and_rebuilds_locations(monkeypatch):
+    _solve_two_students(monkeypatch)
+    before = client.get("/api/review").json()["lessons"]
+    assert len(before) == 2
+
+    response = client.post("/api/review/lessons/0/swap", json={"other_index": 1})
+
+    assert response.status_code == 200
+    after = response.json()["lessons"]
+    assert after[0]["student_id"] == before[1]["student_id"]
+    assert after[1]["student_id"] == before[0]["student_id"]
+    # each slot's own day/start/end/type is kept -- only who fills it changed
+    assert (after[0]["day"], after[0]["start"], after[0]["end"]) == (
+        before[0]["day"], before[0]["start"], before[0]["end"],
+    )
+    assert (after[1]["day"], after[1]["start"], after[1]["end"]) == (
+        before[1]["day"], before[1]["start"], before[1]["end"],
+    )
+
+
+def test_swap_with_itself_is_422(monkeypatch):
+    _solve_two_students(monkeypatch)
+    response = client.post("/api/review/lessons/0/swap", json={"other_index": 0})
+    assert response.status_code == 422
+
+
+def test_swap_unknown_index_is_404(monkeypatch):
+    _solve_two_students(monkeypatch)
+    response = client.post("/api/review/lessons/0/swap", json={"other_index": 999})
+    assert response.status_code == 404
+
+
+def test_swap_without_a_solve_result_is_400():
+    session.reset()
+    response = client.post("/api/review/lessons/0/swap", json={"other_index": 1})
+    assert response.status_code == 400

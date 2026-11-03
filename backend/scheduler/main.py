@@ -608,3 +608,42 @@ def change_lesson_type(index: int, body: ChangeLessonType) -> dict:
     )
     _reject_if_invalid(_apply_edit(tuple(lessons)))
     return review()
+
+
+class SwapStudents(BaseModel):
+    other_index: int
+
+
+def _rebuilt_for_other_student(lesson: Lesson, student) -> Lesson | None:
+    """The same slot (day/start/end/type/chained/locked), but for a different student: its
+    pickup/drop *places* stay the same (e.g. still "home"), re-resolved to that student's own
+    Location -- never the old student's. `None` if either side doesn't resolve."""
+    pickup_location = _resolved_location_for(student, lesson.pickup.place)
+    drop_location = _resolved_location_for(student, lesson.drop.place)
+    if pickup_location is None or drop_location is None:
+        return None
+    return replace(lesson, student_id=student.id, pickup=pickup_location, drop=drop_location)
+
+
+@app.post("/api/review/lessons/{index}/swap")
+def swap_lesson_students(index: int, body: SwapStudents) -> dict:
+    """SPEC §8 swap student: the two slots' own times/types/chaining are kept; only which
+    student fills each is exchanged, with each side's Location re-resolved for its new
+    student, never reused from the old one."""
+    if index == body.other_index:
+        raise HTTPException(status_code=422, detail="CANNOT_SWAP_WITH_ITSELF")
+    schedule = _get_schedule()
+    lesson_a = _lesson_at(schedule, index)
+    lesson_b = _lesson_at(schedule, body.other_index)
+    student_a = _find_student(lesson_a.student_id)
+    student_b = _find_student(lesson_b.student_id)
+
+    new_a = _rebuilt_for_other_student(lesson_a, student_b)
+    new_b = _rebuilt_for_other_student(lesson_b, student_a)
+    if new_a is None or new_b is None:
+        raise HTTPException(status_code=422, detail="LOCATION_UNRESOLVED")
+
+    lessons = list(schedule.lessons)
+    lessons[index], lessons[body.other_index] = new_a, new_b
+    _reject_if_invalid(_apply_edit(tuple(lessons)))
+    return review()
