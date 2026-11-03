@@ -13,11 +13,13 @@ from scheduler.models import (
     Lesson,
     LessonType,
     ParseResult,
+    Place,
     Request,
     Schedule,
     Settings,
     Unscheduled,
     WorkingRange,
+    drop_place_for,
 )
 from scheduler.parser import parse_workbook
 from scheduler.places import PlaceEntry, save_places
@@ -536,3 +538,44 @@ def resolve_partial() -> dict:
     )
     _start_solve_thread(locked_lessons=locked_lessons, week_routing=session.week_routing)
     return _solve_status_dict()
+
+
+def _resolved_location_for(student, place: Place):
+    """`None` from this (not an exception) means the location isn't resolved yet -- the
+    instructor needs to fix that on the validation screen first, same as the solver would."""
+    if session.week_routing is None or session.week_routing.location_for is None:
+        raise HTTPException(status_code=400, detail="NO_WEEK_ROUTING")
+    return session.week_routing.location_for(student, place)
+
+
+class AddLesson(BaseModel):
+    student_id: str
+    lesson_type: LessonType
+    day: int = Field(ge=0, le=len(DAY_HEADERS) - 1)
+    start: int = Field(ge=0, le=24 * 60)
+    pickup: Place
+
+
+@app.post("/api/review/add")
+def add_lesson(body: AddLesson) -> dict:
+    """SPEC §8 "add a lesson from the unscheduled list": the instructor picks which pickup
+    place and when; everything else (A1/A2's required drop-off, H1/H2/H5/H6...) is derived and
+    then re-checked by validate(), same as any other edit."""
+    schedule = _get_schedule()
+    student = _find_student(body.student_id)
+    required_drop = drop_place_for(body.lesson_type, body.pickup)
+    if required_drop is None:
+        raise HTTPException(status_code=422, detail="ILLEGAL_PICKUP_PLACE")
+    pickup_location = _resolved_location_for(student, body.pickup)
+    drop_location = _resolved_location_for(student, required_drop)
+    if pickup_location is None or drop_location is None:
+        raise HTTPException(status_code=422, detail="LOCATION_UNRESOLVED")
+
+    settings = Settings(working_hours=session.working_hours)
+    duration = settings.minutes_for(body.lesson_type)
+    new_lesson = Lesson(
+        student_id=student.id, day=body.day, start=body.start, end=body.start + duration,
+        lesson_type=body.lesson_type, pickup=pickup_location, drop=drop_location,
+    )
+    _reject_if_invalid(_apply_edit((*schedule.lessons, new_lesson)))
+    return review()

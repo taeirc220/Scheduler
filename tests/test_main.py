@@ -663,3 +663,107 @@ def test_resolve_reuses_week_routing_with_no_further_geocode_calls(monkeypatch):
     _wait_for_solve()
 
     assert len(calls) == calls_after_first_solve  # nothing new geocoded on the re-solve
+
+
+# --- Add from unscheduled (SPEC §8) ----------------------------------------------------------
+
+
+def _solve_one_student_two_windows(monkeypatch):
+    """S1 offers day 0 and day 1 but requests only 1 lesson -- solve() uses one of them, leaving
+    the other free to add a lesson into manually."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(
+                        Window(day=0, start=480, end=600, places=(Place.HOME,)),
+                        Window(day=1, start=480, end=600, places=(Place.HOME,)),
+                    ),
+                    home_address="address a"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.working_hours = {0: (WorkingRange(0, 24 * 60),), 1: (WorkingRange(0, 24 * 60),)}
+    session.working_hours_confirmed = True
+    client.post("/api/solve")
+    _wait_for_solve()
+
+
+def test_add_lesson_rejected_when_it_would_exceed_the_requested_count(monkeypatch):
+    _solve_one_student_two_windows(monkeypatch)  # requested count still 1, one already scheduled
+
+    response = client.post(
+        "/api/review/add",
+        json={"student_id": "S1", "lesson_type": "STANDARD", "day": 1, "start": 480,
+             "pickup": "HOME"},
+    )
+
+    assert response.status_code == 422
+    assert len(client.get("/api/review").json()["lessons"]) == 1  # unchanged
+
+
+def test_add_lesson_succeeds_once_the_requested_count_allows_it(monkeypatch):
+    _solve_one_student_two_windows(monkeypatch)
+    client.post("/api/requests/S1", json={"lesson_types": ["STANDARD", "STANDARD"]})
+
+    response = client.post(
+        "/api/review/add",
+        json={"student_id": "S1", "lesson_type": "STANDARD", "day": 1, "start": 480,
+             "pickup": "HOME"},
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()["lessons"]) == 2
+    added = next(lesson for lesson in response.json()["lessons"] if lesson["day"] == 1)
+    assert (added["start"], added["pickup"], added["drop"]) == (480, "HOME", "HOME")
+
+
+def test_add_lesson_for_unknown_student_is_404(monkeypatch):
+    _solve_one_student_two_windows(monkeypatch)
+    response = client.post(
+        "/api/review/add",
+        json={"student_id": "NOPE", "lesson_type": "STANDARD", "day": 1, "start": 480,
+             "pickup": "HOME"},
+    )
+    assert response.status_code == 404
+
+
+def test_add_lesson_with_an_unresolved_location_is_422(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+                    home_address=None),  # never geocoded -- location_for returns None
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.working_hours_confirmed = True
+    client.post("/api/solve")
+    _wait_for_solve()
+
+    response = client.post(
+        "/api/review/add",
+        json={"student_id": "S1", "lesson_type": "STANDARD", "day": 0, "start": 480,
+             "pickup": "HOME"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "LOCATION_UNRESOLVED"
+
+
+def test_add_lesson_without_a_solve_result_is_400():
+    session.reset()
+    response = client.post(
+        "/api/review/add",
+        json={"student_id": "S1", "lesson_type": "STANDARD", "day": 0, "start": 480,
+             "pickup": "HOME"},
+    )
+    assert response.status_code == 400
