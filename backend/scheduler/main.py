@@ -1,8 +1,11 @@
-from fastapi import FastAPI, UploadFile
+from typing import Annotated
 
-from scheduler.models import Issue, ParseResult
+from fastapi import FastAPI, HTTPException, UploadFile
+from pydantic import BaseModel, Field
+
+from scheduler.models import Issue, LessonType, ParseResult
 from scheduler.parser import parse_workbook
-from scheduler.session import session
+from scheduler.session import DEFAULT_REQUEST, session
 
 app = FastAPI(title="Driving Lesson Scheduler")
 
@@ -66,3 +69,72 @@ def acknowledge_validation() -> dict:
         return {"error": "NO_UPLOAD"}
     session.validation_acknowledged = True
     return _validation_summary(session.parsed)
+
+
+def _find_student(student_id: str):
+    student = next(
+        (s for s in session.parsed.students if s.id == student_id), None,
+    ) if session.parsed else None
+    if student is None:
+        raise HTTPException(status_code=404, detail="STUDENT_NOT_FOUND")
+    return student
+
+
+def _student_requests_dict(student) -> dict:
+    lesson_types = session.requests.get(student.id, DEFAULT_REQUEST)
+    return {
+        "id": student.id,
+        "name": student.name,
+        "special_requests": student.special_requests,
+        "lesson_types": [t.value for t in lesson_types],
+        "windows": [
+            {
+                "index": index, "day": w.day, "start": w.start, "end": w.end,
+                "places": [p.value for p in w.places],
+                "enabled": (student.id, index) not in session.disabled_windows,
+            }
+            for index, w in enumerate(student.windows)
+        ],
+    }
+
+
+@app.get("/api/requests")
+def get_requests() -> dict:
+    """SPEC §2 step 3: per-student lesson count/type, special-requests text, and each raw
+    window's on/off state -- in upload order (parse row order), not alphabetised, so it matches
+    what the instructor sees in the export."""
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    return {"students": [_student_requests_dict(s) for s in session.parsed.students]}
+
+
+class SetRequests(BaseModel):
+    lesson_types: Annotated[list[LessonType], Field(min_length=0, max_length=3)]
+
+
+@app.post("/api/requests/{student_id}")
+def set_requests(student_id: str, body: SetRequests) -> dict:
+    """How many lessons (0-3) and of what type for this student this week (SPEC §6.3)."""
+    student = _find_student(student_id)
+    session.requests[student_id] = tuple(body.lesson_types)
+    return _student_requests_dict(student)
+
+
+class SetWindowEnabled(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/requests/{student_id}/windows/{index}/toggle")
+def toggle_window(student_id: str, index: int, body: SetWindowEnabled) -> dict:
+    """Turns one raw window on or off (SPEC §2): a disabled window produces no candidates, same
+    as if the student had never offered it. Soft preferences are a future upgrade (SPEC §12
+    "Later (not v1)") -- this is a hard on/off only."""
+    student = _find_student(student_id)
+    if not 0 <= index < len(student.windows):
+        raise HTTPException(status_code=404, detail="WINDOW_NOT_FOUND")
+    key = (student_id, index)
+    if body.enabled:
+        session.disabled_windows.discard(key)
+    else:
+        session.disabled_windows.add(key)
+    return _student_requests_dict(student)

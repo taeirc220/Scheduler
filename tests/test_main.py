@@ -101,3 +101,75 @@ def test_a_new_upload_clears_a_previous_acknowledgement():
     response = _upload_fixture()  # a fresh upload for the "next week"
 
     assert response.json()["acknowledged"] is False
+
+
+def test_requests_without_an_upload_reports_no_upload():
+    session.reset()
+    assert client.get("/api/requests").json() == {"error": "NO_UPLOAD"}
+
+
+def test_requests_default_to_one_standard_lesson_and_every_window_enabled():
+    _upload_fixture()
+    body = client.get("/api/requests").json()
+    first = next(s for s in body["students"] if s["id"] == "S001")
+    assert first["lesson_types"] == ["STANDARD"]
+    assert first["windows"]
+    assert all(w["enabled"] for w in first["windows"])
+
+
+def test_requests_list_matches_upload_order_not_alphabetised():
+    _upload_fixture()
+    body = client.get("/api/requests").json()
+    assert [s["id"] for s in body["students"]] == [s.id for s in session.parsed.students]
+
+
+def test_set_requests_changes_count_and_type():
+    _upload_fixture()
+    response = client.post("/api/requests/S001", json={"lesson_types": ["STANDARD", "DOUBLE"]})
+    assert response.json()["lesson_types"] == ["STANDARD", "DOUBLE"]
+    assert client.get("/api/requests").json()["students"][0]["lesson_types"] == [
+        "STANDARD", "DOUBLE",
+    ]
+
+
+def test_set_requests_rejects_more_than_three():
+    _upload_fixture()
+    response = client.post(
+        "/api/requests/S001", json={"lesson_types": ["STANDARD"] * 4},
+    )
+    assert response.status_code == 422
+
+
+def test_set_requests_for_an_unknown_student_is_404():
+    _upload_fixture()
+    response = client.post("/api/requests/NOPE", json={"lesson_types": ["STANDARD"]})
+    assert response.status_code == 404
+
+
+def test_toggle_window_off_then_on():
+    _upload_fixture()
+    off = client.post("/api/requests/S001/windows/0/toggle", json={"enabled": False})
+    assert off.json()["windows"][0]["enabled"] is False
+    assert client.get("/api/requests").json()["students"][0]["windows"][0]["enabled"] is False
+
+    on = client.post("/api/requests/S001/windows/0/toggle", json={"enabled": True})
+    assert on.json()["windows"][0]["enabled"] is True
+
+
+def test_toggle_unknown_window_index_is_404():
+    _upload_fixture()
+    response = client.post("/api/requests/S001/windows/999/toggle", json={"enabled": False})
+    assert response.status_code == 404
+
+
+def test_a_new_upload_clears_requests_and_window_toggles():
+    _upload_fixture()
+    client.post("/api/requests/S001", json={"lesson_types": ["DOUBLE"]})
+    client.post("/api/requests/S001/windows/0/toggle", json={"enabled": False})
+
+    _upload_fixture()  # fresh "next week" upload
+
+    body = client.get("/api/requests").json()
+    first = next(s for s in body["students"] if s["id"] == "S001")
+    assert first["lesson_types"] == ["STANDARD"]
+    assert all(w["enabled"] for w in first["windows"])
