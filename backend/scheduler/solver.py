@@ -85,6 +85,15 @@ def build_candidates(
 # Reasons _classify_option can fail with, in SPEC §7's checked order (the two success-adjacent
 # cases -- OUTSIDE_WORKING_HOURS and NO_FREE_SLOT -- aren't decided per-option, so aren't here).
 _NO_LEGAL_PLACE = "NO_LEGAL_PLACE"  # internal only: folds into NO_AVAILABILITY
+_PLACE_UNRESOLVED = "PLACE_UNRESOLVED"  # a Places-list place (mall or school) didn't resolve
+
+
+def _place_unresolved(place: Place) -> str:
+    """Encodes which place kind failed (SPEC §7's `detail`) into the classification string --
+    `_unscheduled_reason` below splits it back out. Only `PLACE_UNRESOLVED` itself (not
+    `ADDRESS_MISSING_OR_FAILED`, home's own code) ever carries a kind, since a home failure
+    needs no further detail."""
+    return f"{_PLACE_UNRESOLVED}:{place.value.lower()}"
 
 
 def _classify_option(
@@ -103,12 +112,19 @@ def _classify_option(
     if earliest > latest:
         return "WINDOW_TOO_SHORT"  # too short for this lesson type, even on the grid
 
+    # ADDRESS_MISSING_OR_FAILED is for a home address specifically; a failed mall or school
+    # lookup (the Places list, §5.2) is PLACE_UNRESOLVED instead -- different problems with
+    # different fixes (geocode a home vs. add/alias a place), so they must not share a code.
     pickup_location = location_for(student, option.place)
     if pickup_location is None:
-        return "SCHOOL_UNRESOLVED" if option.place == Place.SCHOOL else "ADDRESS_MISSING_OR_FAILED"
+        if option.place == Place.HOME:
+            return "ADDRESS_MISSING_OR_FAILED"
+        return _place_unresolved(option.place)
     drop_location = location_for(student, required_drop)
     if drop_location is None:
-        return "SCHOOL_UNRESOLVED" if required_drop == Place.SCHOOL else "ADDRESS_MISSING_OR_FAILED"
+        if required_drop == Place.HOME:
+            return "ADDRESS_MISSING_OR_FAILED"
+        return _place_unresolved(required_drop)
     if not pickup_location.verified or not drop_location.verified:
         return "LOCATION_UNVERIFIED"  # H5: flagged and neither fixed nor overridden
 
@@ -130,31 +146,35 @@ def _unscheduled_reason(
     settings: Settings,
     location_for: LocationFor,
     has_model_candidate: bool,
-) -> str:
-    """The most specific SPEC §7 reason for one unscheduled (student, type) unit, checked in
-    the documented order."""
+) -> tuple[str, str]:
+    """The most specific SPEC §7 (reason, detail) for one unscheduled (student, type) unit,
+    checked in the documented order. `detail` is only ever non-empty for `PLACE_UNRESOLVED`
+    (which place kind -- "mall" or "school")."""
     if has_model_candidate:
-        return "NO_FREE_SLOT"  # a schedulable candidate existed; it lost to higher-value lessons
+        return "NO_FREE_SLOT", ""  # a schedulable candidate existed; it lost to higher-value ones
 
     results = [
         _classify_option(option, lesson_type, settings, location_for, student)
         for option in student.options
     ]
     if not results or all(r == _NO_LEGAL_PLACE for r in results):
-        return "NO_AVAILABILITY"
+        return "NO_AVAILABILITY", ""
     results = [r for r in results if r != _NO_LEGAL_PLACE]
     if all(r == "WINDOW_TOO_SHORT" for r in results):
-        return "WINDOW_TOO_SHORT"
+        return "WINDOW_TOO_SHORT", ""
     results = [r for r in results if r != "WINDOW_TOO_SHORT"]
 
     real_candidates = [r for r in results if isinstance(r, Candidate)]
     if not real_candidates:
-        for code in ("ADDRESS_MISSING_OR_FAILED", "SCHOOL_UNRESOLVED", "LOCATION_UNVERIFIED"):
-            if code in results:
-                return code
+        for code in ("ADDRESS_MISSING_OR_FAILED", _PLACE_UNRESOLVED, "LOCATION_UNVERIFIED"):
+            for r in results:
+                if r == code:
+                    return code, ""
+                if r.startswith(f"{code}:"):
+                    return code, r.split(":", 1)[1]
     # Every remaining option produced a real candidate (legal, long enough, verified), but none
     # reached the model (`has_model_candidate` is False): every one failed on working hours.
-    return "OUTSIDE_WORKING_HOURS"
+    return "OUTSIDE_WORKING_HOURS", ""
 
 
 @dataclass
@@ -670,14 +690,14 @@ def _build_result(
             continue
         student = students_by_id.get(student_id)
         if student is None:
-            reason = "NO_AVAILABILITY"
+            reason, detail = "NO_AVAILABILITY", ""
         else:
             has_model_candidate = (student_id, lesson_type) in node_types
-            reason = _unscheduled_reason(
+            reason, detail = _unscheduled_reason(
                 student, lesson_type, settings, location_for, has_model_candidate,
             )
         unscheduled.extend(
-            Unscheduled(student_id, lesson_type, reason) for _ in range(contention_here)
+            Unscheduled(student_id, lesson_type, reason, detail) for _ in range(contention_here)
         )
 
     return SolveResult(

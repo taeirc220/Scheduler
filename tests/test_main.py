@@ -525,7 +525,7 @@ def test_add_alias_to_an_unknown_place_is_404(monkeypatch, tmp_path):
 
 def test_school_resolution_in_a_solve_uses_the_places_list(monkeypatch, tmp_path):
     """End-to-end: a school added via the Places list resolves during solve() instead of
-    staying SCHOOL_UNRESOLVED, confirming session.places is actually wired into the pipeline."""
+    staying PLACE_UNRESOLVED, confirming session.places is actually wired into the pipeline."""
     monkeypatch.setattr(main_module, "PLACES_FILE", tmp_path / "places.json")
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
@@ -549,7 +549,7 @@ def test_school_resolution_in_a_solve_uses_the_places_list(monkeypatch, tmp_path
     status = _wait_for_solve()
 
     assert status["status"] == "done"
-    assert status["result"]["unscheduled_count"] == 0  # SCHOOL_UNRESOLVED would appear otherwise
+    assert status["result"]["unscheduled_count"] == 0  # PLACE_UNRESOLVED would appear otherwise
 
 
 # --- Review edits (SPEC §8) -------------------------------------------------------------------

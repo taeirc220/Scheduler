@@ -228,7 +228,7 @@ UNSCHEDULED_REASONS = (
     "NO_AVAILABILITY",
     "WINDOW_TOO_SHORT",
     "ADDRESS_MISSING_OR_FAILED",
-    "SCHOOL_UNRESOLVED",
+    "PLACE_UNRESOLVED",
     "LOCATION_UNVERIFIED",
     "OUTSIDE_WORKING_HOURS",
     "MORE_REQUESTS_THAN_DAYS",
@@ -238,11 +238,13 @@ UNSCHEDULED_REASONS = (
 
 @dataclass(frozen=True)
 class Unscheduled:
-    """One request that didn't make it into the schedule, with its reason (SPEC §7)."""
+    """One request that didn't make it into the schedule, with its reason (SPEC §7).
+    `detail` is only ever set for `PLACE_UNRESOLVED` -- which place kind, "mall" or "school"."""
 
     student_id: str
     lesson_type: LessonType
     reason: str
+    detail: str = ""
 
 
 @dataclass(frozen=True)

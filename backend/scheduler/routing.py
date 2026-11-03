@@ -2,7 +2,7 @@
 `LocationFor` and `TravelMinutes` callables `solver.py`/`rules.py` already expect (SPEC §9,
 M3.5). No scheduling rule lives here -- a lookup that fails or comes back unverified is reported
 through the solver's existing reason-code cascade (`ADDRESS_MISSING_OR_FAILED`,
-`SCHOOL_UNRESOLVED`, `LOCATION_UNVERIFIED`), not re-decided in this module.
+`PLACE_UNRESOLVED`, `LOCATION_UNVERIFIED`), not re-decided in this module.
 """
 
 from collections import defaultdict
@@ -58,7 +58,7 @@ def resolve_named_place_location(
     an entry only gets there once the instructor has already confirmed it, so, unlike a home
     address, nothing here is judged again; only its coordinates are fetched fresh (never cached
     to disk). `None` (not an unverified `Location`) if the text is missing, isn't in the list
-    yet, or the coordinates lookup failed -- `SCHOOL_UNRESOLVED` (or the mall equivalent)."""
+    yet, or the coordinates lookup failed -- `PLACE_UNRESOLVED` either way."""
     resolved = _resolve_named_place_with_coordinates(provider, places, text, place)
     return resolved[0] if resolved else None
 

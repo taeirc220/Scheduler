@@ -559,11 +559,22 @@ def test_address_missing_or_failed_reason():
     assert _reasons(result) == [("S1", LessonType.STANDARD, "ADDRESS_MISSING_OR_FAILED")]
 
 
-def test_school_unresolved_reason():
+def test_place_unresolved_reason_for_a_school():
     student = _student("S1", [Window(0, 480, 600, (SCHOOL,))])
     requests = (Request("S1", LessonType.STANDARD),)
     result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), _locations({}))
-    assert _reasons(result) == [("S1", LessonType.STANDARD, "SCHOOL_UNRESOLVED")]
+    assert _reasons(result) == [("S1", LessonType.STANDARD, "PLACE_UNRESOLVED")]
+    assert result.unscheduled[0].detail == "school"
+
+
+def test_place_unresolved_reason_for_the_mall():
+    """A failed mall lookup is PLACE_UNRESOLVED too, never ADDRESS_MISSING_OR_FAILED -- that
+    code is for a home address specifically (found during the first real-data run)."""
+    student = _student("S1", [Window(0, 480, 600, (MALL,))])
+    requests = (Request("S1", LessonType.STANDARD),)
+    result = solve(_parsed(student), requests, _settings(), _fixed_travel(0), _locations({}))
+    assert _reasons(result) == [("S1", LessonType.STANDARD, "PLACE_UNRESOLVED")]
+    assert result.unscheduled[0].detail == "mall"
 
 
 def test_location_unverified_reason():

@@ -365,7 +365,7 @@ def _lesson_dict(lesson: Lesson) -> dict:
 def _unscheduled_dict(item: Unscheduled) -> dict:
     return {
         "student_id": item.student_id, "lesson_type": item.lesson_type.value,
-        "reason": item.reason,
+        "reason": item.reason, "detail": item.detail,
     }
 
 
