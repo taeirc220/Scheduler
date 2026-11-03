@@ -240,8 +240,12 @@ def _run_solve(parsed: ParseResult, requests: tuple[Request, ...], settings: Set
         week = build_location_for(provider, parsed.students, places)
         candidates = build_candidates(parsed, requests, settings, week.location_for)
         travel_minutes = build_travel_minutes(provider, week, candidates)
+        # on_checkpoint (SPEC §12 M4 scope note, layer 3): published after every completed
+        # tier, so GET /api/review can serve the latest checkpoint while this is still running,
+        # and a killed job still leaves the last good schedule in the session, not nothing.
         session.solve_result = solve_schedule(
             parsed, requests, settings, travel_minutes, week.location_for,
+            on_checkpoint=lambda checkpoint: setattr(session, "solve_result", checkpoint),
         )
         session.solve_status = "done"
     except GeoError as exc:
@@ -263,7 +267,9 @@ def start_solve() -> dict:
     if not session.working_hours_confirmed:
         return {"error": "WORKING_HOURS_NOT_CONFIRMED"}
     if session.solve_status == "running":
-        return _solve_status_dict()  # already going -- don't start a second one
+        # No two CP-SAT runs at once: rejected outright, not silently merged into the one
+        # already going.
+        return {"error": "SOLVE_ALREADY_RUNNING", **_solve_status_dict()}
 
     parsed = _effective_parsed()
     requests = tuple(
@@ -340,13 +346,16 @@ def _unscheduled_dict(item: Unscheduled) -> dict:
 
 @app.get("/api/review")
 def review() -> dict:
-    """SPEC §2 step 6: the solved week, once a solve has actually finished. Editing/locking
-    lessons and re-solving are a later step -- this is the read-only calendar view."""
-    if session.solve_status != "done" or session.solve_result is None:
+    """SPEC §2 step 6: the solved week. Also serves the latest checkpoint while a solve is
+    still running (SPEC §12 M4 scope note, layer 3) -- `partial` says which; there's simply
+    nothing yet only if no tier has completed at all. Editing/locking lessons and re-solving
+    are a later step -- this is the read-only calendar view."""
+    if session.solve_result is None:
         return {"error": "NO_SOLVE_RESULT"}
     result = session.solve_result
     return {
         **_solve_result_dict(),
+        "partial": session.solve_status == "running",
         "lessons": [_lesson_dict(lesson) for lesson in result.schedule.lessons],
         "unscheduled": [_unscheduled_dict(item) for item in result.unscheduled],
     }

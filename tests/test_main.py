@@ -10,7 +10,18 @@ import scheduler.main as main_module
 from scheduler.geo import GeoResult, MatrixResult
 from scheduler.geo_quality import Verdict
 from scheduler.main import app
-from scheduler.models import ParseResult, Place, Student, Window, WorkingRange
+from scheduler.models import (
+    Lesson,
+    LessonType,
+    Location,
+    ParseResult,
+    Place,
+    Schedule,
+    SolveResult,
+    Student,
+    Window,
+    WorkingRange,
+)
 from scheduler.session import session
 
 client = TestClient(app)
@@ -342,18 +353,30 @@ def test_solve_without_a_provider_key_reports_a_category_not_an_exception_messag
     assert status["error"] == "NO_KEY"
 
 
-def test_starting_solve_again_while_running_does_not_lose_the_first_job(monkeypatch):
+def test_starting_solve_again_while_running_is_rejected_not_merged(monkeypatch):
+    """No two CP-SAT runs at once: a second POST while one is running is rejected outright with
+    a clear error, not silently merged into or replacing the one already going."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    session.solve_status = "running"  # simulate mid-solve without racing the real thread
+    session.solve_started_at = time.monotonic()
+
+    response = client.post("/api/solve")
+
+    assert response.json()["error"] == "SOLVE_ALREADY_RUNNING"
+    assert response.json()["status"] == "running"
+
+
+def test_a_real_solve_still_reaches_done_normally(monkeypatch):
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
     _set_minimal_ready_session()
 
-    first = client.post("/api/solve")
-    second = client.post("/api/solve")  # while the first may still be running
-
-    assert first.json()["status"] in ("running", "done")
-    assert second.json()["status"] in ("running", "done")
+    client.post("/api/solve")
     status = _wait_for_solve()
-    assert status["status"] == "done"  # still reaches done, not stuck or overwritten into error
+
+    assert status["status"] == "done"
 
 
 # --- Review (read-only, SPEC §2 step 6) ------------------------------------------------------
@@ -364,9 +387,7 @@ def test_review_before_a_solve_reports_no_result():
     assert client.get("/api/review").json() == {"error": "NO_SOLVE_RESULT"}
 
 
-def test_review_while_running_reports_no_result_yet(monkeypatch):
-    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
-    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+def test_review_while_running_with_no_checkpoint_yet_reports_no_result():
     _set_minimal_ready_session()
     session.solve_status = "running"  # simulate mid-solve without racing the real thread
     session.solve_started_at = time.monotonic()
@@ -374,7 +395,30 @@ def test_review_while_running_reports_no_result_yet(monkeypatch):
     assert client.get("/api/review").json() == {"error": "NO_SOLVE_RESULT"}
 
 
-def test_review_after_a_solve_lists_lessons_and_unscheduled(monkeypatch):
+def test_review_returns_the_latest_checkpoint_while_still_running():
+    """What on_checkpoint actually does mid-solve, exercised directly: a checkpoint lands in
+    session.solve_result while solve_status is still "running" (SPEC §12 M4 scope note)."""
+    _set_minimal_ready_session()
+    session.solve_status = "running"
+    session.solve_started_at = time.monotonic()
+    session.solve_result = SolveResult(
+        schedule=Schedule((
+            Lesson(student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+                  pickup=Location(Place.HOME, key="home:S1"),
+                  drop=Location(Place.HOME, key="home:S1")),
+        )),
+        status="FEASIBLE", objective_gap=0.0, unscheduled=(), tiers_completed=1,
+        deterministic_time_used=0.5,
+    )
+
+    body = client.get("/api/review").json()
+
+    assert body["partial"] is True
+    assert body["tiers_completed"] == 1
+    assert len(body["lessons"]) == 1
+
+
+def test_review_after_a_solve_lists_lessons_and_unscheduled_and_is_not_partial(monkeypatch):
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
     _set_minimal_ready_session()
@@ -383,6 +427,7 @@ def test_review_after_a_solve_lists_lessons_and_unscheduled(monkeypatch):
     _wait_for_solve()
     body = client.get("/api/review").json()
 
+    assert body["partial"] is False
     assert body["scheduled_count"] == 2
     assert len(body["lessons"]) == 2
     assert body["unscheduled"] == []
