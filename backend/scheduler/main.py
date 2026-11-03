@@ -23,7 +23,7 @@ from scheduler.places import PlaceEntry, save_places
 from scheduler.places import add_alias as add_place_alias_to
 from scheduler.places import add_place as add_new_place_to
 from scheduler.providers import make_provider
-from scheduler.routing import build_location_for, build_travel_minutes
+from scheduler.routing import WeekRouting, build_location_for, build_travel_minutes
 from scheduler.session import DEFAULT_REQUEST, PLACES_FILE, session
 from scheduler.solver import build_candidates
 from scheduler.solver import solve as solve_schedule
@@ -236,18 +236,25 @@ def _effective_parsed() -> ParseResult:
     return ParseResult(students=students, issues=session.parsed.issues)
 
 
-def _run_solve(parsed: ParseResult, requests: tuple[Request, ...], settings: Settings,
-               places: dict) -> None:
+def _run_solve(
+    parsed: ParseResult, requests: tuple[Request, ...], settings: Settings, places: dict,
+    locked_lessons: tuple[Lesson, ...] = (), week_routing: WeekRouting | None = None,
+) -> None:
+    """`week_routing`, if given (a partial re-solve, SPEC §8), is reused as-is instead of
+    rebuilt -- `build_location_for`/`build_travel_minutes` already skip anything it has."""
     try:
         provider = make_provider()
-        week = build_location_for(provider, parsed.students, places)
+        week = week_routing if week_routing is not None else build_location_for(
+            provider, parsed.students, places,
+        )
         candidates = build_candidates(parsed, requests, settings, week.location_for)
         travel_minutes = build_travel_minutes(provider, week, candidates)
+        session.week_routing = week
         # on_checkpoint (SPEC §12 M4 scope note, layer 3): published after every completed
         # tier, so GET /api/review can serve the latest checkpoint while this is still running,
         # and a killed job still leaves the last good schedule in the session, not nothing.
         session.solve_result = solve_schedule(
-            parsed, requests, settings, travel_minutes, week.location_for,
+            parsed, requests, settings, travel_minutes, week.location_for, locked_lessons,
             on_checkpoint=lambda checkpoint: setattr(session, "solve_result", checkpoint),
         )
         session.solve_status = "done"

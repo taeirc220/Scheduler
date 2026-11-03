@@ -379,6 +379,21 @@ def test_a_real_solve_still_reaches_done_normally(monkeypatch):
     assert status["status"] == "done"
 
 
+def test_solve_leaves_week_routing_on_the_session_for_reuse(monkeypatch):
+    """So a later partial re-solve (SPEC §8) or an added lesson can reuse the already-resolved
+    locations/drive times with zero further provider calls."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+
+    client.post("/api/solve")
+    _wait_for_solve()
+
+    assert session.week_routing is not None
+    assert session.week_routing.location_for is not None
+    assert session.week_routing.coordinates  # at least the two students' homes
+
+
 # --- Review (read-only, SPEC §2 step 6) ------------------------------------------------------
 
 

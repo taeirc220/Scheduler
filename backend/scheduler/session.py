@@ -10,6 +10,7 @@ from pathlib import Path
 
 from scheduler.models import LessonType, ParseResult, SolveResult, WorkingRange
 from scheduler.places import PlaceEntry, load_places
+from scheduler.routing import WeekRouting
 
 DEFAULT_REQUEST = (LessonType.STANDARD,)  # SPEC §2/§6.3: one STANDARD request per student
 
@@ -47,6 +48,10 @@ class Session:
     solve_error: str | None = None
     solve_started_at: float | None = None
     solve_thread: threading.Thread | None = None
+    # This week's resolved locations/drive times (SPEC §9, M3.5), kept so a review-screen edit
+    # that adds a lesson, or a partial re-solve, can reuse it with zero further provider calls
+    # instead of re-geocoding. Tied to this week's parsed students -- cleared on a fresh upload.
+    week_routing: WeekRouting | None = None
 
     def reset(self) -> None:
         self.parsed = None
@@ -59,6 +64,7 @@ class Session:
         self.solve_error = None
         self.solve_started_at = None
         self.solve_thread = None
+        self.week_routing = None
 
 
 session = Session()
