@@ -1,9 +1,9 @@
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from scheduler.models import Issue, LessonType, ParseResult
+from scheduler.models import DAY_HEADERS, Issue, LessonType, ParseResult, WorkingRange
 from scheduler.parser import parse_workbook
 from scheduler.session import DEFAULT_REQUEST, session
 
@@ -138,3 +138,59 @@ def toggle_window(student_id: str, index: int, body: SetWindowEnabled) -> dict:
     else:
         session.disabled_windows.add(key)
     return _student_requests_dict(student)
+
+
+def _working_hours_summary() -> dict:
+    return {
+        "working_hours": {
+            str(day): [{"start": r.start, "end": r.end} for r in ranges]
+            for day, ranges in session.working_hours.items()
+        },
+        "confirmed": session.working_hours_confirmed,
+    }
+
+
+@app.get("/api/working-hours")
+def get_working_hours() -> dict:
+    """SPEC §2 step 4 / §5.1: the instructor's own weekly ranges, independent of any upload."""
+    return _working_hours_summary()
+
+
+class Range(BaseModel):
+    start: int = Field(ge=0, le=24 * 60)
+    end: int = Field(ge=0, le=24 * 60)
+
+    @model_validator(mode="after")
+    def _end_after_start(self) -> "Range":
+        if self.end <= self.start:
+            raise ValueError("end must be after start")
+        return self
+
+
+class SetWorkingHours(BaseModel):
+    working_hours: dict[int, list[Range]]
+
+    @model_validator(mode="after")
+    def _known_days(self) -> "SetWorkingHours":
+        if any(not 0 <= day < len(DAY_HEADERS) for day in self.working_hours):
+            raise ValueError(f"day must be 0-{len(DAY_HEADERS) - 1}")
+        return self
+
+
+@app.post("/api/working-hours")
+def set_working_hours(body: SetWorkingHours) -> dict:
+    """Setting the hours requires reconfirming them before Solve (SPEC §2) -- a day missing
+    from the body, or mapped to an empty list, is a day off (SPEC §5.1)."""
+    session.working_hours = {
+        day: tuple(WorkingRange(r.start, r.end) for r in ranges)
+        for day, ranges in body.working_hours.items()
+    }
+    session.working_hours_confirmed = False
+    return _working_hours_summary()
+
+
+@app.post("/api/working-hours/confirm")
+def confirm_working_hours() -> dict:
+    """SPEC §2 step 4: "Solve stays blocked until he confirms them.\""""
+    session.working_hours_confirmed = True
+    return _working_hours_summary()

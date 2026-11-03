@@ -173,3 +173,66 @@ def test_a_new_upload_clears_requests_and_window_toggles():
     first = next(s for s in body["students"] if s["id"] == "S001")
     assert first["lesson_types"] == ["STANDARD"]
     assert all(w["enabled"] for w in first["windows"])
+
+
+def test_working_hours_start_empty_and_unconfirmed():
+    session.reset()
+    body = client.get("/api/working-hours").json()
+    assert body == {"working_hours": {}, "confirmed": False}
+
+
+def test_set_working_hours_stores_ranges_per_day():
+    session.reset()
+    response = client.post(
+        "/api/working-hours",
+        json={"working_hours": {"0": [{"start": 480, "end": 720}], "5": []}},
+    )
+    body = response.json()
+    assert body["working_hours"]["0"] == [{"start": 480, "end": 720}]
+    assert body["working_hours"]["5"] == []
+    assert body["confirmed"] is False
+
+
+def test_set_working_hours_rejects_end_before_start():
+    response = client.post(
+        "/api/working-hours",
+        json={"working_hours": {"0": [{"start": 720, "end": 480}]}},
+    )
+    assert response.status_code == 422
+
+
+def test_set_working_hours_rejects_an_out_of_range_day():
+    response = client.post(
+        "/api/working-hours",
+        json={"working_hours": {"6": [{"start": 480, "end": 720}]}},
+    )
+    assert response.status_code == 422
+
+
+def test_confirm_working_hours():
+    client.post("/api/working-hours", json={"working_hours": {"0": [{"start": 480, "end": 720}]}})
+    response = client.post("/api/working-hours/confirm")
+    assert response.json()["confirmed"] is True
+    assert client.get("/api/working-hours").json()["confirmed"] is True
+
+
+def test_changing_working_hours_after_confirming_requires_reconfirmation():
+    client.post("/api/working-hours", json={"working_hours": {"0": [{"start": 480, "end": 720}]}})
+    client.post("/api/working-hours/confirm")
+
+    response = client.post(
+        "/api/working-hours", json={"working_hours": {"0": [{"start": 480, "end": 600}]}},
+    )
+
+    assert response.json()["confirmed"] is False
+
+
+def test_working_hours_survive_a_fresh_upload_but_confirmation_does_not():
+    client.post("/api/working-hours", json={"working_hours": {"0": [{"start": 480, "end": 720}]}})
+    client.post("/api/working-hours/confirm")
+
+    _upload_fixture()  # a fresh "next week" upload
+
+    body = client.get("/api/working-hours").json()
+    assert body["working_hours"]["0"] == [{"start": 480, "end": 720}]  # pre-filled, kept
+    assert body["confirmed"] is False  # but must be reconfirmed
