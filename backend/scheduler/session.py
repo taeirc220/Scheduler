@@ -11,9 +11,11 @@ from scheduler.models import ParseResult
 @dataclass
 class Session:
     parsed: ParseResult | None = None
+    validation_acknowledged: bool = False
 
     def reset(self) -> None:
         self.parsed = None
+        self.validation_acknowledged = False
 
 
 session = Session()

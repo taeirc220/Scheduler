@@ -67,8 +67,37 @@ def test_validation_response_never_echoes_student_names_or_addresses():
     body = response.json()
     # The validation summary is counts + issues only; student_id may appear in an issue, but
     # no field here can ever carry a name, address, email or phone (CLAUDE.md).
-    assert set(body) == {"student_count", "window_count", "option_count", "issues"}
+    assert set(body) == {
+        "student_count", "window_count", "option_count", "issues", "acknowledged",
+    }
     for issue in body["issues"]:
         assert set(issue) == {
             "severity", "code", "row", "column", "student_id", "detail", "dropped",
         }
+
+
+def test_validation_starts_unacknowledged_after_an_upload():
+    response = _upload_fixture()
+    assert response.json()["acknowledged"] is False
+
+
+def test_acknowledge_sets_the_flag():
+    _upload_fixture()
+    response = client.post("/api/validation/acknowledge")
+    assert response.json()["acknowledged"] is True
+    assert client.get("/api/validation").json()["acknowledged"] is True
+
+
+def test_acknowledge_without_an_upload_reports_no_upload():
+    session.reset()
+    response = client.post("/api/validation/acknowledge")
+    assert response.json() == {"error": "NO_UPLOAD"}
+
+
+def test_a_new_upload_clears_a_previous_acknowledgement():
+    _upload_fixture()
+    client.post("/api/validation/acknowledge")
+
+    response = _upload_fixture()  # a fresh upload for the "next week"
+
+    assert response.json()["acknowledged"] is False

@@ -33,6 +33,7 @@ def _validation_summary(parsed: ParseResult) -> dict:
         "window_count": parsed.window_count,
         "option_count": parsed.option_count,
         "issues": [_issue_dict(i) for i in parsed.issues],
+        "acknowledged": session.validation_acknowledged,
     }
 
 
@@ -53,4 +54,15 @@ def validation() -> dict:
     requiring a fresh upload."""
     if session.parsed is None:
         return {"error": "NO_UPLOAD"}
+    return _validation_summary(session.parsed)
+
+
+@app.post("/api/validation/acknowledge")
+def acknowledge_validation() -> dict:
+    """SPEC §2 step 2: "Solve stays blocked until he acknowledges that list." A fresh upload
+    clears this (Session.reset), so acknowledging one week's issues never silently carries over
+    to the next week's upload."""
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    session.validation_acknowledged = True
     return _validation_summary(session.parsed)
