@@ -3,7 +3,8 @@
 .env.*
 !.env.example
 *.xlsx
-!tests/fixtures/sample_week_anonymized.xlsx
+*.csv
+!tests/fixtures/**
 data/
 uploads/
 *.project.json
