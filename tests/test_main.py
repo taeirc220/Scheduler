@@ -1,11 +1,16 @@
-"""Tests for the FastAPI app's session endpoints (SPEC §2, M4 step 2): upload and validation.
-No real geocoding/solve wiring here yet -- those are later steps."""
+"""Tests for the FastAPI app's session endpoints (SPEC §2, M4 step 2): upload, validation,
+requests, working hours, and solve. No real network calls -- solve tests use a fake provider."""
 
+import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+import scheduler.main as main_module
+from scheduler.geo import GeoResult, MatrixResult
+from scheduler.geo_quality import Verdict
 from scheduler.main import app
+from scheduler.models import ParseResult, Place, Student, Window, WorkingRange
 from scheduler.session import session
 
 client = TestClient(app)
@@ -236,3 +241,116 @@ def test_working_hours_survive_a_fresh_upload_but_confirmation_does_not():
     body = client.get("/api/working-hours").json()
     assert body["working_hours"]["0"] == [{"start": 480, "end": 720}]  # pre-filled, kept
     assert body["confirmed"] is False  # but must be reconfirmed
+
+
+# --- Solve (background job, SPEC §12 M4 scope note) -----------------------------------------
+
+
+class _FakeProvider:
+    """geocode()/place_details()/matrix_rect() stand-ins: no network, deterministic."""
+
+    def geocode(self, text):
+        return [GeoResult(lat=32.0, lng=34.8)]
+
+    def place_details(self, place_id):
+        return GeoResult(lat=32.0, lng=34.8, place_id=place_id)
+
+    def matrix_rect(self, origins, destinations):
+        durations = [[60.0 for _ in destinations] for _ in origins]
+        return MatrixResult(durations_s=durations, distances_m=None,
+                            snapped_m=[None] * len(origins), elapsed_s=0.0)
+
+    def matrix(self, points):
+        raise NotImplementedError
+
+
+def _set_minimal_ready_session():
+    """Two students, one HOME window each, already past validation/working-hours gates --
+    small enough that solve() finishes in well under a second."""
+    session.reset()
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address a"),
+            Student(id="S2", name="B", row=3,
+                    windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.working_hours_confirmed = True
+
+
+def _wait_for_solve(timeout=30):
+    deadline = time.monotonic() + timeout
+    status = client.get("/api/solve/status").json()
+    while status["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        status = client.get("/api/solve/status").json()
+    return status
+
+
+def test_solve_without_an_upload_reports_no_upload():
+    session.reset()
+    assert client.post("/api/solve").json() == {"error": "NO_UPLOAD"}
+
+
+def test_solve_blocked_until_validation_acknowledged():
+    _set_minimal_ready_session()
+    session.validation_acknowledged = False
+    assert client.post("/api/solve").json() == {"error": "VALIDATION_NOT_ACKNOWLEDGED"}
+
+
+def test_solve_blocked_until_working_hours_confirmed():
+    _set_minimal_ready_session()
+    session.working_hours_confirmed = False
+    assert client.post("/api/solve").json() == {"error": "WORKING_HOURS_NOT_CONFIRMED"}
+
+
+def test_solve_runs_and_reports_done_with_a_result_summary(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+
+    start = client.post("/api/solve")
+    assert start.json()["status"] in ("running", "done")
+
+    status = _wait_for_solve()
+
+    assert status["status"] == "done"
+    assert status["result"]["scheduled_count"] == 2
+    assert status["result"]["unscheduled_count"] == 0
+    assert status["result"]["status"] in ("OPTIMAL", "FEASIBLE")
+    assert "elapsed_seconds" in status and status["elapsed_seconds"] is not None
+    assert status["ceiling_seconds"] == main_module.SOLVE_WALL_CLOCK_CEILING_SECONDS
+
+
+def test_solve_without_a_provider_key_reports_a_category_not_an_exception_message(monkeypatch):
+    """make_provider() isn't faked here: it hits the real GoogleProvider.from_env, which raises
+    GeoError("NO_KEY") before any network call if the key isn't set -- confirming the job
+    reports only a safe category, never leaking exception text (CLAUDE.md)."""
+    monkeypatch.delenv("GOOGLE_MAPS_API_KEY", raising=False)
+    _set_minimal_ready_session()
+
+    client.post("/api/solve")
+    status = _wait_for_solve()
+
+    assert status["status"] == "error"
+    assert status["error"] == "NO_KEY"
+
+
+def test_starting_solve_again_while_running_does_not_lose_the_first_job(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+
+    first = client.post("/api/solve")
+    second = client.post("/api/solve")  # while the first may still be running
+
+    assert first.json()["status"] in ("running", "done")
+    assert second.json()["status"] in ("running", "done")
+    status = _wait_for_solve()
+    assert status["status"] == "done"  # still reaches done, not stuck or overwritten into error

@@ -1,11 +1,34 @@
+import threading
+import time
+from dataclasses import replace
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, UploadFile
 from pydantic import BaseModel, Field, model_validator
 
-from scheduler.models import DAY_HEADERS, Issue, LessonType, ParseResult, WorkingRange
+from scheduler.geo import GeoError
+from scheduler.models import (
+    DAY_HEADERS,
+    Issue,
+    LessonType,
+    ParseResult,
+    Request,
+    Settings,
+    WorkingRange,
+)
 from scheduler.parser import parse_workbook
+from scheduler.providers import make_provider
+from scheduler.routing import build_location_for, build_travel_minutes
 from scheduler.session import DEFAULT_REQUEST, session
+from scheduler.solver import build_candidates
+from scheduler.solver import solve as solve_schedule
+
+# Layer 3 of the solver's time budget (SPEC §11/§12 M4 scope note): an absolute wall-clock
+# ceiling, reported to the caller once passed. For v1 (in-process, one local user, §11's hosting
+# decision) this is informational only -- the thread is not forcibly killed, since Python can't
+# safely preempt a blocking C++ call; a real kill switch needs a separate process, which is part
+# of revisiting hosting later, not v1's scope.
+SOLVE_WALL_CLOCK_CEILING_SECONDS = 600
 
 app = FastAPI(title="Driving Lesson Scheduler")
 
@@ -194,3 +217,104 @@ def confirm_working_hours() -> dict:
     """SPEC §2 step 4: "Solve stays blocked until he confirms them.\""""
     session.working_hours_confirmed = True
     return _working_hours_summary()
+
+
+def _effective_parsed() -> ParseResult:
+    """This week's parsed students with any instructor-disabled window removed (SPEC §2) --
+    a disabled window never reaches candidate generation, same as if never offered."""
+    students = [
+        replace(s, windows=tuple(
+            w for index, w in enumerate(s.windows) if (s.id, index) not in session.disabled_windows
+        ))
+        for s in session.parsed.students
+    ]
+    return ParseResult(students=students, issues=session.parsed.issues)
+
+
+def _run_solve(parsed: ParseResult, requests: tuple[Request, ...], settings: Settings,
+               places: dict) -> None:
+    try:
+        provider = make_provider()
+        week = build_location_for(provider, parsed.students, places)
+        candidates = build_candidates(parsed, requests, settings, week.location_for)
+        travel_minutes = build_travel_minutes(provider, week, candidates)
+        session.solve_result = solve_schedule(
+            parsed, requests, settings, travel_minutes, week.location_for,
+        )
+        session.solve_status = "done"
+    except GeoError as exc:
+        session.solve_error = exc.category  # never the exception's own text (CLAUDE.md)
+        session.solve_status = "error"
+    except Exception as exc:  # the job must never vanish a user's run without a status
+        session.solve_error = type(exc).__name__
+        session.solve_status = "error"
+
+
+@app.post("/api/solve")
+def start_solve() -> dict:
+    """Starts the solve as a background job (SPEC §12 M4 scope note) if every gate SPEC §2
+    requires is already passed; otherwise reports which one isn't, rather than starting anyway."""
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    if not session.validation_acknowledged:
+        return {"error": "VALIDATION_NOT_ACKNOWLEDGED"}
+    if not session.working_hours_confirmed:
+        return {"error": "WORKING_HOURS_NOT_CONFIRMED"}
+    if session.solve_status == "running":
+        return _solve_status_dict()  # already going -- don't start a second one
+
+    parsed = _effective_parsed()
+    requests = tuple(
+        Request(s.id, lesson_type)
+        for s in parsed.students
+        for lesson_type in session.requests.get(s.id, DEFAULT_REQUEST)
+    )
+    settings = Settings(working_hours=session.working_hours)
+    places = dict(session.places)
+
+    session.solve_status = "running"
+    session.solve_result = None
+    session.solve_error = None
+    session.solve_started_at = time.monotonic()
+    session.solve_thread = threading.Thread(
+        target=_run_solve, args=(parsed, requests, settings, places), daemon=True,
+    )
+    session.solve_thread.start()
+    return _solve_status_dict()
+
+
+def _solve_result_dict() -> dict:
+    result = session.solve_result
+    return {
+        "status": result.status,
+        "objective_gap": result.objective_gap,
+        "tiers_completed": result.tiers_completed,
+        "deterministic_time_used": result.deterministic_time_used,
+        "possibly_nonreproducible": result.possibly_nonreproducible,
+        "scheduled_count": len(result.schedule.lessons),
+        "unscheduled_count": len(result.unscheduled),
+    }
+
+
+def _solve_status_dict() -> dict:
+    elapsed = (
+        time.monotonic() - session.solve_started_at
+        if session.solve_started_at is not None else None
+    )
+    status = session.solve_status
+    if status == "running" and elapsed is not None and elapsed > SOLVE_WALL_CLOCK_CEILING_SECONDS:
+        status = "timeout"  # reported only -- see SOLVE_WALL_CLOCK_CEILING_SECONDS's note
+    body = {
+        "status": status, "elapsed_seconds": elapsed,
+        "ceiling_seconds": SOLVE_WALL_CLOCK_CEILING_SECONDS,
+    }
+    if session.solve_status == "done":
+        body["result"] = _solve_result_dict()
+    if session.solve_status == "error":
+        body["error"] = session.solve_error
+    return body
+
+
+@app.get("/api/solve/status")
+def solve_status() -> dict:
+    return _solve_status_dict()

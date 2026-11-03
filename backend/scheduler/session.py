@@ -3,9 +3,11 @@ one instructor's upload, acknowledgements, requests, working hours and solve job
 server memory only -- never persisted to disk, never shared across users, since v1 has exactly
 one (the developer, operating the app on the instructor's behalf, §11)."""
 
+import threading
 from dataclasses import dataclass, field
 
-from scheduler.models import LessonType, ParseResult, WorkingRange
+from scheduler.models import LessonType, ParseResult, SolveResult, WorkingRange
+from scheduler.places import PlaceEntry
 
 DEFAULT_REQUEST = (LessonType.STANDARD,)  # SPEC §2/§6.3: one STANDARD request per student
 
@@ -24,6 +26,16 @@ class Session:
     # each week (SPEC §2: "Solve stays blocked until he confirms them").
     working_hours: dict[int, tuple[WorkingRange, ...]] = field(default_factory=dict)
     working_hours_confirmed: bool = False
+    # Places list (SPEC §5.2): survives a fresh upload too, like working_hours -- it's the
+    # instructor's own remembered places, not this week's roster. Empty until the alias-list
+    # management step; every school resolves as SCHOOL_UNRESOLVED until then.
+    places: dict[str, PlaceEntry] = field(default_factory=dict)
+    # Solve job (SPEC §12 M4 scope note, layer 3): runs in-process (§11's v1 hosting decision).
+    solve_status: str = "idle"  # idle | running | done | error
+    solve_result: SolveResult | None = None
+    solve_error: str | None = None
+    solve_started_at: float | None = None
+    solve_thread: threading.Thread | None = None
 
     def reset(self) -> None:
         self.parsed = None
@@ -31,6 +43,11 @@ class Session:
         self.requests = {}
         self.disabled_windows = set()
         self.working_hours_confirmed = False
+        self.solve_status = "idle"
+        self.solve_result = None
+        self.solve_error = None
+        self.solve_started_at = None
+        self.solve_thread = None
 
 
 session = Session()
