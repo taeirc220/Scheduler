@@ -22,13 +22,13 @@ from scheduler.solver import Candidate
 ADDRESS = "ביאליק 42, רמת גן"
 SCHOOL_TEXT = "תיכון בליך"
 SCHOOL_ENTRY = PlaceEntry(
-    name_as_typed=SCHOOL_TEXT, normalized_name=normalize(SCHOOL_TEXT),
-    address="בליך 9, רמת גן", place_id="ChIJ_school_fake_id",
+    place_id="ChIJ_school_fake_id", address="בליך 9, רמת גן", aliases=(SCHOOL_TEXT,),
 )
+SCHOOL_ENTRY_KEY = normalize(SCHOOL_TEXT)
 MALL_ENTRY = PlaceEntry(
-    name_as_typed=MALL_DISPLAY_NAME, normalized_name=normalize(MALL_DISPLAY_NAME),
-    address="דרך בר יהודה, רמת גן", place_id="ChIJ_mall_fake_id",
+    place_id="ChIJ_mall_fake_id", address="דרך בר יהודה, רמת גן", aliases=(MALL_DISPLAY_NAME,),
 )
+MALL_ENTRY_KEY = normalize(MALL_DISPLAY_NAME)
 
 
 def _settings(**overrides):
@@ -147,7 +147,7 @@ def test_location_key_never_contains_the_address():
 
 def test_school_in_the_places_list_is_verified_without_judging_it_again():
     provider = FakeProvider(place_details_result=GeoResult(lat=32.0558, lng=34.8175))
-    places = {SCHOOL_ENTRY.normalized_name: SCHOOL_ENTRY}
+    places = {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY}
     location = resolve_school_location(provider, places, _student(school_text=SCHOOL_TEXT))
     assert location == Location(Place.SCHOOL, key=f"place:{SCHOOL_ENTRY.place_id}", verified=True)
 
@@ -163,27 +163,27 @@ def test_missing_school_text_is_none_without_calling_the_provider():
         def place_details(self, place_id):
             raise AssertionError("should not be called without a school text")
 
-    places = {SCHOOL_ENTRY.normalized_name: SCHOOL_ENTRY}
+    places = {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY}
     assert resolve_school_location(ExplodingProvider(), places, _student(school_text=None)) is None
 
 
 def test_place_details_failure_for_a_school_is_none_not_a_raise():
     provider = FakeProvider(place_details_error=GeoError("NETWORK"))
-    places = {SCHOOL_ENTRY.normalized_name: SCHOOL_ENTRY}
+    places = {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY}
     location = resolve_school_location(provider, places, _student(school_text=SCHOOL_TEXT))
     assert location is None
 
 
 def test_mall_is_resolved_from_a_fixed_name_not_per_student_text():
     provider = FakeProvider(place_details_result=GeoResult(lat=32.1004, lng=34.8266))
-    places = {MALL_ENTRY.normalized_name: MALL_ENTRY}
+    places = {MALL_ENTRY_KEY: MALL_ENTRY}
     location = resolve_mall_location(provider, places)
     assert location == Location(Place.MALL, key=f"place:{MALL_ENTRY.place_id}", verified=True)
 
 
 def test_school_text_matches_the_places_list_after_normalizing():
     provider = FakeProvider(place_details_result=GeoResult(lat=32.0558, lng=34.8175))
-    places = {SCHOOL_ENTRY.normalized_name: SCHOOL_ENTRY}
+    places = {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY}
     # Different spacing/punctuation of the same name still matches via geo_quality.normalize.
     location = resolve_school_location(
         provider, places, _student(school_text=f"  {SCHOOL_TEXT}, "),
@@ -209,7 +209,7 @@ def test_mall_shared_by_two_students_is_resolved_once():
     provider = RecordingProvider(
         place_details_by_id={MALL_ENTRY.place_id: GeoResult(lat=32.1004, lng=34.8266)},
     )
-    places = {MALL_ENTRY.normalized_name: MALL_ENTRY}
+    places = {MALL_ENTRY_KEY: MALL_ENTRY}
     week = build_location_for(provider, [], places)
     student1 = Student(id="S1", name="A", row=2, windows=())
     student2 = Student(id="S2", name="B", row=3, windows=())
@@ -224,7 +224,7 @@ def test_school_shared_by_two_students_with_the_same_text_is_resolved_once():
     provider = RecordingProvider(
         place_details_by_id={SCHOOL_ENTRY.place_id: GeoResult(lat=32.0558, lng=34.8175)},
     )
-    places = {SCHOOL_ENTRY.normalized_name: SCHOOL_ENTRY}
+    places = {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY}
     week = build_location_for(provider, [], places)
     student1 = Student(id="S1", name="A", row=2, windows=(), school_text=SCHOOL_TEXT)
     student2 = Student(id="S2", name="B", row=3, windows=(), school_text=SCHOOL_TEXT)
@@ -468,12 +468,14 @@ def test_fixture_routing_pipeline_schedules_students_and_uses_far_fewer_elements
     )
     distinct_schools = {s.school_text for s in parsed.students if s.school_text}
     places = {
-        normalize(text): PlaceEntry(text, normalize(text), "", f"place_id:{normalize(text)}")
+        normalize(text): PlaceEntry(
+            place_id=f"place_id:{normalize(text)}", address="", aliases=(text,),
+        )
         for text in distinct_schools
     }
     places[normalize(MALL_DISPLAY_NAME)] = PlaceEntry(
-        MALL_DISPLAY_NAME, normalize(MALL_DISPLAY_NAME), "",
-        f"place_id:{normalize(MALL_DISPLAY_NAME)}",
+        place_id=f"place_id:{normalize(MALL_DISPLAY_NAME)}", address="",
+        aliases=(MALL_DISPLAY_NAME,),
     )
 
     provider = FixtureProvider()
