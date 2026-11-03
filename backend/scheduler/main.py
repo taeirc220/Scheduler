@@ -19,9 +19,12 @@ from scheduler.models import (
     WorkingRange,
 )
 from scheduler.parser import parse_workbook
+from scheduler.places import PlaceEntry, save_places
+from scheduler.places import add_alias as add_place_alias_to
+from scheduler.places import add_place as add_new_place_to
 from scheduler.providers import make_provider
 from scheduler.routing import build_location_for, build_travel_minutes
-from scheduler.session import DEFAULT_REQUEST, session
+from scheduler.session import DEFAULT_REQUEST, PLACES_FILE, session
 from scheduler.solver import build_candidates
 from scheduler.solver import solve as solve_schedule
 
@@ -359,3 +362,49 @@ def review() -> dict:
         "lessons": [_lesson_dict(lesson) for lesson in result.schedule.lessons],
         "unscheduled": [_unscheduled_dict(item) for item in result.unscheduled],
     }
+
+
+def _place_dict(entry: PlaceEntry) -> dict:
+    return {"place_id": entry.place_id, "address": entry.address, "aliases": list(entry.aliases)}
+
+
+@app.get("/api/places")
+def get_places() -> dict:
+    """SPEC §5.2: every distinct place (a school or the mall), deduped -- several aliases can
+    point to the same entry."""
+    by_id = {entry.place_id: entry for entry in session.places.values()}
+    return {"places": [_place_dict(entry) for entry in by_id.values()]}
+
+
+class AddAlias(BaseModel):
+    alias: str
+
+
+@app.post("/api/places/{place_id}/alias")
+def add_alias_to_place(place_id: str, body: AddAlias) -> dict:
+    """SPEC §5.2/§8: the validation screen matched an unresolved school text to an existing
+    place -- `alias` is added to it, not treated as a new place."""
+    try:
+        session.places = add_place_alias_to(session.places, place_id, body.alias)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="PLACE_NOT_FOUND") from None
+    save_places(PLACES_FILE, session.places)
+    return get_places()
+
+
+class CreatePlace(BaseModel):
+    place_id: str
+    address: str
+    alias: str
+
+
+@app.post("/api/places")
+def create_place(body: CreatePlace) -> dict:
+    """SPEC §5.2/§8: a school (or the mall) not yet in the list at all, added with its first
+    alias -- the text the instructor matched it from."""
+    try:
+        session.places = add_new_place_to(session.places, body.place_id, body.address, body.alias)
+    except ValueError:
+        raise HTTPException(status_code=409, detail="PLACE_ALREADY_EXISTS") from None
+    save_places(PLACES_FILE, session.places)
+    return get_places()

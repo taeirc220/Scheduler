@@ -438,3 +438,96 @@ def test_review_after_a_solve_lists_lessons_and_unscheduled_and_is_not_partial(m
     }
     assert "possibly_nonreproducible" in body
     assert "deterministic_time_used" in body
+
+
+# --- Places list (SPEC §5.2) -----------------------------------------------------------------
+
+
+def test_places_starts_from_whatever_is_already_in_the_session():
+    session.places = {}
+    assert client.get("/api/places").json() == {"places": []}
+
+
+def test_create_place_then_list_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "PLACES_FILE", tmp_path / "places.json")
+    session.places = {}
+
+    response = client.post(
+        "/api/places", json={"place_id": "P1", "address": "addr", "alias": "בליך"},
+    )
+
+    assert response.status_code == 200
+    (place,) = response.json()["places"]
+    assert (place["place_id"], place["address"], place["aliases"]) == ("P1", "addr", ["בליך"])
+    assert client.get("/api/places").json() == response.json()
+
+
+def test_create_place_persists_to_disk(monkeypatch, tmp_path):
+    places_file = tmp_path / "places.json"
+    monkeypatch.setattr(main_module, "PLACES_FILE", places_file)
+    session.places = {}
+
+    client.post("/api/places", json={"place_id": "P1", "address": "addr", "alias": "בליך"})
+
+    assert places_file.exists()
+
+
+def test_create_place_rejects_a_duplicate_place_id(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "PLACES_FILE", tmp_path / "places.json")
+    session.places = {}
+    client.post("/api/places", json={"place_id": "P1", "address": "addr", "alias": "בליך"})
+
+    response = client.post(
+        "/api/places", json={"place_id": "P1", "address": "other", "alias": "אחר"},
+    )
+
+    assert response.status_code == 409
+
+
+def test_add_alias_to_an_existing_place(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "PLACES_FILE", tmp_path / "places.json")
+    session.places = {}
+    client.post("/api/places", json={"place_id": "P1", "address": "addr", "alias": "בליך"})
+
+    response = client.post("/api/places/P1/alias", json={"alias": "תיכון בליך"})
+
+    (place,) = response.json()["places"]
+    assert place["aliases"] == ["בליך", "תיכון בליך"]
+
+
+def test_add_alias_to_an_unknown_place_is_404(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "PLACES_FILE", tmp_path / "places.json")
+    session.places = {}
+
+    response = client.post("/api/places/NOPE/alias", json={"alias": "x"})
+
+    assert response.status_code == 404
+
+
+def test_school_resolution_in_a_solve_uses_the_places_list(monkeypatch, tmp_path):
+    """End-to-end: a school added via the Places list resolves during solve() instead of
+    staying SCHOOL_UNRESOLVED, confirming session.places is actually wired into the pipeline."""
+    monkeypatch.setattr(main_module, "PLACES_FILE", tmp_path / "places.json")
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.places = {}
+    client.post("/api/places", json={"place_id": "P1", "address": "addr", "alias": "בית ספר א"})
+
+    session.reset()
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=480, end=600, places=(Place.SCHOOL,)),),
+                    school_text="בית ספר א", home_address="address a"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.working_hours_confirmed = True
+
+    client.post("/api/solve")
+    status = _wait_for_solve()
+
+    assert status["status"] == "done"
+    assert status["result"]["unscheduled_count"] == 0  # SCHOOL_UNRESOLVED would appear otherwise
