@@ -49,7 +49,20 @@ recorded as just "doesn't happen," without the drop-place detail).
 **Q13 (`STANDARD` picked up at the mall):** Confirmed: mall → mall, unchanged from the original
 default.
 
+**Q14 (how the schedule reaches students, M4's Open decision):** Students get their lessons from
+the instructor manually; M4's output is for the instructor only (screen + export, SPEC §12's
+Open decisions). Student-facing delivery (sending each student their own schedule) stays a
+future upgrade (SPEC §12 "Later (not v1)"), not part of v1.
+
+**Q15 (start-time grid, A9):** Keep `time_step_minutes` at 5 — whatever maximises his schedule.
+Confirmed, not changed.
+
 ## Part A (5 real drive-time pairs)
 
-Deferred until real-data testing. It must be done before the solver runs on real data, and the
-provider decision stays provisional until then.
+**Skipped for now (2026-11-03, instructor's decision).** Not deferred pending a future step --
+he chose not to do it for the first real week. The provider decision (Google for both geocoding
+and routing) stays provisional, and `travel_time_scale` stays at its current configured value
+(default 1.0), neither recalibrated against his real driving. **Recorded as a known risk**: if
+Google's free-flow times are meaningfully off from his actual driving, the schedule could be too
+tight (missed transfers) or too loose (wasted capacity) until this is revisited. To revisit after
+the first real week, once there's real experience to calibrate against.
