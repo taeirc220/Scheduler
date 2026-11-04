@@ -8,8 +8,8 @@ through the solver's existing reason-code cascade (`ADDRESS_MISSING_OR_FAILED`,
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from scheduler.geo import GeoError, GeoProvider
-from scheduler.geo_quality import classify_home, normalize
+from scheduler.geo import GeoError, GeoProvider, GeoResult
+from scheduler.geo_quality import classify_home, in_area, normalize
 from scheduler.models import Location, Place, Student
 from scheduler.places import PlaceEntry
 from scheduler.rules import TravelMinutes
@@ -240,3 +240,192 @@ def build_travel_minutes(
 
     week.travel_minutes = travel_minutes
     return travel_minutes
+
+
+# --- Eager resolution with repair state (SPEC §8, H5) ---------------------------------------
+#
+# build_location_for() above resolves lazily, the first time a solve asks, and throws the
+# verdict away once it has a Location. The validation screen needs the opposite: resolve every
+# home/school/mall once, right after upload, and keep enough detail (candidates, a chosen pin,
+# an override) that a repair action can change the outcome without re-geocoding from scratch.
+# Nothing here re-decides a scheduling rule -- `.location()` is still the one place that turns
+# a resolution into the `Location` solver.py/rules.py already know how to read.
+
+
+@dataclass
+class HomeResolution:
+    """One student's home geocoding resolution. `status` is "verified" (an OK result, a picked
+    candidate, a pin, or an override), "flagged" (a result exists but didn't pass SPEC §9's
+    gates and hasn't been fixed), or "failed" (no address, no result, or the lookup itself
+    failed) -- `ADDRESS_MISSING_OR_FAILED` only ever means "failed" here (SPEC §7)."""
+
+    student_id: str
+    outcome: str  # classify_home's own outcomes (OK/FLAGGED/WRONG/NO_RESULT), or NO_ADDRESS/ERROR
+    candidates: tuple[GeoResult, ...] = ()  # up to 3 raw geocode results, for the repair UI
+    selected_index: int | None = None  # instructor picked candidates[selected_index]
+    pin: Coordinates | None = None  # a manual pin, already service-area-checked
+    overridden: bool = False  # H5: this one place is used despite staying flagged
+
+    @property
+    def status(self) -> str:
+        if self.overridden:
+            return "overridden"
+        if self.pin is not None:
+            return "pinned"
+        if self.selected_index is not None or self.outcome == "OK":
+            return "verified"
+        if self.outcome in ("FLAGGED", "WRONG"):
+            return "flagged"
+        return "failed"  # NO_RESULT, NO_ADDRESS, ERROR
+
+    @property
+    def resolved_coordinates(self) -> Coordinates | None:
+        if self.pin is not None:
+            return self.pin
+        if self.selected_index is not None:
+            chosen = self.candidates[self.selected_index]
+            return (chosen.lat, chosen.lng)
+        if self.candidates:
+            top = self.candidates[0]
+            return (top.lat, top.lng)
+        return None
+
+    def location(self) -> Location | None:
+        status = self.status
+        if status == "failed":
+            return None
+        return Location(Place.HOME, key=f"home:{self.student_id}", verified=status != "flagged")
+
+
+@dataclass
+class PlaceResolution:
+    """One distinct school/mall text's resolution against the Places list (SPEC §5.2/§8).
+    "unresolved" until the text is matched to an existing place (a new alias) or a new place is
+    added -- there is no FLAGGED/WRONG state here, since a listed place was already confirmed
+    once by the instructor (§5.2); only its coordinates lookup can still fail."""
+
+    text: str
+    kind: Place  # Place.SCHOOL or Place.MALL
+    place_id: str | None = None
+    resolved_coordinates: Coordinates | None = None
+
+    @property
+    def status(self) -> str:
+        return "verified" if self.place_id and self.resolved_coordinates else "unresolved"
+
+    def location(self) -> Location | None:
+        if not self.place_id or not self.resolved_coordinates:
+            return None
+        return Location(self.kind, key=f"place:{self.place_id}", verified=True)
+
+
+def geocode_home(
+    provider: GeoProvider, student: Student, address: str | None = None,
+) -> HomeResolution:
+    """One fresh geocode attempt for `student`'s home, or for `address` instead (an edit+retry,
+    SPEC §8) -- always a new `HomeResolution`, with the repair state reset: an edited address is
+    a new lookup, not a correction of the old one."""
+    text = address if address is not None else student.home_address
+    if not text:
+        return HomeResolution(student_id=student.id, outcome="NO_ADDRESS")
+    try:
+        results = provider.geocode(text)
+    except GeoError:
+        return HomeResolution(student_id=student.id, outcome="ERROR")
+    verdict = classify_home(text, results)
+    return HomeResolution(
+        student_id=student.id, outcome=verdict.outcome, candidates=tuple(results[:3]),
+    )
+
+
+def geocode_place_text(
+    provider: GeoProvider, places: dict[str, PlaceEntry], text: str, kind: Place,
+) -> PlaceResolution:
+    """One fresh Places-list lookup (+ coordinates fetch if matched) for `text`."""
+    entry = places.get(normalize(text))
+    if entry is None:
+        return PlaceResolution(text=text, kind=kind)
+    try:
+        result = provider.place_details(entry.place_id)
+    except GeoError:
+        return PlaceResolution(text=text, kind=kind, place_id=entry.place_id)
+    return PlaceResolution(
+        text=text, kind=kind, place_id=entry.place_id,
+        resolved_coordinates=(result.lat, result.lng),
+    )
+
+
+def pin_is_in_service_area(lat: float, lng: float) -> bool:
+    """SPEC §8/§9: a manual pin must pass the same service-area sanity check as a geocoded
+    result before it counts as verified."""
+    return in_area(GeoResult(lat=lat, lng=lng))
+
+
+def resolve_week(
+    provider: GeoProvider, students: list[Student], places: dict[str, PlaceEntry],
+) -> tuple[dict[str, HomeResolution], dict[str, PlaceResolution]]:
+    """Resolves every home and every distinct school/mall text actually referenced by some
+    window, once each, right after upload (SPEC §8) -- not lazily during a solve. A school or
+    the mall shared by several students is only looked up once (keyed by normalized text), and
+    a place no window references at all is never looked up."""
+    homes: dict[str, HomeResolution] = {}
+    place_texts: dict[str, PlaceResolution] = {}
+    for student in students:
+        referenced = {p for w in student.windows for p in w.places}
+        if Place.HOME in referenced and student.id not in homes:
+            homes[student.id] = geocode_home(provider, student)
+        if Place.SCHOOL in referenced and student.school_text:
+            key = normalize(student.school_text)
+            if key not in place_texts:
+                place_texts[key] = geocode_place_text(
+                    provider, places, student.school_text, Place.SCHOOL,
+                )
+        if Place.MALL in referenced:
+            key = normalize(MALL_DISPLAY_NAME)
+            if key not in place_texts:
+                place_texts[key] = geocode_place_text(
+                    provider, places, MALL_DISPLAY_NAME, Place.MALL,
+                )
+    return homes, place_texts
+
+
+def week_routing_from_resolutions(
+    homes: dict[str, HomeResolution], place_texts: dict[str, PlaceResolution],
+) -> WeekRouting:
+    """A `WeekRouting` whose `location_for` reads live from `homes`/`place_texts` -- a repair
+    action that mutates either dict in place (session.py) is picked up on the very next call,
+    with no rebuild needed. `coordinates` is a snapshot for `build_travel_minutes`; refresh it
+    (`sync_week_coordinates`) after any repair, since that snapshot does go stale."""
+    week = WeekRouting()
+    sync_week_coordinates(week, homes, place_texts)
+
+    def location_for(student: Student, place: Place) -> Location | None:
+        if place == Place.HOME:
+            resolution = homes.get(student.id)
+            return resolution.location() if resolution else None
+        if place == Place.SCHOOL:
+            if not student.school_text:
+                return None
+            resolution = place_texts.get(normalize(student.school_text))
+            return resolution.location() if resolution else None
+        resolution = place_texts.get(normalize(MALL_DISPLAY_NAME))
+        return resolution.location() if resolution else None
+
+    week.location_for = location_for
+    week.geocode_calls_used = len(homes) + len(place_texts)
+    return week
+
+
+def sync_week_coordinates(
+    week: WeekRouting, homes: dict[str, HomeResolution], place_texts: dict[str, PlaceResolution],
+) -> None:
+    """Rebuilds `week.coordinates` from the current resolutions, and drops every cached drive
+    time (SPEC §9's matrix cache): a repair can change a location's coordinates under an
+    unchanged key, which would otherwise leave stale drive times keyed by that same `Location`.
+    `build_travel_minutes` will simply re-fetch what's needed on the next solve."""
+    week.coordinates = {}
+    for resolution in (*homes.values(), *place_texts.values()):
+        location = resolution.location()
+        if location is not None and resolution.resolved_coordinates is not None:
+            week.coordinates[location.key] = resolution.resolved_coordinates
+    week.drive_times = {}

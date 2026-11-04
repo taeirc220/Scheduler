@@ -5,17 +5,32 @@ import pytest
 
 from scheduler.geo import GeoError, GeoResult, MatrixResult
 from scheduler.geo_quality import normalize
-from scheduler.models import LessonType, Location, Place, Settings, Student, WorkingRange
+from scheduler.models import (
+    LessonType,
+    Location,
+    Place,
+    Settings,
+    Student,
+    Window,
+    WorkingRange,
+)
 from scheduler.places import PlaceEntry
 from scheduler.routing import (
     MALL_DISPLAY_NAME,
+    HomeResolution,
     WeekRouting,
     build_location_for,
     build_travel_minutes,
     candidate_location_pairs,
+    geocode_home,
+    geocode_place_text,
+    pin_is_in_service_area,
     resolve_home_location,
     resolve_mall_location,
     resolve_school_location,
+    resolve_week,
+    sync_week_coordinates,
+    week_routing_from_resolutions,
 )
 from scheduler.solver import Candidate
 
@@ -531,3 +546,215 @@ def test_fixture_routing_pipeline_schedules_students_and_uses_far_fewer_elements
         f"{len(provider.matrix_calls)} matrix_rect call(s), "
         f"scheduled {len(result.schedule.lessons)}/{len(requests)}",
     )
+
+
+# --- Eager resolution with repair state (SPEC §8, H5) --------------------------------------
+
+
+def _student_with_windows(student_id="S1", home_address=ADDRESS, school_text=None, windows=()):
+    return Student(
+        id=student_id, name="Student", row=2, windows=windows,
+        home_address=home_address, school_text=school_text,
+    )
+
+
+HOME_WINDOW = Window(day=0, start=480, end=600, places=(Place.HOME,))
+SCHOOL_WINDOW = Window(day=0, start=480, end=600, places=(Place.SCHOOL,))
+MALL_WINDOW = Window(day=0, start=480, end=600, places=(Place.MALL,))
+
+
+# --- geocode_home -----------------------------------------------------------------------
+
+
+def test_geocode_home_ok_result():
+    resolution = geocode_home(FakeProvider([_exact_result()]), _student())
+    assert resolution.status == "verified"
+    assert resolution.outcome == "OK"
+    assert resolution.location() == Location(Place.HOME, key="home:S1", verified=True)
+
+
+def test_geocode_home_flagged_result_status_and_location():
+    flagged = _exact_result(granularity="GEOMETRIC_CENTER")
+    resolution = geocode_home(FakeProvider([flagged]), _student())
+    assert resolution.status == "flagged"
+    location = resolution.location()
+    assert location is not None and location.verified is False
+
+
+def test_geocode_home_no_result_is_failed_with_no_location():
+    resolution = geocode_home(FakeProvider([]), _student())
+    assert resolution.status == "failed"
+    assert resolution.location() is None
+
+
+def test_geocode_home_missing_address_is_failed_without_calling_the_provider():
+    class ExplodingProvider(FakeProvider):
+        def geocode(self, text):
+            raise AssertionError("should not be called for a missing address")
+
+    resolution = geocode_home(ExplodingProvider(), _student(home_address=None))
+    assert resolution.outcome == "NO_ADDRESS"
+    assert resolution.status == "failed"
+
+
+def test_geocode_home_provider_error_is_failed_not_a_raise():
+    resolution = geocode_home(FakeProvider(geocode_error=GeoError("NETWORK")), _student())
+    assert resolution.outcome == "ERROR"
+    assert resolution.status == "failed"
+
+
+def test_geocode_home_keeps_at_most_three_candidates():
+    results = [_exact_result(lat=32.0 + i / 1000) for i in range(5)]
+    resolution = geocode_home(FakeProvider(results), _student())
+    assert len(resolution.candidates) == 3
+
+
+def test_geocode_home_edit_and_retry_uses_the_new_address_not_the_students():
+    class AssertingProvider(FakeProvider):
+        def geocode(self, text):
+            assert text == "new address"  # the edited text, not _student()'s own ADDRESS
+            return [_exact_result()]
+
+    resolution = geocode_home(AssertingProvider(), _student(), address="new address")
+    assert len(resolution.candidates) == 1
+
+
+# --- HomeResolution repair state -----------------------------------------------------------
+
+
+def test_home_resolution_pin_takes_priority_and_is_verified():
+    resolution = HomeResolution(student_id="S1", outcome="WRONG", pin=(32.07, 34.80))
+    assert resolution.status == "pinned"
+    location = resolution.location()
+    assert location is not None and location.verified is True
+    assert resolution.resolved_coordinates == (32.07, 34.80)
+
+
+def test_home_resolution_selected_candidate_is_verified():
+    candidates = (_exact_result(lat=1.0), _exact_result(lat=2.0), _exact_result(lat=3.0))
+    resolution = HomeResolution(
+        student_id="S1", outcome="FLAGGED", candidates=candidates, selected_index=1,
+    )
+    assert resolution.status == "verified"
+    assert resolution.resolved_coordinates == (2.0, candidates[1].lng)
+
+
+def test_home_resolution_override_wins_over_everything_and_is_verified():
+    resolution = HomeResolution(student_id="S1", outcome="NO_RESULT", overridden=True)
+    assert resolution.status == "overridden"
+    location = resolution.location()
+    assert location is not None and location.verified is True
+
+
+# --- geocode_place_text / PlaceResolution --------------------------------------------------
+
+
+def test_geocode_place_text_found_is_verified():
+    provider = FakeProvider(place_details_result=GeoResult(lat=32.0558, lng=34.8175))
+    resolution = geocode_place_text(
+        provider, {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY}, SCHOOL_TEXT, Place.SCHOOL,
+    )
+    assert resolution.status == "verified"
+    assert resolution.location() == Location(
+        Place.SCHOOL, key=f"place:{SCHOOL_ENTRY.place_id}", verified=True,
+    )
+
+
+def test_geocode_place_text_not_in_the_list_is_unresolved():
+    resolution = geocode_place_text(FakeProvider(), {}, "בית ספר לא ידוע", Place.SCHOOL)
+    assert resolution.status == "unresolved"
+    assert resolution.location() is None
+
+
+def test_geocode_place_text_place_details_failure_is_unresolved():
+    provider = FakeProvider(place_details_error=GeoError("NETWORK"))
+    resolution = geocode_place_text(
+        provider, {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY}, SCHOOL_TEXT, Place.SCHOOL,
+    )
+    assert resolution.status == "unresolved"
+    assert resolution.location() is None
+
+
+# --- pin_is_in_service_area ---------------------------------------------------------------
+
+
+def test_pin_inside_the_service_area():
+    assert pin_is_in_service_area(32.07, 34.80) is True
+
+
+def test_pin_outside_the_service_area():
+    assert pin_is_in_service_area(31.5, 34.80) is False
+
+
+# --- resolve_week -------------------------------------------------------------------------
+
+
+def test_resolve_week_resolves_only_referenced_places():
+    provider = FakeProvider([_exact_result()])
+    student = _student_with_windows(windows=(HOME_WINDOW,))
+    homes, place_texts = resolve_week(provider, [student], {})
+    assert "S1" in homes
+    assert place_texts == {}  # no SCHOOL/MALL window -- nothing to resolve there
+
+
+def test_resolve_week_dedupes_a_school_shared_by_two_students():
+    class CountingProvider(FakeProvider):
+        def __init__(self):
+            super().__init__(place_details_result=GeoResult(lat=32.0558, lng=34.8175))
+            self.calls = 0
+
+        def place_details(self, place_id):
+            self.calls += 1
+            return super().place_details(place_id)
+
+    provider = CountingProvider()
+    students = [
+        _student_with_windows("S1", school_text=SCHOOL_TEXT, windows=(SCHOOL_WINDOW,)),
+        _student_with_windows("S2", school_text=SCHOOL_TEXT, windows=(SCHOOL_WINDOW,)),
+    ]
+    homes, place_texts = resolve_week(provider, students, {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY})
+    assert provider.calls == 1
+    assert len(place_texts) == 1
+
+
+def test_resolve_week_resolves_the_mall_once_for_every_student_referencing_it():
+    provider = FakeProvider(place_details_result=GeoResult(lat=32.1004, lng=34.8266))
+    students = [
+        _student_with_windows("S1", windows=(MALL_WINDOW,)),
+        _student_with_windows("S2", windows=(MALL_WINDOW,)),
+    ]
+    homes, place_texts = resolve_week(provider, students, {MALL_ENTRY_KEY: MALL_ENTRY})
+    assert len(place_texts) == 1
+    assert next(iter(place_texts.values())).kind == Place.MALL
+
+
+# --- week_routing_from_resolutions / sync_week_coordinates ---------------------------------
+
+
+def test_week_routing_location_for_reads_live_from_the_resolution_dicts():
+    homes = {"S1": HomeResolution(student_id="S1", outcome="NO_RESULT")}
+    place_texts = {}
+    week = week_routing_from_resolutions(homes, place_texts)
+    student = _student_with_windows(windows=(HOME_WINDOW,))
+
+    assert week.location_for(student, Place.HOME) is None  # failed, no override yet
+
+    homes["S1"].overridden = True  # a repair action mutating the dict in place
+
+    assert week.location_for(student, Place.HOME) is not None  # picked up without rebuilding
+
+
+def test_sync_week_coordinates_rebuilds_coordinates_and_clears_drive_times():
+    homes = {
+        "S1": HomeResolution(
+            student_id="S1", outcome="OK", candidates=(_exact_result(lat=32.05, lng=34.81),),
+        ),
+    }
+    week = week_routing_from_resolutions(homes, {})
+    week.drive_times[("home:S1", "home:S1")] = 5.0  # stale, from before a repair
+
+    homes["S1"].pin = (32.07, 34.80)  # the repair: a pin replaces the geocoded result
+    sync_week_coordinates(week, homes, {})
+
+    assert week.coordinates["home:S1"] == (32.07, 34.80)
+    assert week.drive_times == {}
