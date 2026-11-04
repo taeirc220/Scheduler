@@ -1124,9 +1124,10 @@ def _set_session_with_unresolved_school(text="בית ספר לא ידוע"):
     return key
 
 
-def test_map_place_to_alias_resolves_an_unresolved_school(monkeypatch):
+def test_map_place_to_alias_resolves_an_unresolved_school(monkeypatch, tmp_path):
     key = _set_session_with_unresolved_school()
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr(main_module, "PLACES_FILE", tmp_path / "places.json")
 
     response = client.post(
         "/api/validation/locations/place/alias",
