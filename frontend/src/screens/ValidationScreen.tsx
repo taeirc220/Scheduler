@@ -1,0 +1,86 @@
+import { useState } from 'react'
+import { acknowledgeValidation, isError, type Issue, type ValidationSummary } from '../api'
+import { issueLabel } from '../issueLabels'
+
+interface ValidationScreenProps {
+  summary: ValidationSummary
+  onAcknowledged: (summary: ValidationSummary) => void
+}
+
+function IssueRow({ issue }: { issue: Issue }) {
+  const parts = [issueLabel(issue.code)]
+  if (issue.row !== null) parts.push(`שורה ${issue.row}`)
+  if (issue.student_id !== null) parts.push(`מזהה ${issue.student_id}`)
+  if (issue.detail) parts.push(issue.detail)
+  return <li>{parts.join(' · ')}</li>
+}
+
+function ValidationScreen({ summary, onAcknowledged }: ValidationScreenProps) {
+  const [acknowledging, setAcknowledging] = useState(false)
+  const [errorMessage, setErrorMessage] = useState('')
+
+  async function handleAcknowledge() {
+    if (summary.acknowledged) {
+      onAcknowledged(summary) // already acknowledged -- just move on, no need to call again
+      return
+    }
+    setAcknowledging(true)
+    setErrorMessage('')
+    try {
+      const result = await acknowledgeValidation()
+      if (isError(result)) {
+        setErrorMessage('לא ניתן לאשר כרגע את הרשימה. נסה להעלות את הקובץ מחדש.')
+      } else {
+        onAcknowledged(result)
+      }
+    } catch {
+      setErrorMessage('האישור נכשל. נסה שוב.')
+    } finally {
+      setAcknowledging(false)
+    }
+  }
+
+  const errors = summary.issues.filter((issue) => issue.severity === 'error')
+  const warnings = summary.issues.filter((issue) => issue.severity === 'warning')
+
+  return (
+    <section>
+      <h2>בדיקת הקובץ</h2>
+      <p>
+        {summary.student_count} תלמידים, {summary.window_count} חלונות זמינות,{' '}
+        {summary.option_count} אפשרויות.
+      </p>
+
+      {summary.issues.length === 0 && <p>לא נמצאו בעיות בקובץ.</p>}
+
+      {errors.length > 0 && (
+        <div role="alert">
+          <h3>שגיאות ({errors.length})</h3>
+          <ul>
+            {errors.map((issue, index) => (
+              <IssueRow key={index} issue={issue} />
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {warnings.length > 0 && (
+        <div>
+          <h3>אזהרות ({warnings.length})</h3>
+          <ul>
+            {warnings.map((issue, index) => (
+              <IssueRow key={index} issue={issue} />
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <button onClick={() => void handleAcknowledge()} disabled={acknowledging}>
+        {summary.acknowledged ? 'הרשימה אושרה — להמשיך' : 'קראתי את הרשימה, אפשר להמשיך'}
+      </button>
+      {errorMessage && <p role="alert">{errorMessage}</p>}
+    </section>
+  )
+}
+
+export default ValidationScreen
