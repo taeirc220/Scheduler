@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException, UploadFile
 from pydantic import BaseModel, Field, model_validator
 
 from scheduler.geo import GeoError
+from scheduler.geo_quality import normalize
 from scheduler.models import (
     DAY_HEADERS,
     Issue,
@@ -26,7 +27,16 @@ from scheduler.places import PlaceEntry, save_places
 from scheduler.places import add_alias as add_place_alias_to
 from scheduler.places import add_place as add_new_place_to
 from scheduler.providers import make_provider
-from scheduler.routing import WeekRouting, build_location_for, build_travel_minutes
+from scheduler.routing import (
+    MALL_DISPLAY_NAME,
+    HomeResolution,
+    PlaceResolution,
+    WeekRouting,
+    build_location_for,
+    build_travel_minutes,
+    resolve_week,
+    week_routing_from_resolutions,
+)
 from scheduler.rules import validate
 from scheduler.session import DEFAULT_REQUEST, PLACES_FILE, session
 from scheduler.solver import build_candidates
@@ -76,11 +86,31 @@ def _validation_summary(parsed: ParseResult) -> dict:
 async def upload(file: UploadFile) -> dict:
     """Parses the uploaded export in memory (SPEC §11: never stored by default) and replaces
     any previous session -- there is one upload in flight at a time (§11's v1 hosting decision:
-    one user, one machine)."""
+    one user, one machine). Also resolves every home/school/mall once, right away (SPEC §8) --
+    not lazily at solve time -- so the validation screen has something to show immediately."""
     content = await file.read()
     session.reset()
     session.parsed = parse_workbook(content)
+    _resolve_locations_eagerly()
     return _validation_summary(session.parsed)
+
+
+def _resolve_locations_eagerly() -> None:
+    """Geocodes every referenced home/school/mall once (SPEC §8) and stores the detailed
+    resolutions, not just a final Location -- `make_provider()` failing outright (e.g. no API
+    key) is recorded as session.geocoding_error, distinct from any individual student's own
+    failed/flagged result, which resolve_week() already handles per student."""
+    if session.parsed is None:
+        return
+    try:
+        provider = make_provider()
+    except GeoError as exc:
+        session.geocoding_error = exc.category
+        return
+    homes, place_texts = resolve_week(provider, session.parsed.students, session.places)
+    session.home_resolutions = homes
+    session.place_resolutions = place_texts
+    session.week_routing = week_routing_from_resolutions(homes, place_texts)
 
 
 @app.get("/api/validation")
@@ -101,6 +131,60 @@ def acknowledge_validation() -> dict:
         return {"error": "NO_UPLOAD"}
     session.validation_acknowledged = True
     return _validation_summary(session.parsed)
+
+
+def _candidate_dict(candidate) -> dict:
+    return {
+        "label": candidate.label, "lat": candidate.lat, "lng": candidate.lng,
+        "confidence": candidate.confidence,
+    }
+
+
+def _home_status_dict(resolution: HomeResolution | None) -> dict | None:
+    if resolution is None:
+        return None
+    return {
+        "status": resolution.status,
+        "outcome": resolution.outcome,
+        "candidates": [_candidate_dict(c) for c in resolution.candidates],
+        "selected_index": resolution.selected_index,
+        "pin": list(resolution.pin) if resolution.pin else None,
+        "overridden": resolution.overridden,
+    }
+
+
+def _place_status_dict(resolution: PlaceResolution) -> dict:
+    return {
+        "text": resolution.text, "kind": resolution.kind.value, "status": resolution.status,
+    }
+
+
+@app.get("/api/validation/locations")
+def validation_locations() -> dict:
+    """SPEC §8: per student, their home's status (with up to 3 candidates if flagged/failed)
+    and each school/mall text they reference, resolved once right after upload -- not during
+    a solve. H5: "flagged" and "unresolved" are not schedulable until fixed, pinned, or
+    overridden; acknowledging the validation list (above) does not change that."""
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    students = []
+    for student in session.parsed.students:
+        referenced = {p for w in student.windows for p in w.places}
+        home = (
+            _home_status_dict(session.home_resolutions.get(student.id))
+            if Place.HOME in referenced else None
+        )
+        places = []
+        if Place.SCHOOL in referenced and student.school_text:
+            resolution = session.place_resolutions.get(normalize(student.school_text))
+            if resolution is not None:
+                places.append(_place_status_dict(resolution))
+        if Place.MALL in referenced:
+            resolution = session.place_resolutions.get(normalize(MALL_DISPLAY_NAME))
+            if resolution is not None:
+                places.append(_place_status_dict(resolution))
+        students.append({"student_id": student.id, "home": home, "places": places})
+    return {"geocoding_error": session.geocoding_error, "students": students}
 
 
 def _find_student(student_id: str):
@@ -284,6 +368,10 @@ def _build_solve_inputs() -> tuple[ParseResult, tuple[Request, ...], Settings, d
 
 def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
                         week_routing: WeekRouting | None = None) -> None:
+    """`week_routing` defaults to the session's own (built eagerly at upload, SPEC §8) -- a
+    caller only passes one explicitly to override that, which nothing currently does."""
+    if week_routing is None:
+        week_routing = session.week_routing
     parsed, requests, settings, places = _build_solve_inputs()
     session.solve_status = "running"
     session.solve_error = None
@@ -536,7 +624,7 @@ def resolve_partial() -> dict:
     locked_lessons = tuple(
         lesson for lesson in session.solve_result.schedule.lessons if lesson.locked
     )
-    _start_solve_thread(locked_lessons=locked_lessons, week_routing=session.week_routing)
+    _start_solve_thread(locked_lessons=locked_lessons)
     return _solve_status_dict()
 
 

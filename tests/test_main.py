@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 import scheduler.main as main_module
-from scheduler.geo import GeoResult, MatrixResult
+from scheduler.geo import GeoError, GeoResult, MatrixResult
 from scheduler.geo_quality import Verdict, normalize
 from scheduler.main import app
 from scheduler.models import (
@@ -879,3 +879,94 @@ def test_swap_without_a_solve_result_is_400():
     session.reset()
     response = client.post("/api/review/lessons/0/swap", json={"other_index": 1})
     assert response.status_code == 400
+
+
+# --- Eager geocoding on upload + status endpoint (SPEC §8, H5) -----------------------------
+
+
+def test_upload_resolves_locations_eagerly(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+
+    response = _upload_fixture()
+
+    assert response.status_code == 200
+    assert session.geocoding_error is None
+    assert session.week_routing is not None
+    assert len(session.home_resolutions) > 0  # not every fixture student has a HOME window
+
+
+def test_upload_without_geocoding_still_succeeds_if_the_provider_cannot_be_created(monkeypatch):
+    def explode():
+        raise GeoError("NO_KEY")
+
+    monkeypatch.setattr(main_module, "make_provider", explode)
+
+    response = _upload_fixture()
+
+    assert response.status_code == 200  # the upload/parse itself still works
+    assert session.geocoding_error == "NO_KEY"
+    assert session.week_routing is None
+    assert session.home_resolutions == {}
+
+
+def test_validation_locations_without_an_upload_reports_no_upload():
+    session.reset()
+    assert client.get("/api/validation/locations").json() == {"error": "NO_UPLOAD"}
+
+
+def test_validation_locations_after_upload_shows_per_student_status(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _upload_fixture()
+
+    body = client.get("/api/validation/locations").json()
+
+    assert body["geocoding_error"] is None
+    assert len(body["students"]) == 25
+    first = body["students"][0]
+    assert set(first) == {"student_id", "home", "places"}
+    assert first["home"]["status"] == "verified"
+    assert len(first["home"]["candidates"]) == 1  # _FakeProvider.geocode() returns one result
+
+
+def test_validation_locations_reports_geocoding_error_from_a_bad_provider(monkeypatch):
+    def explode():
+        raise GeoError("NO_KEY")
+
+    monkeypatch.setattr(main_module, "make_provider", explode)
+    _upload_fixture()
+
+    body = client.get("/api/validation/locations").json()
+
+    assert body["geocoding_error"] == "NO_KEY"
+
+
+def test_solve_after_upload_reuses_the_eagerly_built_week_routing(monkeypatch):
+    """Confirms /api/solve picks up session.week_routing from upload instead of rebuilding --
+    the FakeProvider here would raise if asked to geocode again after upload already did."""
+    calls = {"geocode": 0}
+
+    class _OnceProvider(_FakeProvider):
+        def geocode(self, text):
+            calls["geocode"] += 1
+            return super().geocode(text)
+
+    provider = _OnceProvider()
+    monkeypatch.setattr(main_module, "make_provider", lambda: provider)
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+
+    _upload_fixture()
+    geocode_calls_at_upload = calls["geocode"]
+    assert geocode_calls_at_upload > 0
+
+    client.post("/api/validation/acknowledge")
+    client.post(
+        "/api/working-hours",
+        json={"working_hours": {str(d): [{"start": 0, "end": 24 * 60}] for d in range(6)}},
+    )
+    client.post("/api/working-hours/confirm")
+    client.post("/api/solve")
+    _wait_for_solve()
+
+    assert calls["geocode"] == geocode_calls_at_upload  # nothing new geocoded for the solve

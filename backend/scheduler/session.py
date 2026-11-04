@@ -10,7 +10,7 @@ from pathlib import Path
 
 from scheduler.models import LessonType, ParseResult, SolveResult, WorkingRange
 from scheduler.places import PlaceEntry, load_places
-from scheduler.routing import WeekRouting
+from scheduler.routing import HomeResolution, PlaceResolution, WeekRouting
 
 DEFAULT_REQUEST = (LessonType.STANDARD,)  # SPEC §2/§6.3: one STANDARD request per student
 
@@ -52,6 +52,15 @@ class Session:
     # that adds a lesson, or a partial re-solve, can reuse it with zero further provider calls
     # instead of re-geocoding. Tied to this week's parsed students -- cleared on a fresh upload.
     week_routing: WeekRouting | None = None
+    # Eager geocoding right after upload (SPEC §8, H5): every home's and every distinct school/
+    # mall text's resolution, with repair state -- the detail week_routing's own location_for
+    # doesn't expose. week_routing.location_for reads live from these same two dicts, so a
+    # repair action that mutates one in place needs no separate "apply to week_routing" step.
+    home_resolutions: dict[str, HomeResolution] = field(default_factory=dict)
+    place_resolutions: dict[str, PlaceResolution] = field(default_factory=dict)
+    # Set only if creating the provider itself failed (e.g. no API key) -- distinct from any
+    # individual student's own failed/flagged resolution.
+    geocoding_error: str | None = None
 
     def reset(self) -> None:
         self.parsed = None
@@ -65,6 +74,9 @@ class Session:
         self.solve_started_at = None
         self.solve_thread = None
         self.week_routing = None
+        self.home_resolutions = {}
+        self.place_resolutions = {}
+        self.geocoding_error = None
 
 
 session = Session()
