@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { acknowledgeValidation, isError, type Issue, type ValidationSummary } from '../api'
 import { issueLabel } from '../issueLabels'
+import LocationsRepair from './LocationsRepair'
 
 interface ValidationScreenProps {
   summary: ValidationSummary
@@ -74,6 +75,8 @@ function ValidationScreen({ summary, onAcknowledged }: ValidationScreenProps) {
           </ul>
         </div>
       )}
+
+      <LocationsRepair />
 
       <button onClick={() => void handleAcknowledge()} disabled={acknowledging}>
         {summary.acknowledged ? 'הרשימה אושרה — להמשיך' : 'קראתי את הרשימה, אפשר להמשיך'}
