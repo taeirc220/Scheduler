@@ -165,12 +165,9 @@ function LocationsRepair({ onStatus }: LocationsRepairProps) {
     return <p role="status">בודק כתובות ובתי ספר…</p>
   }
   if (status.geocoding_error) {
-    return (
-      <p role="alert">
-        לא ניתן לבדוק כתובות כרגע ({status.geocoding_error}). אפשר להמשיך, אך השיבוץ עלול
-        להיכשל עבור תלמידים רבים.
-      </p>
-    )
+    // The blocking message itself is ValidationScreen's job (it also disables the continue
+    // button) -- this component just stays out of the way once that's showing.
+    return null
   }
 
   const problems: StudentLocationStatus[] = status.students.filter(

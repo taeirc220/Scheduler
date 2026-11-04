@@ -1,8 +1,10 @@
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 from typing import Annotated
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, UploadFile
 from pydantic import BaseModel, Field, model_validator
 
@@ -45,6 +47,14 @@ from scheduler.rules import validate
 from scheduler.session import DEFAULT_REQUEST, PLACES_FILE, session
 from scheduler.solver import build_candidates
 from scheduler.solver import solve as solve_schedule
+
+# Loaded here, not just by the one-off scripts under scripts/ (each of which calls this
+# itself): uvicorn (tasks.ps1/Makefile dev) never reads .env on its own, so without this,
+# GOOGLE_MAPS_API_KEY/ORS_API_KEY stay unset for the running app even though they're in .env --
+# found when a real upload reported geocoding_error "NO_KEY" despite the key being present.
+# A path relative to this file, not the process's cwd, so it works regardless of where the
+# server was started from. No-ops quietly if .env doesn't exist (e.g. real env vars already set).
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 # Layer 3 of the solver's time budget (SPEC §11/§12 M4 scope note): an absolute wall-clock
 # ceiling, reported to the caller once passed. For v1 (in-process, one local user, §11's hosting
@@ -394,6 +404,11 @@ def start_solve() -> dict:
     requires is already passed; otherwise reports which one isn't, rather than starting anyway."""
     if session.parsed is None:
         return {"error": "NO_UPLOAD"}
+    if session.geocoding_error is not None:
+        # SPEC §8: if nothing could be geocoded at all, every address/school looks unresolved
+        # and the solve would be meaningless -- blocked here too, not just in the UI, in case a
+        # future screen ever calls this directly without going through that check first.
+        return {"error": "GEOCODING_UNAVAILABLE", "geocoding_error": session.geocoding_error}
     if not session.validation_acknowledged:
         return {"error": "VALIDATION_NOT_ACKNOWLEDGED"}
     if not session.working_hours_confirmed:

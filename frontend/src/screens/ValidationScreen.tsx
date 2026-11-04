@@ -1,5 +1,12 @@
 import { useState } from 'react'
-import { acknowledgeValidation, isError, type Issue, type ValidationSummary } from '../api'
+import {
+  acknowledgeValidation,
+  isError,
+  type Issue,
+  type LocationsStatus,
+  type ValidationSummary,
+} from '../api'
+import { geocodingErrorMessage } from '../geocodingErrorLabels'
 import { issueLabel } from '../issueLabels'
 import LocationsRepair from './LocationsRepair'
 
@@ -19,6 +26,10 @@ function IssueRow({ issue }: { issue: Issue }) {
 function ValidationScreen({ summary, onAcknowledged }: ValidationScreenProps) {
   const [acknowledging, setAcknowledging] = useState(false)
   const [errorMessage, setErrorMessage] = useState('')
+  // SPEC §8: if geocoding couldn't run at all (no key, quota, network -- the provider itself
+  // failed, not one student's own address), continuing to Requests/Solve is blocked here, not
+  // just left to fail later at solve time.
+  const [geocodingError, setGeocodingError] = useState<string | null>(null)
 
   async function handleAcknowledge() {
     if (summary.acknowledged) {
@@ -39,6 +50,10 @@ function ValidationScreen({ summary, onAcknowledged }: ValidationScreenProps) {
     } finally {
       setAcknowledging(false)
     }
+  }
+
+  function handleLocationsStatus(status: LocationsStatus) {
+    setGeocodingError(status.geocoding_error)
   }
 
   const errors = summary.issues.filter((issue) => issue.severity === 'error')
@@ -76,9 +91,21 @@ function ValidationScreen({ summary, onAcknowledged }: ValidationScreenProps) {
         </div>
       )}
 
-      <LocationsRepair />
+      <LocationsRepair onStatus={handleLocationsStatus} />
 
-      <button onClick={() => void handleAcknowledge()} disabled={acknowledging}>
+      {geocodingError && (
+        <div role="alert">
+          <p>{geocodingErrorMessage(geocodingError)}</p>
+          <p>
+            <small>קוד טכני: {geocodingError}</small>
+          </p>
+        </div>
+      )}
+
+      <button
+        onClick={() => void handleAcknowledge()}
+        disabled={acknowledging || geocodingError !== null}
+      >
         {summary.acknowledged ? 'הרשימה אושרה — להמשיך' : 'קראתי את הרשימה, אפשר להמשיך'}
       </button>
       {errorMessage && <p role="alert">{errorMessage}</p>}

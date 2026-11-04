@@ -330,6 +330,16 @@ def test_solve_blocked_until_working_hours_confirmed():
     assert client.post("/api/solve").json() == {"error": "WORKING_HOURS_NOT_CONFIRMED"}
 
 
+def test_solve_blocked_when_geocoding_is_unavailable():
+    """SPEC §8: if nothing could be geocoded at all (no key/quota/network -- the provider
+    itself failed), solve is refused outright rather than running on an all-unresolved week."""
+    _set_minimal_ready_session()
+    session.geocoding_error = "NO_KEY"
+    assert client.post("/api/solve").json() == {
+        "error": "GEOCODING_UNAVAILABLE", "geocoding_error": "NO_KEY",
+    }
+
+
 def test_solve_runs_and_reports_done_with_a_result_summary(monkeypatch):
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
@@ -1146,3 +1156,33 @@ def test_map_place_to_alias_unknown_place_id_is_404(monkeypatch):
         json={"text": "בית ספר לא ידוע", "place_id": "no-such-place"},
     )
     assert response.status_code == 404
+
+
+# --- .env loading (found during the first real browser session: uvicorn never reads .env on
+# its own, so the key was present in .env but never reached the running app) ------------------
+
+
+def test_main_py_env_path_points_at_the_repo_root():
+    """main.py's load_dotenv() targets a path built from __file__, not the process's cwd --
+    confirms that path arithmetic actually lands on the repo root (where .env lives), using
+    pyproject.toml as a committed anchor so this doesn't depend on a real .env existing (CI
+    has none, by design -- CLAUDE.md)."""
+    from pathlib import Path
+
+    repo_root = Path(main_module.__file__).resolve().parents[2]
+    assert (repo_root / "pyproject.toml").exists()
+
+
+def test_load_dotenv_sets_a_key_from_an_env_file_without_ever_printing_it(tmp_path):
+    """The mechanism itself (never main.py's own call, which already ran at import time) --
+    a placeholder value, read back as plain presence, never logged (CLAUDE.md)."""
+    import os
+
+    from dotenv import load_dotenv
+
+    fake_env = tmp_path / ".env"
+    fake_env.write_text("GOOGLE_MAPS_API_KEY=placeholder-for-this-test-only\n", encoding="utf-8")
+
+    load_dotenv(fake_env)
+
+    assert os.environ.get("GOOGLE_MAPS_API_KEY") == "placeholder-for-this-test-only"
