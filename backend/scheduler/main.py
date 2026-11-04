@@ -186,7 +186,7 @@ def validation_locations() -> dict:
         referenced = {p for w in student.windows for p in w.places}
         home = (
             _home_status_dict(session.home_resolutions.get(student.id))
-            if Place.HOME in referenced else None
+            if student.windows else None
         )
         places = []
         if Place.SCHOOL in referenced and student.school_text:

@@ -945,6 +945,29 @@ def test_validation_locations_after_upload_shows_per_student_status(monkeypatch)
     assert len(first["home"]["candidates"]) == 1  # _FakeProvider.geocode() returns one result
 
 
+def test_validation_locations_shows_home_for_a_student_with_only_school_or_mall_windows(
+    monkeypatch,
+):
+    """Home is also a drop-off (A1/A2), not only a pickup -- a student whose windows reference
+    only school/mall still needs their home resolved and shown, or a bad home address for such a
+    student would never surface in the repair UI at all."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _upload_fixture()
+
+    body = client.get("/api/validation/locations").json()
+
+    by_id = {s.id: s for s in session.parsed.students}
+    for entry in body["students"]:
+        student = by_id[entry["student_id"]]
+        referenced = {p for w in student.windows for p in w.places}
+        if referenced and Place.HOME not in referenced:
+            assert entry["home"] is not None, (
+                f"student {entry['student_id']} has only school/mall windows "
+                "but no home status -- home is also a drop-off place"
+            )
+
+
 def test_validation_locations_reports_geocoding_error_from_a_bad_provider(monkeypatch):
     def explode():
         raise GeoError("NO_KEY")
