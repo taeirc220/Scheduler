@@ -1,26 +1,21 @@
-import { useEffect, useState } from 'react'
-
-type BackendStatus = 'checking' | 'ok' | 'down'
+import { useState } from 'react'
+import UploadScreen from './screens/UploadScreen'
+import type { ValidationSummary } from './api'
 
 function App() {
-  const [status, setStatus] = useState<BackendStatus>('checking')
-
-  useEffect(() => {
-    fetch('/api/health')
-      .then((response) => setStatus(response.ok ? 'ok' : 'down'))
-      .catch(() => setStatus('down'))
-  }, [])
-
-  const label = {
-    checking: 'בודק חיבור לשרת…',
-    ok: 'השרת פעיל',
-    down: 'אין חיבור לשרת',
-  }[status]
+  const [summary, setSummary] = useState<ValidationSummary | null>(null)
 
   return (
     <main>
       <h1>שיבוץ שיעורי נהיגה</h1>
-      <p role="status">{label}</p>
+      {summary === null ? (
+        <UploadScreen onUploaded={setSummary} />
+      ) : (
+        <p role="status">
+          הקובץ נותח: {summary.student_count} תלמידים, {summary.window_count} חלונות זמינות,{' '}
+          {summary.issues.length} בעיות. (מסך הבדיקה מגיע בשלב הבא)
+        </p>
+      )}
     </main>
   )
 }
