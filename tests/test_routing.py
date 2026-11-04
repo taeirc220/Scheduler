@@ -8,7 +8,9 @@ from scheduler.geo_quality import normalize
 from scheduler.models import (
     LessonType,
     Location,
+    ParseResult,
     Place,
+    Request,
     Settings,
     Student,
     Window,
@@ -32,7 +34,7 @@ from scheduler.routing import (
     sync_week_coordinates,
     week_routing_from_resolutions,
 )
-from scheduler.solver import Candidate
+from scheduler.solver import Candidate, build_candidates, solve
 
 ADDRESS = "ביאליק 42, רמת גן"
 SCHOOL_TEXT = "תיכון בליך"
@@ -697,6 +699,40 @@ def test_resolve_week_resolves_only_referenced_places():
     assert place_texts == {}  # no SCHOOL/MALL window -- nothing to resolve there
 
 
+def test_resolve_week_resolves_home_for_a_student_with_only_school_windows():
+    """Home is also a drop-off (A1/A2): a STANDARD picked up at school ends at home, so a
+    student with no literal "home" window still needs their home resolved -- missed before
+    this was fixed (confirmed on real data: such a student's home was never geocoded at all,
+    not merely flagged)."""
+    provider = FakeProvider(
+        geocode_results=[_exact_result()], place_details_result=GeoResult(lat=32.0, lng=34.8),
+    )
+    student = _student_with_windows(school_text=SCHOOL_TEXT, windows=(SCHOOL_WINDOW,))
+    homes, _place_texts = resolve_week(provider, [student], {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY})
+    assert "S1" in homes
+
+
+def test_resolve_week_resolves_home_for_a_student_with_only_mall_windows():
+    """A DOUBLE picked up at the mall also ends at home (A1/A2)."""
+    provider = FakeProvider(
+        geocode_results=[_exact_result()], place_details_result=GeoResult(lat=32.0, lng=34.8),
+    )
+    student = _student_with_windows(windows=(MALL_WINDOW,))
+    homes, _place_texts = resolve_week(provider, [student], {MALL_ENTRY_KEY: MALL_ENTRY})
+    assert "S1" in homes
+
+
+def test_resolve_week_skips_a_student_with_no_windows_at_all():
+    class ExplodingProvider(FakeProvider):
+        def geocode(self, text):
+            raise AssertionError("a student with no windows can never have a schedulable "
+                                 "lesson -- their home should not be geocoded either")
+
+    student = _student_with_windows(windows=())
+    homes, _place_texts = resolve_week(ExplodingProvider(), [student], {})
+    assert homes == {}
+
+
 def test_resolve_week_dedupes_a_school_shared_by_two_students():
     class CountingProvider(FakeProvider):
         def __init__(self):
@@ -758,3 +794,60 @@ def test_sync_week_coordinates_rebuilds_coordinates_and_clears_drive_times():
 
     assert week.coordinates["home:S1"] == (32.07, 34.80)
     assert week.drive_times == {}
+
+
+# --- End-to-end: a school-only student needs a verified home too --------------------------
+
+
+class _FakeProviderWithMatrix(FakeProvider):
+    """FakeProvider plus a trivial matrix_rect(), for the two end-to-end tests below that
+    actually run build_travel_minutes (FakeProvider itself has no matrix_rect -- only
+    RecordingMatrixProvider does, which in turn has no geocode()/place_details())."""
+
+    def matrix_rect(self, origins, destinations):
+        durations = [[60.0 for _ in destinations] for _ in origins]
+        return MatrixResult(durations_s=durations, distances_m=None,
+                            snapped_m=[None] * len(origins), elapsed_s=0.0)
+
+
+def test_school_only_student_is_scheduled_school_to_home_once_home_is_verified():
+    provider = _FakeProviderWithMatrix(
+        geocode_results=[_exact_result()], place_details_result=GeoResult(lat=32.0, lng=34.8),
+    )
+    places = {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY}
+    student = _student_with_windows(school_text=SCHOOL_TEXT, windows=(SCHOOL_WINDOW,))
+    homes, place_texts = resolve_week(provider, [student], places)
+    week = week_routing_from_resolutions(homes, place_texts)
+    parsed = ParseResult(students=[student], issues=[])
+    settings = Settings(working_hours={0: (WorkingRange(0, 24 * 60),)})
+    requests = (Request("S1", LessonType.STANDARD),)
+
+    candidates = build_candidates(parsed, requests, settings, week.location_for)
+    travel_minutes = build_travel_minutes(provider, week, candidates)
+    result = solve(parsed, requests, settings, travel_minutes, week.location_for)
+
+    assert len(result.schedule.lessons) == 1
+    lesson = result.schedule.lessons[0]
+    assert (lesson.pickup.place, lesson.drop.place) == (Place.SCHOOL, Place.HOME)
+
+
+def test_school_only_student_is_unscheduled_when_home_fails_to_resolve():
+    provider = _FakeProviderWithMatrix(
+        geocode_results=[], place_details_result=GeoResult(lat=32.0, lng=34.8),
+    )  # geocode_results=[] -- home resolution fails (NO_RESULT), same as a bad address
+    places = {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY}
+    student = _student_with_windows(school_text=SCHOOL_TEXT, windows=(SCHOOL_WINDOW,))
+    homes, place_texts = resolve_week(provider, [student], places)
+    week = week_routing_from_resolutions(homes, place_texts)
+    parsed = ParseResult(students=[student], issues=[])
+    settings = Settings(working_hours={0: (WorkingRange(0, 24 * 60),)})
+    requests = (Request("S1", LessonType.STANDARD),)
+
+    candidates = build_candidates(parsed, requests, settings, week.location_for)
+    travel_minutes = build_travel_minutes(provider, week, candidates)
+    result = solve(parsed, requests, settings, travel_minutes, week.location_for)
+
+    assert len(result.schedule.lessons) == 0
+    assert [(u.student_id, u.reason) for u in result.unscheduled] == [
+        ("S1", "ADDRESS_MISSING_OR_FAILED"),
+    ]

@@ -364,15 +364,21 @@ def pin_is_in_service_area(lat: float, lng: float) -> bool:
 def resolve_week(
     provider: GeoProvider, students: list[Student], places: dict[str, PlaceEntry],
 ) -> tuple[dict[str, HomeResolution], dict[str, PlaceResolution]]:
-    """Resolves every home and every distinct school/mall text actually referenced by some
-    window, once each, right after upload (SPEC §8) -- not lazily during a solve. A school or
-    the mall shared by several students is only looked up once (keyed by normalized text), and
-    a place no window references at all is never looked up."""
+    """Resolves every home with any window at all, and every distinct school/mall text actually
+    referenced by some window, once each, right after upload (SPEC §8) -- not lazily during a
+    solve. A school or the mall shared by several students is only looked up once (keyed by
+    normalized text), and a school/mall no window references at all is never looked up.
+
+    Home is resolved whenever a student has *any* window, not only one tagged "home" (A1/A2):
+    it's also the drop-off for a STANDARD picked up at school and a DOUBLE picked up at the
+    mall, and the leg a chained student drives the previous one home on. A student with only
+    school/mall windows still needs a verified home or none of those lessons can be scheduled
+    -- confirmed missing (not geocoded at all) on real data before this was fixed."""
     homes: dict[str, HomeResolution] = {}
     place_texts: dict[str, PlaceResolution] = {}
     for student in students:
         referenced = {p for w in student.windows for p in w.places}
-        if Place.HOME in referenced and student.id not in homes:
+        if student.windows and student.id not in homes:
             homes[student.id] = geocode_home(provider, student)
         if Place.SCHOOL in referenced and student.school_text:
             key = normalize(student.school_text)
