@@ -117,7 +117,9 @@ def build_location_for(
     several students is only looked up once, not once per student."""
     week = WeekRouting()
     home_cache: dict[str, Location | None] = {}
-    named_cache: dict[tuple[str, Place], Location | None] = {}
+    # Keyed by place_id, not by the student's own text: several aliases (SPEC §5.2) can name
+    # the same real place, and must share one place_details call, not pay for one each.
+    named_cache: dict[str, Location | None] = {}
 
     def home(student: Student) -> Location | None:
         if student.id not in home_cache:
@@ -132,19 +134,21 @@ def build_location_for(
         return home_cache[student.id]
 
     def named(text: str | None, place: Place) -> Location | None:
-        cache_key = (normalize(text) if text else "", place)
-        if cache_key not in named_cache:
-            resolved = None
-            if text:
-                resolved = _resolve_named_place_with_coordinates(provider, places, text, place)
-                week.geocode_calls_used += 1
+        if not text:
+            return None
+        entry = places.get(normalize(text))
+        if entry is None:
+            return None  # not in the Places list at all -- nothing to resolve or cache by id
+        if entry.place_id not in named_cache:
+            resolved = _resolve_named_place_with_coordinates(provider, places, text, place)
+            week.geocode_calls_used += 1
             if resolved:
                 location, coords = resolved
                 week.coordinates[location.key] = coords
-                named_cache[cache_key] = location
+                named_cache[entry.place_id] = location
             else:
-                named_cache[cache_key] = None
-        return named_cache[cache_key]
+                named_cache[entry.place_id] = None
+        return named_cache[entry.place_id]
 
     def location_for(student: Student, place: Place) -> Location | None:
         if place == Place.HOME:

@@ -235,6 +235,32 @@ def test_school_shared_by_two_students_with_the_same_text_is_resolved_once():
     assert provider.place_details_calls == [SCHOOL_ENTRY.place_id]
 
 
+def test_school_with_two_different_spellings_across_students_is_resolved_once():
+    """The cache must key by the resolved place_id, not by each student's own spelling (SPEC
+    §5.2 aliases) -- otherwise every new spelling pays for its own place_details call."""
+    import dataclasses
+
+    other_spelling = "תיכון בליך, רמת גן"
+    entry_with_two_aliases = dataclasses.replace(
+        SCHOOL_ENTRY, aliases=(SCHOOL_TEXT, other_spelling),
+    )
+    provider = RecordingProvider(
+        place_details_by_id={SCHOOL_ENTRY.place_id: GeoResult(lat=32.0558, lng=34.8175)},
+    )
+    places = {
+        SCHOOL_ENTRY_KEY: entry_with_two_aliases,
+        normalize(other_spelling): entry_with_two_aliases,
+    }
+    week = build_location_for(provider, [], places)
+    student1 = Student(id="S1", name="A", row=2, windows=(), school_text=SCHOOL_TEXT)
+    student2 = Student(id="S2", name="B", row=3, windows=(), school_text=other_spelling)
+
+    week.location_for(student1, Place.SCHOOL)
+    week.location_for(student2, Place.SCHOOL)
+
+    assert provider.place_details_calls == [SCHOOL_ENTRY.place_id]  # one call, not two
+
+
 def test_coordinates_are_populated_for_build_travel_minutes():
     provider = RecordingProvider(geocode_by_address={ADDRESS: [_exact_result()]})
     week = build_location_for(provider, [_student()], {})
