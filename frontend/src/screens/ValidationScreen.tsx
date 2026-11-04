@@ -8,22 +8,33 @@ import {
 } from '../api'
 import { geocodingErrorMessage } from '../geocodingErrorLabels'
 import { issueLabel } from '../issueLabels'
+import StudentName from '../StudentName'
 import LocationsRepair from './LocationsRepair'
 
 interface ValidationScreenProps {
   summary: ValidationSummary
+  studentNames: Record<string, string>
   onAcknowledged: (summary: ValidationSummary) => void
 }
 
-function IssueRow({ issue }: { issue: Issue }) {
+function IssueRow({ issue, studentNames }: { issue: Issue; studentNames: Record<string, string> }) {
   const parts = [issueLabel(issue.code)]
   if (issue.row !== null) parts.push(`שורה ${issue.row}`)
-  if (issue.student_id !== null) parts.push(`מזהה ${issue.student_id}`)
   if (issue.detail) parts.push(issue.detail)
-  return <li>{parts.join(' · ')}</li>
+  return (
+    <li>
+      {parts.join(' · ')}
+      {issue.student_id !== null && (
+        <>
+          {' · '}
+          <StudentName id={issue.student_id} names={studentNames} />
+        </>
+      )}
+    </li>
+  )
 }
 
-function ValidationScreen({ summary, onAcknowledged }: ValidationScreenProps) {
+function ValidationScreen({ summary, studentNames, onAcknowledged }: ValidationScreenProps) {
   const [acknowledging, setAcknowledging] = useState(false)
   const [errorMessage, setErrorMessage] = useState('')
   // SPEC §8: if geocoding couldn't run at all (no key, quota, network -- the provider itself
@@ -74,7 +85,7 @@ function ValidationScreen({ summary, onAcknowledged }: ValidationScreenProps) {
           <h3>שגיאות ({errors.length})</h3>
           <ul>
             {errors.map((issue, index) => (
-              <IssueRow key={index} issue={issue} />
+              <IssueRow key={index} issue={issue} studentNames={studentNames} />
             ))}
           </ul>
         </div>
@@ -85,13 +96,13 @@ function ValidationScreen({ summary, onAcknowledged }: ValidationScreenProps) {
           <h3>אזהרות ({warnings.length})</h3>
           <ul>
             {warnings.map((issue, index) => (
-              <IssueRow key={index} issue={issue} />
+              <IssueRow key={index} issue={issue} studentNames={studentNames} />
             ))}
           </ul>
         </div>
       )}
 
-      <LocationsRepair onStatus={handleLocationsStatus} />
+      <LocationsRepair onStatus={handleLocationsStatus} studentNames={studentNames} />
 
       {geocodingError && (
         <div role="alert">

@@ -164,3 +164,85 @@ export function mapPlaceAlias(
     body: JSON.stringify({ text, place_id: placeId }),
   }).then(asJsonOrError<LocationsStatus>)
 }
+
+// --- Requests (SPEC §2 step 3, §6.3) ---------------------------------------------------------
+
+export interface RequestWindow {
+  index: number
+  day: number
+  start: number
+  end: number
+  places: string[]
+  enabled: boolean
+}
+
+export interface StudentRequest {
+  id: string
+  name: string
+  special_requests: string | null
+  lesson_types: string[]
+  windows: RequestWindow[]
+}
+
+export interface RequestsList {
+  students: StudentRequest[]
+}
+
+export function getRequests(): Promise<ApiResult<RequestsList>> {
+  return fetch('/api/requests').then(asJson<ApiResult<RequestsList>>)
+}
+
+export function setRequests(
+  studentId: string,
+  lessonTypes: string[],
+): Promise<ApiResult<StudentRequest>> {
+  return fetch(`/api/requests/${studentId}`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ lesson_types: lessonTypes }),
+  }).then(asJsonOrError<StudentRequest>)
+}
+
+export function toggleWindow(
+  studentId: string,
+  index: number,
+  enabled: boolean,
+): Promise<ApiResult<StudentRequest>> {
+  return fetch(`/api/requests/${studentId}/windows/${index}/toggle`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ enabled }),
+  }).then(asJsonOrError<StudentRequest>)
+}
+
+// --- Working hours (SPEC §2 step 4, §5.1) ----------------------------------------------------
+
+export interface WorkingHoursRange {
+  start: number
+  end: number
+}
+
+export interface WorkingHoursSummary {
+  working_hours: Record<string, WorkingHoursRange[]>
+  confirmed: boolean
+}
+
+export function getWorkingHours(): Promise<WorkingHoursSummary> {
+  return fetch('/api/working-hours').then(asJson<WorkingHoursSummary>)
+}
+
+export function setWorkingHours(
+  workingHours: Record<number, WorkingHoursRange[]>,
+): Promise<ApiResult<WorkingHoursSummary>> {
+  return fetch('/api/working-hours', {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ working_hours: workingHours }),
+  }).then(asJsonOrError<WorkingHoursSummary>)
+}
+
+export function confirmWorkingHours(): Promise<WorkingHoursSummary> {
+  return fetch('/api/working-hours/confirm', { method: 'POST' }).then(
+    asJson<WorkingHoursSummary>,
+  )
+}

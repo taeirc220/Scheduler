@@ -13,6 +13,7 @@ import {
   type PlaceStatus,
   type StudentLocationStatus,
 } from '../api'
+import StudentName from '../StudentName'
 
 // A home at one of these statuses is schedulable (SPEC H5) and needs no repair UI.
 const HOME_OK_STATUSES: HomeStatus['status'][] = ['verified', 'pinned', 'overridden']
@@ -133,9 +134,10 @@ function PlaceRepair({ place, onUpdated }: RepairProps & { place: PlaceStatus })
 
 interface LocationsRepairProps {
   onStatus?: (status: LocationsStatus) => void
+  studentNames: Record<string, string>
 }
 
-function LocationsRepair({ onStatus }: LocationsRepairProps) {
+function LocationsRepair({ onStatus, studentNames }: LocationsRepairProps) {
   const [status, setStatus] = useState<LocationsStatus | null>(null)
   const [loadError, setLoadError] = useState('')
 
@@ -184,7 +186,9 @@ function LocationsRepair({ onStatus }: LocationsRepairProps) {
       <h3>כתובות ומקומות שדורשים בדיקה ({problems.length})</h3>
       {problems.map((student) => (
         <div key={student.student_id}>
-          <h4>תלמיד {student.student_id}</h4>
+          <h4>
+            <StudentName id={student.student_id} names={studentNames} />
+          </h4>
           {needsHomeRepair(student.home) && (
             <HomeRepair
               studentId={student.student_id}

@@ -1,28 +1,74 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { getRequests, isError, type RequestsList, type StudentRequest, type ValidationSummary } from './api'
+import RequestsScreen from './screens/RequestsScreen'
 import UploadScreen from './screens/UploadScreen'
 import ValidationScreen from './screens/ValidationScreen'
-import type { ValidationSummary } from './api'
+import WorkingHoursScreen from './screens/WorkingHoursScreen'
+
+type Step = 'validation' | 'requests' | 'working-hours' | 'done'
 
 function App() {
   const [summary, setSummary] = useState<ValidationSummary | null>(null)
-  const [acknowledged, setAcknowledged] = useState(false)
+  const [step, setStep] = useState<Step>('validation')
+  const [requests, setRequests] = useState<RequestsList | null>(null)
+
+  // Fetched right after upload (not gated on acknowledging the validation list, SPEC §2 step 2
+  // vs step 3 -- this is just a display lookup, not entering the requests screen) so student
+  // names are available to show instead of IDs everywhere, including the validation screen.
+  useEffect(() => {
+    if (summary === null) return
+    void getRequests().then((result) => {
+      if (!isError(result)) setRequests(result)
+    })
+  }, [summary])
+
+  const studentNames: Record<string, string> = Object.fromEntries(
+    (requests?.students ?? []).map((s) => [s.id, s.name]),
+  )
+
+  function handleRequestChange(updated: StudentRequest) {
+    setRequests((current) => {
+      if (current === null) return current
+      return {
+        students: current.students.map((s) => (s.id === updated.id ? updated : s)),
+      }
+    })
+  }
 
   return (
     <main>
       <h1>שיבוץ שיעורי נהיגה</h1>
-      {summary === null && <UploadScreen onUploaded={setSummary} />}
-      {summary !== null && !acknowledged && (
-        <ValidationScreen
-          summary={summary}
-          onAcknowledged={(updated) => {
-            setSummary(updated)
-            setAcknowledged(true)
+      {summary === null && (
+        <UploadScreen
+          onUploaded={(uploaded) => {
+            setSummary(uploaded)
+            setStep('validation')
           }}
         />
       )}
-      {summary !== null && acknowledged && (
+      {summary !== null && step === 'validation' && (
+        <ValidationScreen
+          summary={summary}
+          studentNames={studentNames}
+          onAcknowledged={(updated) => {
+            setSummary(updated)
+            setStep('requests')
+          }}
+        />
+      )}
+      {summary !== null && step === 'requests' && requests !== null && (
+        <RequestsScreen
+          requests={requests}
+          onChange={handleRequestChange}
+          onContinue={() => setStep('working-hours')}
+        />
+      )}
+      {summary !== null && step === 'working-hours' && (
+        <WorkingHoursScreen onConfirmed={() => setStep('done')} />
+      )}
+      {summary !== null && step === 'done' && (
         <p role="status">
-          הרשימה אושרה עבור {summary.student_count} תלמידים. (מסך הבקשות מגיע בשלב הבא)
+          ההגדרות אושרו עבור {summary.student_count} תלמידים. (מסך השיבוץ מגיע בשלב הבא)
         </p>
       )}
     </main>
