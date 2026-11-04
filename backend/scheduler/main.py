@@ -34,7 +34,11 @@ from scheduler.routing import (
     WeekRouting,
     build_location_for,
     build_travel_minutes,
+    geocode_home,
+    geocode_place_text,
+    pin_is_in_service_area,
     resolve_week,
+    sync_week_coordinates,
     week_routing_from_resolutions,
 )
 from scheduler.rules import validate
@@ -518,6 +522,120 @@ def create_place(body: CreatePlace) -> dict:
         raise HTTPException(status_code=409, detail="PLACE_ALREADY_EXISTS") from None
     save_places(PLACES_FILE, session.places)
     return get_places()
+
+
+# --- Location repair (SPEC §8, H5) -------------------------------------------------------------
+
+
+def _resync_week_routing() -> None:
+    if session.week_routing is not None:
+        sync_week_coordinates(
+            session.week_routing, session.home_resolutions, session.place_resolutions,
+        )
+
+
+def _home_resolution_or_404(student_id: str) -> HomeResolution:
+    _find_student(student_id)  # 404s if the student itself is unknown
+    resolution = session.home_resolutions.get(student_id)
+    if resolution is None:
+        raise HTTPException(status_code=404, detail="HOME_NOT_RESOLVED")
+    return resolution
+
+
+class EditHomeAddress(BaseModel):
+    address: str
+
+
+@app.post("/api/validation/locations/{student_id}/home/edit")
+def edit_home_address(student_id: str, body: EditHomeAddress) -> dict:
+    """SPEC §8: edit the address text and retry. A fresh geocode attempt replaces the old
+    HomeResolution outright -- an edit is a new lookup, not a correction of the old result."""
+    student = _find_student(student_id)
+    try:
+        provider = make_provider()
+    except GeoError as exc:
+        raise HTTPException(status_code=502, detail=exc.category) from None
+    session.home_resolutions[student_id] = geocode_home(provider, student, address=body.address)
+    _resync_week_routing()
+    return validation_locations()
+
+
+class SelectCandidate(BaseModel):
+    candidate_index: int
+
+
+@app.post("/api/validation/locations/{student_id}/home/select")
+def select_home_candidate(student_id: str, body: SelectCandidate) -> dict:
+    """SPEC §8: pick one of the (up to 3) candidates already shown for this flagged/failed
+    home -- counts as verified, same as fixing the address outright."""
+    resolution = _home_resolution_or_404(student_id)
+    if not 0 <= body.candidate_index < len(resolution.candidates):
+        raise HTTPException(status_code=404, detail="CANDIDATE_NOT_FOUND")
+    resolution.selected_index = body.candidate_index
+    _resync_week_routing()
+    return validation_locations()
+
+
+class SetHomePin(BaseModel):
+    lat: float
+    lng: float
+
+
+@app.post("/api/validation/locations/{student_id}/home/pin")
+def set_home_pin(student_id: str, body: SetHomePin) -> dict:
+    """SPEC §8/§9: a manual pin must pass the same service-area sanity check as a geocoded
+    result before it counts as verified."""
+    resolution = _home_resolution_or_404(student_id)
+    if not pin_is_in_service_area(body.lat, body.lng):
+        raise HTTPException(status_code=422, detail="PIN_OUTSIDE_SERVICE_AREA")
+    resolution.pin = (body.lat, body.lng)
+    _resync_week_routing()
+    return validation_locations()
+
+
+class SetHomeOverride(BaseModel):
+    overridden: bool
+
+
+@app.post("/api/validation/locations/{student_id}/home/override")
+def override_home(student_id: str, body: SetHomeOverride) -> dict:
+    """SPEC §8/H5: an explicit override -- this home is used for scheduling despite staying
+    flagged, distinct from just acknowledging the validation list (which never makes a flagged
+    location schedulable on its own)."""
+    resolution = _home_resolution_or_404(student_id)
+    resolution.overridden = body.overridden
+    _resync_week_routing()
+    return validation_locations()
+
+
+class MapPlaceAlias(BaseModel):
+    text: str
+    place_id: str
+
+
+@app.post("/api/validation/locations/place/alias")
+def map_place_to_alias(body: MapPlaceAlias) -> dict:
+    """SPEC §5.2/§8: an unresolved school/mall text, matched to an existing place -- adds the
+    alias (so it resolves for every student who typed it, this week and in future ones, SPEC
+    §5.2) and re-resolves this week's PlaceResolution for it right away."""
+    key = normalize(body.text)
+    existing = session.place_resolutions.get(key)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="PLACE_TEXT_NOT_FOUND")
+    try:
+        session.places = add_place_alias_to(session.places, body.place_id, body.text)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="PLACE_NOT_FOUND") from None
+    save_places(PLACES_FILE, session.places)
+    try:
+        provider = make_provider()
+    except GeoError as exc:
+        raise HTTPException(status_code=502, detail=exc.category) from None
+    session.place_resolutions[key] = geocode_place_text(
+        provider, session.places, body.text, existing.kind,
+    )
+    _resync_week_routing()
+    return validation_locations()
 
 
 # --- Review edits (SPEC §8) -------------------------------------------------------------------

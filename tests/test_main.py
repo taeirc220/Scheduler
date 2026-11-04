@@ -23,7 +23,12 @@ from scheduler.models import (
     WorkingRange,
 )
 from scheduler.places import PlaceEntry
-from scheduler.routing import MALL_DISPLAY_NAME
+from scheduler.routing import (
+    MALL_DISPLAY_NAME,
+    HomeResolution,
+    PlaceResolution,
+    week_routing_from_resolutions,
+)
 from scheduler.session import session
 
 client = TestClient(app)
@@ -970,3 +975,174 @@ def test_solve_after_upload_reuses_the_eagerly_built_week_routing(monkeypatch):
     _wait_for_solve()
 
     assert calls["geocode"] == geocode_calls_at_upload  # nothing new geocoded for the solve
+
+
+# --- Location repair endpoints (SPEC §8, H5) ------------------------------------------------
+
+
+def _set_session_with_home(outcome="FLAGGED", candidates=()):
+    session.reset()
+    session.places = {}
+    student = Student(
+        id="S1", name="A", row=2,
+        windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+        home_address="some address",
+    )
+    session.parsed = ParseResult(students=[student], issues=[])
+    resolution = HomeResolution(student_id="S1", outcome=outcome, candidates=candidates)
+    session.home_resolutions = {"S1": resolution}
+    session.week_routing = week_routing_from_resolutions(session.home_resolutions, {})
+    return resolution
+
+
+def test_edit_home_address_replaces_the_resolution(monkeypatch):
+    _set_session_with_home(outcome="NO_RESULT")
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+
+    response = client.post(
+        "/api/validation/locations/S1/home/edit", json={"address": "a better address"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["students"][0]["home"]["status"] == "verified"
+
+
+def test_edit_home_address_unknown_student_is_404(monkeypatch):
+    _set_session_with_home()
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    response = client.post(
+        "/api/validation/locations/NOPE/home/edit", json={"address": "x"},
+    )
+    assert response.status_code == 404
+
+
+def test_select_home_candidate_verifies_it():
+    candidates = (
+        GeoResult(lat=1.0, lng=1.0), GeoResult(lat=2.0, lng=2.0), GeoResult(lat=3.0, lng=3.0),
+    )
+    _set_session_with_home(outcome="FLAGGED", candidates=candidates)
+
+    response = client.post(
+        "/api/validation/locations/S1/home/select", json={"candidate_index": 1},
+    )
+
+    assert response.status_code == 200
+    home = response.json()["students"][0]["home"]
+    assert (home["status"], home["selected_index"]) == ("verified", 1)
+
+
+def test_select_home_candidate_out_of_range_is_404():
+    _set_session_with_home(outcome="FLAGGED", candidates=(GeoResult(lat=1.0, lng=1.0),))
+    response = client.post(
+        "/api/validation/locations/S1/home/select", json={"candidate_index": 5},
+    )
+    assert response.status_code == 404
+
+
+def test_set_home_pin_inside_the_service_area_verifies_it():
+    _set_session_with_home(outcome="NO_RESULT")
+
+    response = client.post(
+        "/api/validation/locations/S1/home/pin", json={"lat": 32.07, "lng": 34.80},
+    )
+
+    assert response.status_code == 200
+    home = response.json()["students"][0]["home"]
+    assert (home["status"], home["pin"]) == ("pinned", [32.07, 34.80])
+
+
+def test_set_home_pin_outside_the_service_area_is_422():
+    _set_session_with_home(outcome="NO_RESULT")
+
+    response = client.post(
+        "/api/validation/locations/S1/home/pin", json={"lat": 31.5, "lng": 34.80},
+    )
+
+    assert response.status_code == 422
+    assert client.get("/api/validation/locations").json()["students"][0]["home"]["pin"] is None
+
+
+def test_override_home_verifies_it_then_can_be_unset():
+    _set_session_with_home(outcome="NO_RESULT")
+
+    on = client.post(
+        "/api/validation/locations/S1/home/override", json={"overridden": True},
+    )
+    assert on.json()["students"][0]["home"]["status"] == "overridden"
+
+    off = client.post(
+        "/api/validation/locations/S1/home/override", json={"overridden": False},
+    )
+    assert off.json()["students"][0]["home"]["status"] == "failed"
+
+
+def test_home_repair_on_a_student_with_no_resolution_yet_is_404():
+    _set_session_with_home()
+    session.home_resolutions = {}  # e.g. the student has no HOME window at all
+    response = client.post(
+        "/api/validation/locations/S1/home/override", json={"overridden": True},
+    )
+    assert response.status_code == 404
+
+
+def test_repair_resyncs_week_routing_coordinates():
+    _set_session_with_home(outcome="NO_RESULT")
+    client.post("/api/validation/locations/S1/home/pin", json={"lat": 32.07, "lng": 34.80})
+    assert session.week_routing.coordinates["home:S1"] == (32.07, 34.80)
+
+
+SCHOOL_PLACE_ID = "ChIJ_existing_school"
+
+
+def _set_session_with_unresolved_school(text="בית ספר לא ידוע"):
+    session.reset()
+    existing = PlaceEntry(
+        place_id=SCHOOL_PLACE_ID, address="כתובת קיימת", aliases=("שם קיים",),
+    )
+    session.places = {normalize("שם קיים"): existing}
+    student = Student(
+        id="S1", name="A", row=2,
+        windows=(Window(day=0, start=480, end=600, places=(Place.SCHOOL,)),),
+        school_text=text,
+    )
+    session.parsed = ParseResult(students=[student], issues=[])
+    resolution = PlaceResolution(text=text, kind=Place.SCHOOL)
+    key = normalize(text)
+    session.place_resolutions = {key: resolution}
+    session.week_routing = week_routing_from_resolutions({}, session.place_resolutions)
+    return key
+
+
+def test_map_place_to_alias_resolves_an_unresolved_school(monkeypatch):
+    key = _set_session_with_unresolved_school()
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+
+    response = client.post(
+        "/api/validation/locations/place/alias",
+        json={"text": "בית ספר לא ידוע", "place_id": SCHOOL_PLACE_ID},
+    )
+
+    assert response.status_code == 200
+    places = response.json()["students"][0]["places"]
+    assert places[0]["status"] == "verified"
+    assert session.place_resolutions[key].place_id == SCHOOL_PLACE_ID
+
+
+def test_map_place_to_alias_unknown_text_is_404():
+    _set_session_with_unresolved_school()
+    response = client.post(
+        "/api/validation/locations/place/alias",
+        json={"text": "טקסט שלא קיים בכלל", "place_id": SCHOOL_PLACE_ID},
+    )
+    assert response.status_code == 404
+
+
+def test_map_place_to_alias_unknown_place_id_is_404(monkeypatch):
+    _set_session_with_unresolved_school()
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    response = client.post(
+        "/api/validation/locations/place/alias",
+        json={"text": "בית ספר לא ידוע", "place_id": "no-such-place"},
+    )
+    assert response.status_code == 404
