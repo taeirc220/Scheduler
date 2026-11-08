@@ -18,6 +18,7 @@ from scheduler.models import (
     Place,
     Schedule,
     Settings,
+    Severity,
     Unscheduled,
     WorkingRange,
     drop_place_for,
@@ -739,12 +740,14 @@ def _clear_stale_chain_flags(lessons: tuple[Lesson, ...]) -> tuple[Lesson, ...]:
 
 def _apply_edit(lessons: tuple[Lesson, ...]) -> list[Issue]:
     """Validates the proposed schedule and only applies it if every hard rule still passes;
-    the session (and so GET /api/review) is left exactly as it was otherwise."""
+    the session (and so GET /api/review) is left exactly as it was otherwise. A warning (e.g.
+    H2_CHAIN_LEG_OVER_TARGET -- legal, just over the soft target) never blocks an edit, same as
+    it never blocks a solve; only an error does."""
     lessons = _clear_stale_chain_flags(lessons)
-    issues = _validate_edit(Schedule(lessons))
-    if not issues:
+    errors = [i for i in _validate_edit(Schedule(lessons)) if i.severity == Severity.ERROR]
+    if not errors:
         session.solve_result = replace(session.solve_result, schedule=Schedule(lessons))
-    return issues
+    return errors
 
 
 def _reject_if_invalid(issues: list[Issue]) -> None:

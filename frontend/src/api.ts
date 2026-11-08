@@ -261,3 +261,148 @@ export function confirmWorkingHours(): Promise<ApiResult<WorkingHoursSummary>> {
     asJsonOrError<WorkingHoursSummary>,
   )
 }
+
+// --- Solve (SPEC §2 step 5, §12 M4 scope note) -----------------------------------------------
+
+export interface SolveResultSummary {
+  status: string
+  objective_gap: number
+  tiers_completed: number
+  deterministic_time_used: number
+  possibly_nonreproducible: boolean
+  scheduled_count: number
+  unscheduled_count: number
+}
+
+export interface SolveStatus {
+  status: string // idle | running | done | error | timeout
+  elapsed_seconds: number | null
+  ceiling_seconds: number
+  result?: SolveResultSummary
+  error?: string
+}
+
+export function startSolve(): Promise<ApiResult<SolveStatus>> {
+  return fetch('/api/solve', { method: 'POST' }).then(asJsonOrError<SolveStatus>)
+}
+
+export function getSolveStatus(): Promise<SolveStatus> {
+  return fetch('/api/solve/status').then(asJson<SolveStatus>)
+}
+
+// --- Review (SPEC §2 step 6, §8) --------------------------------------------------------------
+
+export interface ReviewLesson {
+  student_id: string
+  day: number
+  start: number
+  end: number
+  lesson_type: string
+  pickup: string
+  drop: string
+  chained: boolean
+  locked: boolean
+}
+
+export interface UnscheduledItem {
+  student_id: string
+  reason: string
+  detail: string
+}
+
+export interface ReviewData extends SolveResultSummary {
+  partial: boolean
+  lessons: ReviewLesson[]
+  unscheduled: UnscheduledItem[]
+}
+
+// A review edit's 422 body carries `detail` as a list of Issues (rules.validate()'s own
+// output), not a plain string -- asJsonOrError only handles the string case, so edits need
+// their own parsing to surface which rule actually failed, not just "Unprocessable Entity".
+async function asEditResult<T>(response: Response): Promise<ApiResult<T>> {
+  if (!response.ok) {
+    let message = response.statusText
+    try {
+      const body: unknown = await response.json()
+      const value = (body as { detail?: unknown } | null)?.detail
+      if (typeof value === 'string') {
+        message = value
+      } else if (Array.isArray(value)) {
+        message = (value as Issue[]).map((issue) => issue.detail || issue.code).join('; ')
+      }
+    } catch {
+      // keep statusText
+    }
+    return { error: message }
+  }
+  return response.json() as Promise<T>
+}
+
+export function getReview(): Promise<ApiResult<ReviewData>> {
+  return fetch('/api/review').then(asJsonOrError<ReviewData>)
+}
+
+export function lockLesson(index: number, locked: boolean): Promise<ApiResult<ReviewData>> {
+  return fetch(`/api/review/lessons/${index}/lock`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ locked }),
+  }).then(asEditResult<ReviewData>)
+}
+
+export function moveLesson(
+  index: number,
+  day: number,
+  start: number,
+): Promise<ApiResult<ReviewData>> {
+  return fetch(`/api/review/lessons/${index}/move`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ day, start }),
+  }).then(asEditResult<ReviewData>)
+}
+
+export function deleteLesson(index: number): Promise<ApiResult<ReviewData>> {
+  return fetch(`/api/review/lessons/${index}`, { method: 'DELETE' }).then(
+    asEditResult<ReviewData>,
+  )
+}
+
+export function resolvePartial(): Promise<ApiResult<SolveStatus>> {
+  return fetch('/api/review/resolve', { method: 'POST' }).then(asJsonOrError<SolveStatus>)
+}
+
+export interface AddLessonBody {
+  student_id: string
+  lesson_type: string
+  day: number
+  start: number
+  pickup: string
+}
+
+export function addLesson(body: AddLessonBody): Promise<ApiResult<ReviewData>> {
+  return fetch('/api/review/add', {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(body),
+  }).then(asEditResult<ReviewData>)
+}
+
+export function changeLessonType(
+  index: number,
+  lessonType: string,
+): Promise<ApiResult<ReviewData>> {
+  return fetch(`/api/review/lessons/${index}/type`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ lesson_type: lessonType }),
+  }).then(asEditResult<ReviewData>)
+}
+
+export function swapLessons(index: number, otherIndex: number): Promise<ApiResult<ReviewData>> {
+  return fetch(`/api/review/lessons/${index}/swap`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ other_index: otherIndex }),
+  }).then(asEditResult<ReviewData>)
+}

@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import { getRequests, isError, type RequestsList, type StudentRequest, type ValidationSummary } from './api'
 import RequestsScreen from './screens/RequestsScreen'
+import ReviewScreen from './screens/ReviewScreen'
+import SolveScreen from './screens/SolveScreen'
 import UploadScreen from './screens/UploadScreen'
 import ValidationScreen from './screens/ValidationScreen'
 import WorkingHoursScreen from './screens/WorkingHoursScreen'
 
-type Step = 'validation' | 'requests' | 'working-hours' | 'done'
+type Step = 'validation' | 'requests' | 'working-hours' | 'solve' | 'review'
 
 function App() {
   const [summary, setSummary] = useState<ValidationSummary | null>(null)
@@ -78,13 +80,12 @@ function App() {
         />
       )}
       {summary !== null && step === 'working-hours' && (
-        <WorkingHoursScreen onConfirmed={() => setStep('done')} />
+        <WorkingHoursScreen onConfirmed={() => setStep('solve')} />
       )}
-      {summary !== null && step === 'done' && (
-        <p role="status">
-          ההגדרות אושרו עבור {summary.student_count} תלמידים. (מסך השיבוץ מגיע בשלב הבא)
-        </p>
+      {summary !== null && step === 'solve' && (
+        <SolveScreen onDone={() => setStep('review')} />
       )}
+      {summary !== null && step === 'review' && <ReviewScreen studentNames={studentNames} />}
     </main>
   )
 }

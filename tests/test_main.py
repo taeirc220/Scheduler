@@ -587,6 +587,35 @@ def test_lock_sets_the_flag_and_is_reflected_in_review(monkeypatch):
     assert client.get("/api/review").json()["lessons"][0]["locked"] is True
 
 
+class _FakeProviderWithWarningLeg(_FakeProvider):
+    """A 9-minute transfer everywhere: over transfer_target_minutes (7, a warning) but still
+    under transfer_max_minutes (10, legal) -- for the regression test below."""
+
+    def matrix_rect(self, origins, destinations):
+        durations = [[9 * 60.0 for _ in destinations] for _ in origins]
+        return MatrixResult(durations_s=durations, distances_m=None,
+                            snapped_m=[None] * len(origins), elapsed_s=0.0)
+
+
+def test_an_edit_is_not_blocked_by_a_pre_existing_warning_elsewhere(monkeypatch):
+    """A schedule that already has a legal H2_CHAIN_LEG_OVER_TARGET warning (soft -- the
+    solver's own objective just prefers to minimise it, SPEC §6.2) must not block an unrelated
+    edit: only an error should (found while testing the Review screen against real-shaped
+    data, where this warning is common)."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderWithWarningLeg())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    client.post("/api/solve")
+    _wait_for_solve()
+    lessons = client.get("/api/review").json()["lessons"]
+    assert any(lesson["chained"] for lesson in lessons)  # confirms the warning scenario applies
+
+    response = client.post("/api/review/lessons/0/lock", json={"locked": True})
+
+    assert response.status_code == 200
+    assert response.json()["lessons"][0]["locked"] is True
+
+
 def test_lock_unknown_index_is_404(monkeypatch):
     _solve_two_students(monkeypatch)
     response = client.post("/api/review/lessons/999/lock", json={"locked": True})
