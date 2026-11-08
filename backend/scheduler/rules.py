@@ -82,16 +82,14 @@ def _check_window_fit(lesson: Lesson, student: Student, settings: Settings) -> I
     return None
 
 
-def _check_requests(
-    schedule: Schedule, requested_counts: dict[str, int] | None,
-) -> list[Issue]:
-    """H3 Per student: at most one lesson per day, and no more than requested (SPEC §6.1)."""
+def _check_requests(schedule: Schedule) -> list[Issue]:
+    """H3 Per student: at most one lesson per day (SPEC §6.1). The solver decides how many
+    lessons a student gets (up to one per distinct available day, SPEC §6.3) -- there is no
+    separate "no more than requested" cap any more."""
     issues: list[Issue] = []
     by_student_day: dict[tuple[str, int], int] = defaultdict(int)
-    by_student: dict[str, int] = defaultdict(int)
     for lesson in schedule.lessons:
         by_student_day[(lesson.student_id, lesson.day)] += 1
-        by_student[lesson.student_id] += 1
 
     for (student_id, day), count in by_student_day.items():
         if count > 1:
@@ -99,15 +97,6 @@ def _check_requests(
                 Severity.ERROR, "H3_DOUBLE_BOOKED", student_id=student_id,
                 detail=f"{count} lessons on day {day}, at most 1 allowed",
             ))
-
-    if requested_counts is not None:
-        for student_id, count in by_student.items():
-            requested = requested_counts.get(student_id, 0)
-            if count > requested:
-                issues.append(Issue(
-                    Severity.ERROR, "H3_OVER_REQUESTED", student_id=student_id,
-                    detail=f"{count} scheduled, {requested} requested",
-                ))
     return issues
 
 
@@ -287,7 +276,6 @@ def validate(
     parsed: ParseResult,
     settings: Settings,
     travel_minutes: TravelMinutes | None = None,
-    requested_counts: dict[str, int] | None = None,
     locked_lessons: tuple[Lesson, ...] | None = None,
 ) -> list[Issue]:
     """Check every hard constraint (SPEC §6.1). Returns one `Issue` per violation; an empty list
@@ -316,7 +304,7 @@ def validate(
     if travel_minutes is not None:
         issues.extend(_check_transfers(schedule, settings, travel_minutes))
         issues.extend(_check_chain_legs(schedule, settings, travel_minutes))
-    issues.extend(_check_requests(schedule, requested_counts))
+    issues.extend(_check_requests(schedule))
     issues.extend(_check_locked_lessons(schedule, locked_lessons))
     issues.extend(_check_verified_locations(schedule))
     issues.extend(_check_working_hours(schedule, settings))

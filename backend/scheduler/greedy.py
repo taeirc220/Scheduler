@@ -7,20 +7,24 @@ re-validate when something changes, because nothing already placed ever moves), 
 being worse than an optimiser that can plan a whole day's order at once.
 """
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 from scheduler.models import (
     Lesson,
-    LessonType,
     ParseResult,
-    Request,
     Schedule,
     Settings,
     SolveResult,
     Unscheduled,
 )
 from scheduler.rules import TravelMinutes, drive_minutes
-from scheduler.solver import Candidate, LocationFor, build_candidates
+from scheduler.solver import (
+    Candidate,
+    LessonType,
+    LocationFor,
+    _unscheduled_reason_for_student,
+    build_candidates,
+)
 
 
 def _grid_aligned(value: int, time_step_minutes: int) -> bool:
@@ -87,56 +91,44 @@ def _try_append(
 
 def greedy_solve(
     parsed: ParseResult,
-    requests: tuple[Request, ...],
     settings: Settings,
     travel_minutes: TravelMinutes,
     location_for: LocationFor,
     locked_lessons: tuple[Lesson, ...] = (),
 ) -> SolveResult:
-    """A deterministic, append-only greedy schedule. Processes each student's requests in a
-    fixed pass order (SPEC §6.2's first-lesson-before-extra-lesson priority, approximated: pass
-    0 is every student's 1st request, pass 1 their 2nd, ...), students in `student_id` order
-    within a pass. Candidates are tried in (day, earliest_start) order; the first that fits
-    wins."""
+    """A deterministic, append-only greedy schedule, STANDARD-only (SPEC §6.3: the solver
+    decides count and type now; this baseline doesn't attempt the DOUBLE-upgrade stage, since
+    it only needs to be a baseline CP-SAT beats, not a faithful comparison of that stage).
+    Each student may get up to one lesson per distinct available day. Processes one day-rank
+    per pass (pass 0 is every student's 1st lesson, pass 1 their 2nd, ...), students in
+    `student_id` order within a pass. Candidates are tried in (day, earliest_start) order; the
+    first that fits wins."""
     day_lessons: dict[int, list[Lesson]] = defaultdict(list)
     scheduled_days: dict[str, set[int]] = defaultdict(set)
-    locked_used: Counter[tuple[str, LessonType]] = Counter()
     lessons: list[Lesson] = list(locked_lessons)
 
     for locked in locked_lessons:
         day_lessons[locked.day].append(locked)
         day_lessons[locked.day].sort(key=lambda lesson: lesson.start)
         scheduled_days[locked.student_id].add(locked.day)
-        locked_used[(locked.student_id, locked.lesson_type)] += 1
 
-    # Remaining requests per student, in their given order, minus what locked lessons already
-    # cover (a locked lesson of a given type consumes one of that student's requests of it).
-    remaining: dict[str, list[Request]] = defaultdict(list)
-    for request in requests:
-        key = (request.student_id, request.lesson_type)
-        if locked_used[key] > 0:
-            locked_used[key] -= 1
-            continue
-        remaining[request.student_id].append(request)
-
-    student_ids = sorted(remaining)
-    max_rank = max((len(remaining[s]) for s in student_ids), default=0)
-
-    candidates = build_candidates(parsed, requests, settings, location_for)
-    by_student_type: dict[tuple[str, LessonType], list[Candidate]] = defaultdict(list)
+    candidates = build_candidates(
+        parsed, settings, location_for, lesson_types=(LessonType.STANDARD,),
+    )
+    by_student: dict[str, list[Candidate]] = defaultdict(list)
     for candidate in candidates:
-        by_student_type[(candidate.student_id, candidate.lesson_type)].append(candidate)
-    for group in by_student_type.values():
+        by_student[candidate.student_id].append(candidate)
+    for group in by_student.values():
         group.sort(key=lambda c: (c.day, c.earliest_start))
 
-    unscheduled: list[Unscheduled] = []
+    student_ids = sorted(by_student)
+    max_rank = max((len({c.day for c in by_student[s]}) for s in student_ids), default=0)
+
     for rank in range(max_rank):
         for student_id in student_ids:
-            if rank >= len(remaining[student_id]):
-                continue
-            request = remaining[student_id][rank]
-            placed = False
-            for candidate in by_student_type.get((student_id, request.lesson_type), ()):
+            if len(scheduled_days[student_id]) != rank:
+                continue  # already at (or past) this rank from an earlier pass
+            for candidate in by_student[student_id]:
                 if candidate.day in scheduled_days[student_id]:
                     continue
                 lesson = _try_append(
@@ -147,10 +139,18 @@ def greedy_solve(
                 day_lessons[candidate.day].append(lesson)
                 scheduled_days[student_id].add(candidate.day)
                 lessons.append(lesson)
-                placed = True
                 break
-            if not placed:
-                unscheduled.append(Unscheduled(student_id, request.lesson_type, "NO_FREE_SLOT"))
+
+    scheduled_student_ids = {lesson.student_id for lesson in lessons}
+    node_student_ids = {candidate.student_id for candidate in candidates}
+    unscheduled: list[Unscheduled] = []
+    for student in sorted(parsed.students, key=lambda s: s.id):
+        if student.id in scheduled_student_ids:
+            continue
+        reason, detail = _unscheduled_reason_for_student(
+            student, settings, location_for, student.id in node_student_ids,
+        )
+        unscheduled.append(Unscheduled(student.id, reason, detail))
 
     return SolveResult(
         schedule=Schedule(tuple(lessons)),

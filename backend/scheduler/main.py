@@ -2,7 +2,6 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Annotated
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, UploadFile
@@ -17,7 +16,6 @@ from scheduler.models import (
     LessonType,
     ParseResult,
     Place,
-    Request,
     Schedule,
     Settings,
     Unscheduled,
@@ -44,7 +42,7 @@ from scheduler.routing import (
     week_routing_from_resolutions,
 )
 from scheduler.rules import validate
-from scheduler.session import DEFAULT_REQUEST, PLACES_FILE, session
+from scheduler.session import PLACES_FILE, session
 from scheduler.solver import build_candidates
 from scheduler.solver import solve as solve_schedule
 
@@ -211,12 +209,10 @@ def _find_student(student_id: str):
 
 
 def _student_requests_dict(student) -> dict:
-    lesson_types = session.requests.get(student.id, DEFAULT_REQUEST)
     return {
         "id": student.id,
         "name": student.name,
         "special_requests": student.special_requests,
-        "lesson_types": [t.value for t in lesson_types],
         "windows": [
             {
                 "index": index, "day": w.day, "start": w.start, "end": w.end,
@@ -230,24 +226,13 @@ def _student_requests_dict(student) -> dict:
 
 @app.get("/api/requests")
 def get_requests() -> dict:
-    """SPEC §2 step 3: per-student lesson count/type, special-requests text, and each raw
-    window's on/off state -- in upload order (parse row order), not alphabetised, so it matches
-    what the instructor sees in the export."""
+    """SPEC §2 step 3: special-requests text and each raw window's on/off state -- in upload
+    order (parse row order), not alphabetised, so it matches what the instructor sees in the
+    export. The solver decides lesson count and type itself (§6.3); there is no per-student
+    count/type input any more."""
     if session.parsed is None:
         return {"error": "NO_UPLOAD"}
     return {"students": [_student_requests_dict(s) for s in session.parsed.students]}
-
-
-class SetRequests(BaseModel):
-    lesson_types: Annotated[list[LessonType], Field(min_length=0, max_length=3)]
-
-
-@app.post("/api/requests/{student_id}")
-def set_requests(student_id: str, body: SetRequests) -> dict:
-    """How many lessons (0-3) and of what type for this student this week (SPEC §6.3)."""
-    student = _find_student(student_id)
-    session.requests[student_id] = tuple(body.lesson_types)
-    return _student_requests_dict(student)
 
 
 class SetWindowEnabled(BaseModel):
@@ -401,7 +386,7 @@ def _effective_parsed() -> ParseResult:
 
 
 def _run_solve(
-    parsed: ParseResult, requests: tuple[Request, ...], settings: Settings, places: dict,
+    parsed: ParseResult, settings: Settings, places: dict,
     locked_lessons: tuple[Lesson, ...] = (), week_routing: WeekRouting | None = None,
 ) -> None:
     """`week_routing`, if given (a partial re-solve, SPEC §8), is reused as-is instead of
@@ -411,14 +396,16 @@ def _run_solve(
         week = week_routing if week_routing is not None else build_location_for(
             provider, parsed.students, places,
         )
-        candidates = build_candidates(parsed, requests, settings, week.location_for)
+        # Both lesson types (build_candidates' default): the matrix must cover every location
+        # a DOUBLE upgrade could ever need too, not just stage 1's STANDARD-only candidates.
+        candidates = build_candidates(parsed, settings, week.location_for)
         travel_minutes = build_travel_minutes(provider, week, candidates)
         session.week_routing = week
         # on_checkpoint (SPEC §12 M4 scope note, layer 3): published after every completed
         # tier, so GET /api/review can serve the latest checkpoint while this is still running,
         # and a killed job still leaves the last good schedule in the session, not nothing.
         session.solve_result = solve_schedule(
-            parsed, requests, settings, travel_minutes, week.location_for, locked_lessons,
+            parsed, settings, travel_minutes, week.location_for, locked_lessons,
             on_checkpoint=lambda checkpoint: setattr(session, "solve_result", checkpoint),
         )
         session.solve_status = "done"
@@ -430,16 +417,11 @@ def _run_solve(
         session.solve_status = "error"
 
 
-def _build_solve_inputs() -> tuple[ParseResult, tuple[Request, ...], Settings, dict]:
+def _build_solve_inputs() -> tuple[ParseResult, Settings, dict]:
     parsed = _effective_parsed()
-    requests = tuple(
-        Request(s.id, lesson_type)
-        for s in parsed.students
-        for lesson_type in session.requests.get(s.id, DEFAULT_REQUEST)
-    )
     settings = Settings(working_hours=_effective_working_hours())
     places = dict(session.places)
-    return parsed, requests, settings, places
+    return parsed, settings, places
 
 
 def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
@@ -448,13 +430,13 @@ def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
     caller only passes one explicitly to override that, which nothing currently does."""
     if week_routing is None:
         week_routing = session.week_routing
-    parsed, requests, settings, places = _build_solve_inputs()
+    parsed, settings, places = _build_solve_inputs()
     session.solve_status = "running"
     session.solve_error = None
     session.solve_started_at = time.monotonic()
     session.solve_thread = threading.Thread(
         target=_run_solve,
-        args=(parsed, requests, settings, places, locked_lessons, week_routing),
+        args=(parsed, settings, places, locked_lessons, week_routing),
         daemon=True,
     )
     session.solve_thread.start()
@@ -532,10 +514,7 @@ def _lesson_dict(lesson: Lesson) -> dict:
 
 
 def _unscheduled_dict(item: Unscheduled) -> dict:
-    return {
-        "student_id": item.student_id, "lesson_type": item.lesson_type.value,
-        "reason": item.reason, "detail": item.detail,
-    }
+    return {"student_id": item.student_id, "reason": item.reason, "detail": item.detail}
 
 
 @app.get("/api/review")
@@ -739,16 +718,29 @@ def _validate_edit(schedule: Schedule) -> list[Issue]:
     """Every review-screen edit goes through the one rules module (CLAUDE.md) -- never a
     separate, UI-side notion of what's legal."""
     settings = Settings(working_hours=_effective_working_hours())
-    requested_counts = {
-        s.id: len(session.requests.get(s.id, DEFAULT_REQUEST)) for s in session.parsed.students
-    }
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
-    return validate(schedule, session.parsed, settings, travel_minutes, requested_counts)
+    return validate(schedule, session.parsed, settings, travel_minutes)
+
+
+def _clear_stale_chain_flags(lessons: tuple[Lesson, ...]) -> tuple[Lesson, ...]:
+    """A lesson's `chained=True` is only valid if some other lesson in the schedule ends
+    exactly when it starts (H2) -- an edit that removes or moves away its predecessor (delete,
+    move, swap, ...) must clear it first, or validate() correctly (but unhelpfully) rejects the
+    now-stale flag as H2_CHAIN_NOT_CONSECUTIVE instead of just no longer being chained."""
+    ends_by_day: dict[int, set[int]] = {}
+    for lesson in lessons:
+        ends_by_day.setdefault(lesson.day, set()).add(lesson.end)
+    return tuple(
+        lesson if not lesson.chained or lesson.start in ends_by_day[lesson.day]
+        else replace(lesson, chained=False)
+        for lesson in lessons
+    )
 
 
 def _apply_edit(lessons: tuple[Lesson, ...]) -> list[Issue]:
     """Validates the proposed schedule and only applies it if every hard rule still passes;
     the session (and so GET /api/review) is left exactly as it was otherwise."""
+    lessons = _clear_stale_chain_flags(lessons)
     issues = _validate_edit(Schedule(lessons))
     if not issues:
         session.solve_result = replace(session.solve_result, schedule=Schedule(lessons))

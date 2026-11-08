@@ -209,30 +209,9 @@ def test_same_student_different_days_is_fine():
     assert "H3_DOUBLE_BOOKED" not in _codes(issues)
 
 
-def test_over_requested_count_fails():
-    student = _student("S1", [
-        Window(0, 480, 600, (HOME,)), Window(1, 480, 600, (HOME,)),
-    ])
-    lessons = (
-        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
-        _lesson("S1", 1, 480, 540, LessonType.STANDARD, HOME, HOME),
-    )
-    issues = validate(
-        Schedule(lessons), _parsed(student), _settings(), requested_counts={"S1": 1},
-    )
-    assert "H3_OVER_REQUESTED" in _codes(issues)
-
-
-def test_within_requested_count_passes():
-    student = _student("S1", [Window(0, 480, 600, (HOME,))])
-    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
-    issues = validate(
-        Schedule((lesson,)), _parsed(student), _settings(), requested_counts={"S1": 1},
-    )
-    assert "H3_OVER_REQUESTED" not in _codes(issues)
-
-
-def test_requested_counts_omitted_skips_that_check():
+def test_any_number_of_lessons_on_different_days_passes():
+    """SPEC §6.3: the solver decides how many lessons a student gets (up to one per distinct
+    available day) -- there is no separate "requested count" cap any more."""
     student = _student("S1", [
         Window(0, 480, 600, (HOME,)), Window(1, 480, 600, (HOME,)),
     ])
@@ -241,7 +220,7 @@ def test_requested_counts_omitted_skips_that_check():
         _lesson("S1", 1, 480, 540, LessonType.STANDARD, HOME, HOME),
     )
     issues = validate(Schedule(lessons), _parsed(student), _settings())
-    assert "H3_OVER_REQUESTED" not in _codes(issues)
+    assert "H3_DOUBLE_BOOKED" not in _codes(issues)
 
 
 # --- H2 overlap and unchained transfers -----------------------------------------------------
@@ -591,9 +570,7 @@ def test_chained_leg_crossing_the_working_hours_boundary_fails():
 def test_valid_schedule_has_no_issues():
     student = _student("S1", [Window(0, 480, 540, (HOME,))])
     lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
-    issues = validate(
-        Schedule((lesson,)), _parsed(student), _settings(), requested_counts={"S1": 1},
-    )
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
     assert issues == []
 
 

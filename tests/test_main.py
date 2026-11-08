@@ -131,11 +131,10 @@ def test_requests_without_an_upload_reports_no_upload():
     assert client.get("/api/requests").json() == {"error": "NO_UPLOAD"}
 
 
-def test_requests_default_to_one_standard_lesson_and_every_window_enabled():
+def test_requests_default_to_every_window_enabled():
     _upload_fixture()
     body = client.get("/api/requests").json()
     first = next(s for s in body["students"] if s["id"] == "S001")
-    assert first["lesson_types"] == ["STANDARD"]
     assert first["windows"]
     assert all(w["enabled"] for w in first["windows"])
 
@@ -144,29 +143,6 @@ def test_requests_list_matches_upload_order_not_alphabetised():
     _upload_fixture()
     body = client.get("/api/requests").json()
     assert [s["id"] for s in body["students"]] == [s.id for s in session.parsed.students]
-
-
-def test_set_requests_changes_count_and_type():
-    _upload_fixture()
-    response = client.post("/api/requests/S001", json={"lesson_types": ["STANDARD", "DOUBLE"]})
-    assert response.json()["lesson_types"] == ["STANDARD", "DOUBLE"]
-    assert client.get("/api/requests").json()["students"][0]["lesson_types"] == [
-        "STANDARD", "DOUBLE",
-    ]
-
-
-def test_set_requests_rejects_more_than_three():
-    _upload_fixture()
-    response = client.post(
-        "/api/requests/S001", json={"lesson_types": ["STANDARD"] * 4},
-    )
-    assert response.status_code == 422
-
-
-def test_set_requests_for_an_unknown_student_is_404():
-    _upload_fixture()
-    response = client.post("/api/requests/NOPE", json={"lesson_types": ["STANDARD"]})
-    assert response.status_code == 404
 
 
 def test_toggle_window_off_then_on():
@@ -185,16 +161,14 @@ def test_toggle_unknown_window_index_is_404():
     assert response.status_code == 404
 
 
-def test_a_new_upload_clears_requests_and_window_toggles():
+def test_a_new_upload_clears_window_toggles():
     _upload_fixture()
-    client.post("/api/requests/S001", json={"lesson_types": ["DOUBLE"]})
     client.post("/api/requests/S001/windows/0/toggle", json={"enabled": False})
 
     _upload_fixture()  # fresh "next week" upload
 
     body = client.get("/api/requests").json()
     first = next(s for s in body["students"] if s["id"] == "S001")
-    assert first["lesson_types"] == ["STANDARD"]
     assert all(w["enabled"] for w in first["windows"])
 
 
@@ -714,8 +688,8 @@ def test_resolve_reuses_week_routing_with_no_further_geocode_calls(monkeypatch):
 
 
 def _solve_one_student_two_windows(monkeypatch):
-    """S1 offers day 0 and day 1 but requests only 1 lesson -- solve() uses one of them, leaving
-    the other free to add a lesson into manually."""
+    """S1 offers day 0 and day 1 -- SPEC §6.3: the solver gives up to one lesson per distinct
+    available day automatically, so solve() uses both."""
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
     session.reset()
@@ -738,22 +712,24 @@ def _solve_one_student_two_windows(monkeypatch):
     _wait_for_solve()
 
 
-def test_add_lesson_rejected_when_it_would_exceed_the_requested_count(monkeypatch):
-    _solve_one_student_two_windows(monkeypatch)  # requested count still 1, one already scheduled
+def test_add_lesson_rejected_when_it_would_double_book_a_day(monkeypatch):
+    _solve_one_student_two_windows(monkeypatch)  # S1 already has a lesson on both day 0 and 1
 
     response = client.post(
         "/api/review/add",
-        json={"student_id": "S1", "lesson_type": "STANDARD", "day": 1, "start": 480,
+        json={"student_id": "S1", "lesson_type": "STANDARD", "day": 0, "start": 480,
              "pickup": "HOME"},
     )
 
     assert response.status_code == 422
-    assert len(client.get("/api/review").json()["lessons"]) == 1  # unchanged
+    assert len(client.get("/api/review").json()["lessons"]) == 2  # unchanged
 
 
-def test_add_lesson_succeeds_once_the_requested_count_allows_it(monkeypatch):
+def test_add_lesson_succeeds_for_a_day_freed_up_by_a_delete(monkeypatch):
     _solve_one_student_two_windows(monkeypatch)
-    client.post("/api/requests/S1", json={"lesson_types": ["STANDARD", "STANDARD"]})
+    lessons = client.get("/api/review").json()["lessons"]
+    day1_index = next(i for i, lesson in enumerate(lessons) if lesson["day"] == 1)
+    client.delete(f"/api/review/lessons/{day1_index}")  # frees day 1 back up
 
     response = client.post(
         "/api/review/add",
@@ -845,15 +821,18 @@ def _solve_one_student_with_mall_known(monkeypatch):
 def test_change_type_recomputes_duration_and_drop_place(monkeypatch):
     _solve_one_student_with_mall_known(monkeypatch)
     before = client.get("/api/review").json()["lessons"][0]
-    assert (before["lesson_type"], before["drop"]) == ("STANDARD", "HOME")
+    # SPEC §6.3: with the mall known and no contention, stage 2 already upgraded this lone
+    # lesson to DOUBLE on its own (strictly more value, nothing to lose) -- change type is
+    # exercised going the other way, back to STANDARD.
+    assert (before["lesson_type"], before["drop"]) == ("DOUBLE", "MALL")
 
-    response = client.post("/api/review/lessons/0/type", json={"lesson_type": "DOUBLE"})
+    response = client.post("/api/review/lessons/0/type", json={"lesson_type": "STANDARD"})
 
     assert response.status_code == 200
     after = response.json()["lessons"][0]
-    assert after["lesson_type"] == "DOUBLE"
-    assert after["drop"] == "MALL"  # A1/A2: DOUBLE picked up at home drops at the mall
-    assert after["end"] - after["start"] == 80  # double_minutes, not standard_minutes
+    assert after["lesson_type"] == "STANDARD"
+    assert after["drop"] == "HOME"  # A1/A2: STANDARD picked up at home drops at home
+    assert after["end"] - after["start"] == 60  # standard_minutes, not double_minutes
 
 
 def test_change_type_to_double_without_the_mall_known_is_422(monkeypatch):
@@ -1237,3 +1216,4 @@ def test_load_dotenv_sets_a_key_from_an_env_file_without_ever_printing_it(tmp_pa
     load_dotenv(fake_env)
 
     assert os.environ.get("GOOGLE_MAPS_API_KEY") == "placeholder-for-this-test-only"
+    print("RESULT:", session.solve_result)

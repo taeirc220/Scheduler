@@ -1,18 +1,16 @@
 """In-memory session state for the local, single-user v1 app (SPEC §11's hosting decision):
-one instructor's upload, acknowledgements, requests, working hours and solve job, held in
-server memory only -- never persisted to disk, never shared across users, since v1 has exactly
-one (the developer, operating the app on the instructor's behalf, §11)."""
+one instructor's upload, acknowledgements, working hours and solve job, held in server memory
+only -- never persisted to disk, never shared across users, since v1 has exactly one (the
+developer, operating the app on the instructor's behalf, §11)."""
 
 import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from scheduler.models import LessonType, ParseResult, SolveResult, WorkingRange
+from scheduler.models import ParseResult, SolveResult, WorkingRange
 from scheduler.places import PlaceEntry, load_places
 from scheduler.routing import HomeResolution, PlaceResolution, WeekRouting
-
-DEFAULT_REQUEST = (LessonType.STANDARD,)  # SPEC §2/§6.3: one STANDARD request per student
 
 # SPEC §5.1: the instructor's default week, before this run's blocked ranges are subtracted.
 # Friday isn't in here -- it's off unless the Friday toggle is on (session.friday_enabled).
@@ -33,10 +31,9 @@ PLACES_FILE = Path(os.environ.get(
 class Session:
     parsed: ParseResult | None = None
     validation_acknowledged: bool = False
-    # Per-student request counts/types (SPEC §6.3) and per-window on/off toggles (SPEC §2) --
-    # both keyed by student_id; a student with no entry here gets DEFAULT_REQUEST and every
-    # window enabled, so these dicts only need to hold what's been *changed* from the default.
-    requests: dict[str, tuple[LessonType, ...]] = field(default_factory=dict)
+    # Per-window on/off toggles (SPEC §2), keyed by student_id -- a student with no entry here
+    # has every window enabled, so this only needs to hold what's been turned off. The solver
+    # decides lesson count and type itself (§6.3); there is no per-student request to store.
     disabled_windows: set[tuple[str, int]] = field(default_factory=set)  # (student_id, index)
     # Working hours (SPEC §5.1): a default week (Sun-Thu) and the Friday toggle/hours are the
     # instructor's own settings, not the upload's -- they survive a fresh upload ("pre-filled
@@ -80,7 +77,6 @@ class Session:
     def reset(self) -> None:
         self.parsed = None
         self.validation_acknowledged = False
-        self.requests = {}
         self.disabled_windows = set()
         self.blocked_ranges = {}
         self.working_hours_confirmed = False

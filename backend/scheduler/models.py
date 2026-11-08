@@ -122,8 +122,6 @@ class Settings:
     transfer_max_minutes: int = 10
     pickup_buffer_minutes: int = 0
     travel_time_scale: float = 1.0
-    first_lesson_weight: int = 3
-    extra_lesson_weight: int = 1
     solver_time_limit_seconds: int = 60
 
     def minutes_for(self, lesson_type: LessonType) -> int:
@@ -210,18 +208,7 @@ class ParseResult:
         return sum(len(w.places) for s in self.students for w in s.windows)
 
 
-@dataclass(frozen=True)
-class Request:
-    """One of a student's requested lessons (SPEC §6.3). A student may hold several, e.g. two
-    STANDARD requests, each schedulable on a different day. `priority_multiplier` is the
-    optional per-student priority multiplier the review screen can set (§6.2, objective 1)."""
-
-    student_id: str
-    lesson_type: LessonType
-    priority_multiplier: float = 1.0
-
-
-# Reason codes for an unscheduled request (SPEC §7), in the order they're checked: the most
+# Reason codes for an unscheduled student (SPEC §7), in the order they're checked: the most
 # specific structural reason wins; NO_FREE_SLOT is the catch-all once every other one is ruled
 # out (a real, otherwise-feasible candidate existed but lost to higher-value lessons).
 UNSCHEDULED_REASONS = (
@@ -231,18 +218,16 @@ UNSCHEDULED_REASONS = (
     "PLACE_UNRESOLVED",
     "LOCATION_UNVERIFIED",
     "OUTSIDE_WORKING_HOURS",
-    "MORE_REQUESTS_THAN_DAYS",
     "NO_FREE_SLOT",
 )
 
 
 @dataclass(frozen=True)
 class Unscheduled:
-    """One request that didn't make it into the schedule, with its reason (SPEC §7).
-    `detail` is only ever set for `PLACE_UNRESOLVED` -- which place kind, "mall" or "school"."""
+    """A student with zero scheduled lessons, with the reason (SPEC §7). `detail` is only ever
+    set for `PLACE_UNRESOLVED` -- which place kind, "mall" or "school"."""
 
     student_id: str
-    lesson_type: LessonType
     reason: str
     detail: str = ""
 
@@ -250,10 +235,12 @@ class Unscheduled:
 @dataclass(frozen=True)
 class SolveResult:
     """The solver's output (SPEC §7): the schedule, its optimisation status and gap, and every
-    unscheduled request with a reason. `status` is "OPTIMAL" or "FEASIBLE". `tiers_completed`
-    is how many of the six §6.2 objective tiers were actually solved and locked in (0-6); any
-    tier beyond it was cut short by the time budget and never ran, so the returned schedule
-    reflects only the tiers that did. `deterministic_time_used` is the summed deterministic
+    unscheduled student (zero lessons) with a reason. `status` is "OPTIMAL" or "FEASIBLE".
+    `tiers_completed` is how many of stage 1's five §6.2 objective tiers were actually solved
+    and locked in (0-5); any tier beyond it was cut short by the time budget and never ran, so
+    the returned schedule reflects only the tiers that did (stage 2's DOUBLE-upgrade pass is not
+    counted here -- it's cheap enough to always complete). `deterministic_time_used` is the
+    summed deterministic
     time (CP-SAT's own stable unit, not wall-clock) across every tier that ran -- the reliable
     number for comparing solver changes; wall-clock varies with machine load and should only be
     recorded alongside it in the run log (§10), never compared across runs on its own.

@@ -8,7 +8,6 @@ from scheduler.models import (
     LessonType,
     Location,
     Place,
-    Request,
     Schedule,
     Settings,
     SolveResult,
@@ -32,8 +31,6 @@ def test_settings_defaults_match_spec_5_1():
     assert s.transfer_max_minutes == 10
     assert s.pickup_buffer_minutes == 0
     assert s.travel_time_scale == 1.0
-    assert s.first_lesson_weight == 3
-    assert s.extra_lesson_weight == 1
     assert s.solver_time_limit_seconds == 60
 
 
@@ -97,24 +94,16 @@ def test_schedule_holds_lessons_tuple():
     assert schedule.lessons == (lesson,)
 
 
-def test_request_defaults_to_priority_multiplier_one():
-    request = Request(student_id="S001", lesson_type=LessonType.STANDARD)
-    assert request.priority_multiplier == 1.0
-
-
-def test_unscheduled_holds_student_type_and_reason():
-    unscheduled = Unscheduled(
-        student_id="S001", lesson_type=LessonType.DOUBLE, reason="NO_AVAILABILITY",
-    )
+def test_unscheduled_holds_student_and_reason():
+    unscheduled = Unscheduled(student_id="S001", reason="NO_AVAILABILITY")
     assert unscheduled.student_id == "S001"
-    assert unscheduled.lesson_type == LessonType.DOUBLE
     assert unscheduled.reason == "NO_AVAILABILITY"
 
 
 def test_solve_result_holds_schedule_status_gap_and_unscheduled():
     pickup = Location(Place.HOME, "S001:home")
     lesson = Lesson("S001", 0, 480, 540, LessonType.STANDARD, pickup, pickup)
-    unscheduled = Unscheduled("S002", LessonType.STANDARD, "NO_FREE_SLOT")
+    unscheduled = Unscheduled("S002", "NO_FREE_SLOT")
     result = SolveResult(
         schedule=Schedule((lesson,)),
         status="OPTIMAL",

@@ -10,7 +10,6 @@ from scheduler.models import (
     Location,
     ParseResult,
     Place,
-    Request,
     Settings,
     Student,
     Window,
@@ -469,7 +468,7 @@ def test_fixture_routing_pipeline_schedules_students_and_uses_far_fewer_elements
     import zlib
 
     from scheduler.geo_quality import Verdict
-    from scheduler.models import Request, WorkingRange
+    from scheduler.models import WorkingRange
     from scheduler.parser import parse_workbook
     from scheduler.solver import build_candidates, solve
 
@@ -523,12 +522,11 @@ def test_fixture_routing_pipeline_schedules_students_and_uses_far_fewer_elements
 
     provider = FixtureProvider()
     week = build_location_for(provider, parsed.students, places)
-    requests = tuple(Request(s.id, LessonType.STANDARD) for s in parsed.students)
     settings = _settings(working_hours={day: (WorkingRange(7 * 60, 21 * 60),) for day in range(6)})
 
-    candidates = build_candidates(parsed, requests, settings, week.location_for)
+    candidates = build_candidates(parsed, settings, week.location_for)
     travel_minutes = build_travel_minutes(provider, week, candidates)
-    result = solve(parsed, requests, settings, travel_minutes, week.location_for)
+    result = solve(parsed, settings, travel_minutes, week.location_for)
 
     assert len(result.schedule.lessons) > 0
 
@@ -546,7 +544,7 @@ def test_fixture_routing_pipeline_schedules_students_and_uses_far_fewer_elements
         f"week-wide rectangle used {week_wide_elements} elements "
         f"({week_wide_elements / full_matrix_elements:.0%} of a full matrix), "
         f"{len(provider.matrix_calls)} matrix_rect call(s), "
-        f"scheduled {len(result.schedule.lessons)}/{len(requests)}",
+        f"scheduled {len(result.schedule.lessons)}/{len(parsed.students)}",
     )
 
 
@@ -820,11 +818,10 @@ def test_school_only_student_is_scheduled_school_to_home_once_home_is_verified()
     week = week_routing_from_resolutions(homes, place_texts)
     parsed = ParseResult(students=[student], issues=[])
     settings = Settings(working_hours={0: (WorkingRange(0, 24 * 60),)})
-    requests = (Request("S1", LessonType.STANDARD),)
 
-    candidates = build_candidates(parsed, requests, settings, week.location_for)
+    candidates = build_candidates(parsed, settings, week.location_for)
     travel_minutes = build_travel_minutes(provider, week, candidates)
-    result = solve(parsed, requests, settings, travel_minutes, week.location_for)
+    result = solve(parsed, settings, travel_minutes, week.location_for)
 
     assert len(result.schedule.lessons) == 1
     lesson = result.schedule.lessons[0]
@@ -841,11 +838,10 @@ def test_school_only_student_is_unscheduled_when_home_fails_to_resolve():
     week = week_routing_from_resolutions(homes, place_texts)
     parsed = ParseResult(students=[student], issues=[])
     settings = Settings(working_hours={0: (WorkingRange(0, 24 * 60),)})
-    requests = (Request("S1", LessonType.STANDARD),)
 
-    candidates = build_candidates(parsed, requests, settings, week.location_for)
+    candidates = build_candidates(parsed, settings, week.location_for)
     travel_minutes = build_travel_minutes(provider, week, candidates)
-    result = solve(parsed, requests, settings, travel_minutes, week.location_for)
+    result = solve(parsed, settings, travel_minutes, week.location_for)
 
     assert len(result.schedule.lessons) == 0
     assert [(u.student_id, u.reason) for u in result.unscheduled] == [

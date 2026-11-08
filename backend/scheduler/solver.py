@@ -1,11 +1,16 @@
 """The solver (SPEC §7): CP-SAT is the production solver.
 
-`solve()`: candidate generation, a per-day `AddCircuit` for sequencing (H2, chained and
-unchained), H3/H4/H6 as direct constraints (H5 via candidate generation), all six objective
-tiers (§6.2) staged lexicographically, and a reason code for every unscheduled request.
+Two stages (SPEC §6.3's redesign: the solver decides lesson count and type, not the
+instructor). Stage 1 considers only `STANDARD` candidates -- up to one lesson per student per
+distinct available day (H3), via a per-day `AddCircuit` for sequencing (H2, chained and
+unchained), H4/H6 as direct constraints (H5 via candidate generation), staged lexicographically:
+a combined fairness objective, then alone-driving, chain-overage, idle, and a tie-break. Stage 2
+is a small, circuit-free model that decides which of stage 1's lessons upgrade to `DOUBLE` and
+re-times each day accordingly, maximising total lesson value then minimising alone-driving and
+chain overage. A reason code is produced for every student who ends up with zero lessons.
 """
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -18,7 +23,6 @@ from scheduler.models import (
     Option,
     ParseResult,
     Place,
-    Request,
     Schedule,
     Settings,
     SolveResult,
@@ -30,12 +34,16 @@ from scheduler.rules import TravelMinutes, drive_minutes
 
 LocationFor = Callable[[Student, Place], Location | None]
 
+# SPEC §6.3: STANDARD = 1.5 billing units, DOUBLE = 2 (one unit is 40 minutes, SPEC §3),
+# scaled x2 for integer CP-SAT coefficients -- maximising this is the same as maximising total
+# teaching minutes.
+VALUE = {LessonType.STANDARD: 3, LessonType.DOUBLE: 4}
+
 
 @dataclass(frozen=True)
 class Candidate:
     """One (student, option, lesson-type) combination the solver may schedule: legal under
-    A1/A2 and H5, with the feasible start-time range on the settings grid. Not yet assigned to
-    a specific request -- any of a student's same-type requests can use it (SPEC §6.3)."""
+    A1/A2 and H5, with the feasible start-time range on the settings grid."""
 
     student_id: str
     lesson_type: LessonType
@@ -55,30 +63,22 @@ def _grid_earliest(start: int, time_step_minutes: int) -> int:
 
 def build_candidates(
     parsed: ParseResult,
-    requests: tuple[Request, ...],
     settings: Settings,
     location_for: LocationFor,
+    lesson_types: tuple[LessonType, ...] = (LessonType.STANDARD, LessonType.DOUBLE),
 ) -> list[Candidate]:
-    """Every legal, verified, long-enough candidate for the given requests (SPEC §6.1 A1/A2,
-    H1, H5). A request type a student never asked for produces no candidates for that student,
-    even if they offer a compatible option -- only requested types are considered."""
-    requested_types: dict[str, set[LessonType]] = {}
-    for request in requests:
-        requested_types.setdefault(request.student_id, set()).add(request.lesson_type)
-
-    students_by_id: dict[str, Student] = {s.id: s for s in parsed.students}
+    """Every legal, verified, long-enough candidate of the given type(s), for every student
+    (SPEC §6.1 A1/A2, H1, H5, §6.3: the instructor no longer requests specific lessons -- every
+    student is always considered). Stage 1 calls this with `lesson_types=(STANDARD,)` only;
+    the default (both types) is for callers that need every location a lesson could ever use
+    (e.g. the routing matrix), not just what stage 1's own model schedules."""
     candidates: list[Candidate] = []
-
-    for student_id, types in requested_types.items():
-        student = students_by_id.get(student_id)
-        if student is None:
-            continue
+    for student in parsed.students:
         for option in student.options:
-            for lesson_type in types:
+            for lesson_type in lesson_types:
                 result = _classify_option(option, lesson_type, settings, location_for, student)
                 if isinstance(result, Candidate):
                     candidates.append(result)
-
     return candidates
 
 
@@ -90,8 +90,8 @@ _PLACE_UNRESOLVED = "PLACE_UNRESOLVED"  # a Places-list place (mall or school) d
 
 def _place_unresolved(place: Place) -> str:
     """Encodes which place kind failed (SPEC §7's `detail`) into the classification string --
-    `_unscheduled_reason` below splits it back out. Only `PLACE_UNRESOLVED` itself (not
-    `ADDRESS_MISSING_OR_FAILED`, home's own code) ever carries a kind, since a home failure
+    `_unscheduled_reason_for_student` below splits it back out. Only `PLACE_UNRESOLVED` itself
+    (not `ADDRESS_MISSING_OR_FAILED`, home's own code) ever carries a kind, since a home failure
     needs no further detail."""
     return f"{_PLACE_UNRESOLVED}:{place.value.lower()}"
 
@@ -101,7 +101,7 @@ def _classify_option(
     student: Student,
 ) -> "Candidate | str":
     """Build a candidate from one option, or say why not. Used both to build the real candidate
-    list and, in `solve()`, to explain an unscheduled request (SPEC §7)."""
+    list and, in `solve()`, to explain an unscheduled student (SPEC §7)."""
     required_drop = drop_place_for(lesson_type, option.place)
     if required_drop is None:
         return _NO_LEGAL_PLACE  # not a legal pickup place for this type (A1/A2)
@@ -140,22 +140,23 @@ def _classify_option(
     )
 
 
-def _unscheduled_reason(
+def _unscheduled_reason_for_student(
     student: Student,
-    lesson_type: LessonType,
     settings: Settings,
     location_for: LocationFor,
     has_model_candidate: bool,
 ) -> tuple[str, str]:
-    """The most specific SPEC §7 (reason, detail) for one unscheduled (student, type) unit,
-    checked in the documented order. `detail` is only ever non-empty for `PLACE_UNRESOLVED`
-    (which place kind -- "mall" or "school")."""
+    """The most specific SPEC §7 (reason, detail) for a student with zero scheduled lessons,
+    checked in the documented order, across both lesson types (the solver picks the type now,
+    so a student is only truly stuck if *neither* type could ever work). `detail` is only ever
+    non-empty for `PLACE_UNRESOLVED` (which place kind -- "mall" or "school")."""
     if has_model_candidate:
         return "NO_FREE_SLOT", ""  # a schedulable candidate existed; it lost to higher-value ones
 
     results = [
         _classify_option(option, lesson_type, settings, location_for, student)
         for option in student.options
+        for lesson_type in (LessonType.STANDARD, LessonType.DOUBLE)
     ]
     if not results or all(r == _NO_LEGAL_PLACE for r in results):
         return "NO_AVAILABILITY", ""
@@ -184,6 +185,7 @@ class _Node:
     candidate: Candidate
     scheduled: cp_model.IntVar  # a BoolVar, or its negation -- both usable as literals/in sums
     start: cp_model.IntVar
+    locked: bool = False
     # 1 if this candidate's active incoming arc (if any) is chained, else 0. Set once the day's
     # arcs are built; None for a candidate whose day has no other candidates, where it's always 0.
     chained_incoming: cp_model.IntVar | None = None
@@ -192,8 +194,8 @@ class _Node:
 def _allowed_domain(candidate: Candidate, settings: Settings) -> cp_model.Domain | None:
     """The candidate's own window intersected with the day's working hours (H1 + H6), restricted
     to the time_step_minutes grid. `None` if no working-hours range accommodates it at all --
-    such a candidate is dropped from the model entirely (it can never be scheduled; step 7 turns
-    this into OUTSIDE_WORKING_HOURS).
+    such a candidate is dropped from the model entirely (it can never be scheduled; it turns
+    into OUTSIDE_WORKING_HOURS).
 
     A plain `[lo, hi]` interval isn't enough: `candidate.earliest_start` is grid-aligned, but a
     working-hours boundary (instructor-entered, not grid-snapped) might not be, so intersecting
@@ -234,40 +236,78 @@ def _chain_leg(
     return drive_minutes(second.pickup, first.drop, travel_minutes, settings)
 
 
-def _build_model(
+def _locked_candidate(locked: Lesson) -> Candidate:
+    """A locked lesson, as a pinned single-point candidate (H4): its own exact place/type/time,
+    not recomputed from the student's current options -- a previously valid, locked lesson is
+    held exactly, never re-derived (and may legally be DOUBLE, which stage 1's own STANDARD-only
+    candidate generation would never produce on its own)."""
+    return Candidate(
+        student_id=locked.student_id,
+        lesson_type=locked.lesson_type,
+        day=locked.day,
+        pickup=locked.pickup,
+        drop=locked.drop,
+        duration=locked.end - locked.start,
+        earliest_start=locked.start,
+        latest_start=locked.start,
+    )
+
+
+def _build_stage1_model(
     candidates: list[Candidate],
-    requests: tuple[Request, ...],
     settings: Settings,
     travel_minutes: TravelMinutes,
     locked_lessons: tuple[Lesson, ...],
 ) -> tuple[
-    cp_model.CpModel, list[_Node],
+    cp_model.CpModel, list[_Node], cp_model.LinearExpr, cp_model.LinearExpr,
     cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
-    cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
+    dict[tuple[int, int], object],
 ]:
-    """The full CP-SAT model for one solve: variables, H3/H4/H6 (H5 is already guaranteed by
-    candidate generation), per-day sequencing (chained and unchained, H2), and all six objective
-    tiers' expressions (§6.2 now splits "maximise lessons" into firsts strictly before extras).
-    Returns `(model, nodes, tier_firsts, tier_extras, tier2, tier3, tier4, tier_tiebreak)`."""
+    """Stage 1's model: per-day circuit (H2, H4, H6; H5 via candidate generation), H3 (at most
+    one lesson a day, no other cap -- SPEC §6.3), and the combined fairness tier plus
+    alone-driving/chain-overage/idle/tie-break expressions. Returns `(model, nodes,
+    tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain)` -- `pair_chain` records,
+    for every (i, j) pair an adjacency arc was built for, whether being adjacent means chained
+    (`True`/`False` if only one mode was structurally possible, else the `chained`/`both`
+    BoolVar to read after solving) -- stage 2 keeps this fixed rather than re-deciding it."""
     model = cp_model.CpModel()
     nodes: list[_Node] = []
     by_day: dict[int, list[int]] = defaultdict(list)
+    locked_by_key = {
+        (lk.student_id, lk.day): lk for lk in locked_lessons
+    }
 
-    for candidate in candidates:
-        domain = _allowed_domain(candidate, settings)
+    # A regular candidate sharing a (student, day) with a lock is dropped -- the locked
+    # candidate below stands in for that slot instead, so the two never both get a node (which
+    # would let H3's "<=1/day" cap make the model infeasible against a lock it doesn't know
+    # about).
+    unlocked_candidates = [
+        c for c in candidates if (c.student_id, c.day) not in locked_by_key
+    ]
+    all_candidates = unlocked_candidates + [_locked_candidate(lk) for lk in locked_lessons]
+    for candidate in all_candidates:
+        is_locked = (candidate.student_id, candidate.day) in locked_by_key
+        domain = (
+            cp_model.Domain.FromValues([candidate.earliest_start]) if is_locked
+            else _allowed_domain(candidate, settings)
+        )
         if domain is None:
             continue
         idx = len(nodes)
         start_var = model.NewIntVarFromDomain(domain, f"start_{idx}")
         not_scheduled = model.NewBoolVar(f"skip_{idx}")
-        nodes.append(_Node(candidate=candidate, scheduled=not_scheduled.Not(), start=start_var))
+        scheduled = not_scheduled.Not()
+        nodes.append(_Node(candidate=candidate, scheduled=scheduled, start=start_var,
+                            locked=is_locked))
         by_day[candidate.day].append(idx)
+        if is_locked:
+            model.AddBoolOr([scheduled])  # H4: always scheduled, never traded away
 
-    # Objective tier 6 (SPEC §6.2): an explicit, fixed tie-break, so "same input and settings
+    # Tie-break tier (SPEC §6.2): an explicit, fixed preference, so "same input and settings
     # give the same schedule" doesn't rely on CP-SAT's own internal tie-breaking. `nodes` is
-    # built in a fixed order (from `candidates`, itself built in a fixed order from `parsed` and
-    # `requests`), so weighting each node's start by its index is an arbitrary but reproducible
-    # preference -- its only job is to make an otherwise-tied optimum unique.
+    # built in a fixed order (from `candidates`, itself built in a fixed order from `parsed`),
+    # so weighting each node's start by its index is an arbitrary but reproducible preference --
+    # its only job is to make an otherwise-tied optimum unique.
     tier_tiebreak = sum((idx + 1) * node.start for idx, node in enumerate(nodes))
 
     # Per-day sequencing (H2), via one circuit per day: START -> a sequence of scheduled
@@ -279,6 +319,7 @@ def _build_model(
     tier3_terms = []  # total minutes each chained leg exceeds transfer_target_minutes
     tier4_terms = []  # total idle minutes beyond the minimum needed gap (unchained only)
     chained_in_sum: dict[int, list] = defaultdict(list)
+    pair_chain: dict[tuple[int, int], object] = {}
     max_idle = 24 * 60  # a day's worth of minutes -- idle can never exceed that
 
     for day, indices in by_day.items():
@@ -328,6 +369,7 @@ def _build_model(
                     overage = max(0, leg - settings.transfer_target_minutes)
                     if overage:
                         tier3_terms.append(overage * adjacent)
+                    pair_chain[(global_i, global_j)] = True
                 elif gap is not None and not chain_ok:
                     # Only the unchained gap works: being adjacent means driving alone.
                     model.Add(
@@ -340,6 +382,7 @@ def _build_model(
                     ).OnlyEnforceIf(adjacent)
                     model.Add(idle == 0).OnlyEnforceIf(adjacent.Not())
                     tier4_terms.append(idle)
+                    pair_chain[(global_i, global_j)] = False
                 else:
                     # Both are legal: the solver picks freely per pair (H2).
                     chained = model.NewBoolVar(f"chained_d{day}_{local_i}_{local_j}")
@@ -371,6 +414,7 @@ def _build_model(
                     ).OnlyEnforceIf(unchained_adjacent)
                     model.Add(idle == 0).OnlyEnforceIf(unchained_adjacent.Not())
                     tier4_terms.append(idle)
+                    pair_chain[(global_i, global_j)] = chained
         model.AddCircuit(arcs)
 
     for idx, node in enumerate(nodes):
@@ -380,80 +424,49 @@ def _build_model(
             model.Add(chained_var == sum(terms))
             node.chained_incoming = chained_var
 
-    # H3 Per student: at most one lesson a day, and no more than requested per (student, type).
+    # H3: at most one lesson a day. No other cap (SPEC §6.3: the solver decides the count).
     by_student_day: dict[tuple[str, int], list[int]] = defaultdict(list)
-    by_student_type: dict[tuple[str, LessonType], list[int]] = defaultdict(list)
-    for idx, node in enumerate(nodes):
-        by_student_day[(node.candidate.student_id, node.candidate.day)].append(idx)
-        by_student_type[(node.candidate.student_id, node.candidate.lesson_type)].append(idx)
-    for indices in by_student_day.values():
-        model.Add(sum(nodes[i].scheduled for i in indices) <= 1)
-    requested_counts = Counter((r.student_id, r.lesson_type) for r in requests)
-    for key, indices in by_student_type.items():
-        model.Add(sum(nodes[i].scheduled for i in indices) <= requested_counts.get(key, 0))
-
-    # H4 Locked lessons: force them scheduled at their exact start; they still occupy a circuit
-    # node, so their neighbours are constrained correctly around them.
-    for locked in locked_lessons:
-        match = next(
-            (
-                node for node in nodes
-                if node.candidate.student_id == locked.student_id
-                and node.candidate.lesson_type == locked.lesson_type
-                and node.candidate.day == locked.day
-                and node.candidate.pickup.place == locked.pickup.place
-                and node.candidate.drop.place == locked.drop.place
-            ),
-            None,
-        )
-        if match is None:
-            raise RuntimeError(
-                f"locked lesson for {locked.student_id} on day {locked.day} has no matching "
-                "candidate in this solve (availability or settings changed incompatibly) -- "
-                "H4 cannot be honoured silently"
-            )
-        model.AddBoolOr([match.scheduled])
-        model.Add(match.start == locked.start)
-
-    # Objective tiers 1-2 (SPEC §6.2): Q7's fairness strictly, not as a weighted blend --
-    # maximise the number of students with at least one lesson (tier 1) before maximising any
-    # extra lessons at all (tier 2), so no student's 2nd/3rd can outweigh another's 1st no
-    # matter how large a gap `first_lesson_weight`/`extra_lesson_weight` used to encode (those
-    # settings are no longer read here: tier order now enforces the priority exactly, where a
-    # single blended objective could only approximate it). An optional per-student priority
-    # multiplier still applies within each tier (currently must be a whole number -- the CP-SAT
-    # objective needs integer coefficients, and no UI sets a fractional one yet).
     by_student: dict[str, list[int]] = defaultdict(list)
     for idx, node in enumerate(nodes):
+        by_student_day[(node.candidate.student_id, node.candidate.day)].append(idx)
         by_student[node.candidate.student_id].append(idx)
-    multiplier_by_student: dict[str, float] = {}
-    for request in requests:
-        multiplier_by_student.setdefault(request.student_id, request.priority_multiplier)
+    for indices in by_student_day.values():
+        model.Add(sum(nodes[i].scheduled for i in indices) <= 1)
 
-    tier_firsts_terms = []
-    tier_extras_terms = []
-    # Variable names use the loop index, never the student-ID string: naming a CP-SAT variable
-    # from raw string data makes model-building (and so the search) sensitive to Python's
-    # per-process hash-seed randomization (PYTHONHASHSEED), even when the model's data is
-    # identical -- see test_solver.py's cross-process determinism test.
-    for student_num, (student_id, indices) in enumerate(by_student.items()):
-        multiplier = multiplier_by_student.get(student_id, 1.0)
-        if multiplier != int(multiplier):
-            raise ValueError(
-                f"priority_multiplier must be a whole number for {student_id} (got {multiplier})"
-            )
-        multiplier = int(multiplier)
-        total = sum(nodes[i].scheduled for i in indices)
-        has_any = model.NewBoolVar(f"has_any_{student_num}")
-        model.Add(total >= 1).OnlyEnforceIf(has_any)
-        model.Add(total == 0).OnlyEnforceIf(has_any.Not())
-        tier_firsts_terms.append(multiplier * has_any)
-        tier_extras_terms.append(multiplier * (total - has_any))
+    # Combined fairness tier (no per-k reification): y[s,k] <= y[s,k-1] (a monotonic
+    # "staircase" per student) and sum_k y[s,k] <= n_s (that student's own scheduled count).
+    # Maximizing with strictly decreasing weights w_k = (N+1)^(K-k) always fills a student's
+    # staircase from k=1 upward (monotonicity + positive weights), so sum_k w_k*y[s,k] equals
+    # sum_{k=1}^{n_s} w_k at the optimum -- and w_k is steep enough that every student reaching
+    # level k-1 outweighs all N students reaching level k (N*w_k < w_{k-1} since N < N+1),
+    # reproducing a strict per-k lexicographic order (maximise students with >=1 lesson, then
+    # >=2, then >=3, ...) in one linear objective instead of one tier per k. Variable names use
+    # the loop index, never the student-ID string (see test_solver.py's cross-process
+    # determinism test for why).
+    max_days_by_student = {
+        sid: len({nodes[i].candidate.day for i in indices}) for sid, indices in by_student.items()
+    }
+    max_k = max(max_days_by_student.values()) if max_days_by_student else 0
+    num_students = len(by_student)
+
+    fairness_terms = []
+    for student_num, (sid, indices) in enumerate(by_student.items()):
+        n_s = sum(nodes[i].scheduled for i in indices)
+        ys = []
+        prev_y = None
+        for k in range(1, max_days_by_student[sid] + 1):
+            y = model.NewBoolVar(f"y_{student_num}_{k}")
+            if prev_y is not None:
+                model.Add(y <= prev_y)
+            fairness_terms.append((num_students + 1) ** (max_k - k) * y)
+            ys.append(y)
+            prev_y = y
+        model.Add(sum(ys) <= n_s)
+    tier_fairness = sum(fairness_terms) if fairness_terms else 0
 
     return (
-        model, nodes,
-        sum(tier_firsts_terms), sum(tier_extras_terms),
-        sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier_tiebreak,
+        model, nodes, tier_fairness,
+        sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier_tiebreak, pair_chain,
     )
 
 
@@ -467,9 +480,10 @@ _TIEBREAK_MAX_BUDGET = 3.0  # the final tie-break tier only breaks ties among al
                             # own optimum, so it never needs more than a few seconds even when a
                             # lot of budget is still unused
 
-_TIER1_BUDGET_SHARE = 0.8  # tier 1 may use at most this share of the total budget, reserving
-                           # the rest for tiers 2-5 -- otherwise a hard instance can let tier 1
-                           # consume the whole budget and starve every later tier to UNKNOWN
+_FAIRNESS_BUDGET_SHARE = 0.6  # the fairness tier may use at most this share of stage 1's total
+                              # budget. There's nothing before it, so this also guarantees
+                              # alone-driving (the next tier) at least 1 - 0.6 = 40% -- above
+                              # the instructor's 25% floor -- without needing its own cap.
 
 _WALL_CLOCK_SAFETY_MULTIPLIER = 10.0  # layer 2 of SPEC §11's time budget: a secondary,
                                       # wall-clock cap set alongside the deterministic one, at
@@ -515,57 +529,37 @@ def _hit_wall_clock_cap(solver: cp_model.CpSolver, allocated_deterministic: floa
     return wall_time >= wall_cap * 0.99 and deterministic_time < allocated_deterministic * 0.99
 
 
-def solve(
-    parsed: ParseResult,
-    requests: tuple[Request, ...],
-    settings: Settings,
-    travel_minutes: TravelMinutes,
-    location_for: LocationFor,
-    locked_lessons: tuple[Lesson, ...] = (),
-    on_checkpoint: Callable[[SolveResult], None] | None = None,
-) -> SolveResult:
-    """The production solver (SPEC §7): exact CP-SAT optimisation, staged lexicographically by
-    objective tier (§6.2) -- solve the firsts tier, fix its achieved value, solve the extras
-    tier, fix it, and so on through the tie-break tier. A single combined weighted objective
-    was considered and rejected: the coefficients needed to guarantee tier priority span about
-    14 orders of magnitude, which
-    risks both overflow and a much slower solve, so each tier gets its own small, well-scaled
-    solve instead.
+@dataclass
+class _TierRunResult:
+    tiers_completed: int
+    tiers_total: int
+    deterministic_time_used: float
+    possibly_nonreproducible: bool
+    all_optimal: bool
+    worst_gap: float
+    last_good_solver: cp_model.CpSolver | None
 
-    `solver_time_limit_seconds` (SPEC §5.1) is a budget for the *whole* solve, not each tier:
-    tier 1 may use at most `_TIER1_BUDGET_SHARE` of it (so a hard instance can't starve every
-    later tier to nothing), and each later tier gets only what the earlier ones didn't actually
-    use, down to `_MIN_TIER_BUDGET`. Each tier is hinted with the previous tier's solution (the
-    same model, now more constrained, so re-solving from a known-good point is usually fast),
-    and constrains that earlier tier to be *at least as good as* what it achieved (not pinned to
-    exactly that value), leaving room for a later tier's search to improve on it too if it can.
 
-    If a later tier is cut short without even reaching FEASIBLE, the schedule from the last tier
-    that *did* succeed is returned as-is (`tiers_completed` says how many ran); the tiers after
-    it simply never got a say. Only tier 1 finding nothing at all is a hard failure.
-
-    `on_checkpoint`, if given, is called with the result-so-far after every tier that completes
-    (SPEC §12 M4 scope note, layer 3) -- so a caller running this in a background job can
-    publish progress, or recover the last good schedule if the job itself is killed before
-    `solve()` returns. It never changes what `solve()` itself returns."""
-    candidates = build_candidates(parsed, requests, settings, location_for)
-    model, nodes, tier_firsts, tier_extras, tier2, tier3, tier4, tier_tiebreak = _build_model(
-        candidates, requests, settings, travel_minutes, locked_lessons,
-    )
-
+def _run_tiers(
+    model: cp_model.CpModel,
+    nodes: list[_Node],
+    tiers: tuple[tuple[cp_model.LinearExpr, bool, float | None], ...],
+    total_budget: float,
+    on_tier_done: Callable[[cp_model.CpSolver, int], None] | None = None,
+) -> _TierRunResult:
+    """Lexicographic tier staging shared by stage 1 and stage 2: solve a tier, pin it to be at
+    least as good as what it achieved, hint the next tier with this tier's solution, repeat.
+    `tiers` is `(objective, minimize, cap)`; `cap`, if given, additionally bounds that tier's
+    own budget share. If a tier is cut short without even reaching FEASIBLE, the last tier that
+    *did* succeed is kept (`tiers_completed` says how many ran) -- only the first tier finding
+    nothing at all is a hard failure."""
+    deterministic_time_used = 0.0
+    tiers_completed = 0
+    possibly_nonreproducible = False
     all_optimal = True
     worst_gap = 0.0
-    deterministic_time_used = 0.0
-    possibly_nonreproducible = False
     last_good_solver: cp_model.CpSolver | None = None
-    tiers_completed = 0
-    total_budget = settings.solver_time_limit_seconds
-    tiers = (
-        (tier_firsts, False, total_budget * _TIER1_BUDGET_SHARE),
-        (tier_extras, False, None),
-        (tier2, True, None), (tier3, True, None), (tier4, True, None),
-        (tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
-    )
+
     for tier_index, (objective, minimize, cap) in enumerate(tiers):
         remaining = max(_MIN_TIER_BUDGET, total_budget - deterministic_time_used)
         if cap is not None:
@@ -594,12 +588,8 @@ def solve(
         tiers_completed = tier_index + 1
         last_good_solver = solver
 
-        if on_checkpoint is not None:
-            on_checkpoint(_build_result(
-                last_good_solver, nodes, requests, parsed, settings, location_for,
-                locked_lessons, all_optimal, worst_gap, tiers_completed,
-                deterministic_time_used, possibly_nonreproducible,
-            ))
+        if on_tier_done is not None:
+            on_tier_done(solver, tier_index)
 
         model.ClearHints()
         for node in nodes:
@@ -610,104 +600,292 @@ def solve(
         else:
             model.Add(objective >= solver.Value(objective))
 
-    return _build_result(
-        last_good_solver, nodes, requests, parsed, settings, location_for, locked_lessons,
-        all_optimal, worst_gap, tiers_completed, deterministic_time_used,
-        possibly_nonreproducible,
+    return _TierRunResult(
+        tiers_completed=tiers_completed, tiers_total=len(tiers),
+        deterministic_time_used=deterministic_time_used,
+        possibly_nonreproducible=possibly_nonreproducible,
+        all_optimal=all_optimal, worst_gap=worst_gap, last_good_solver=last_good_solver,
     )
 
 
+def _solve_stage1(
+    parsed: ParseResult,
+    settings: Settings,
+    travel_minutes: TravelMinutes,
+    location_for: LocationFor,
+    locked_lessons: tuple[Lesson, ...],
+    on_tier_done: Callable[[cp_model.CpSolver, list[_Node], int], None] | None = None,
+) -> tuple[
+    _TierRunResult, list[tuple[int, Candidate, int]], dict[tuple[int, int], object], list[_Node],
+]:
+    standard_candidates = build_candidates(
+        parsed, settings, location_for, lesson_types=(LessonType.STANDARD,),
+    )
+    model, nodes, tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain = \
+        _build_stage1_model(standard_candidates, settings, travel_minutes, locked_lessons)
+
+    total_budget = settings.solver_time_limit_seconds
+    tiers = (
+        (tier_fairness, False, total_budget * _FAIRNESS_BUDGET_SHARE),
+        (tier2, True, None), (tier3, True, None), (tier4, True, None),
+        (tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
+    )
+    wrapped = (lambda solver, idx: on_tier_done(solver, nodes, idx)) if on_tier_done else None
+    result = _run_tiers(model, nodes, tiers, total_budget, wrapped)
+
+    winning: list[tuple[int, Candidate, int]] = []
+    chain_resolved: dict[tuple[int, int], bool] = {}
+    if result.last_good_solver is not None:
+        solver = result.last_good_solver
+        for idx, node in enumerate(nodes):
+            if solver.Value(node.scheduled):
+                winning.append((idx, node.candidate, solver.Value(node.start)))
+        for (i, j), value in pair_chain.items():
+            if solver.Value(nodes[i].scheduled) and solver.Value(nodes[j].scheduled):
+                chain_resolved[(i, j)] = value if isinstance(value, bool) else bool(
+                    solver.Value(value)
+                )
+
+    return result, winning, chain_resolved, nodes
+
+
+def _solve_stage2(
+    winning: list[tuple[int, Candidate, int]],
+    chain_resolved: dict[tuple[int, int], bool],
+    stage1_nodes: list[_Node],
+    settings: Settings,
+    travel_minutes: TravelMinutes,
+    location_for: LocationFor,
+    students_by_id: dict[str, Student],
+) -> tuple[list[Lesson], bool]:
+    """Stage 2: with each day's order and each pair's chained/unchained nature fixed from stage
+    1, a small model (no circuit) decides which lessons upgrade to DOUBLE and re-times the day.
+    A lesson's own window bound and a chained pair's leg time are both linear in its own upgrade
+    bool (an upgrade only changes its duration and drop location), so no per-pair boolean-driven
+    branching is needed for the timing -- only the objective's alone-driving/chain-overage terms
+    use that linear leg expression. A locked lesson (SPEC H4) never upgrades or re-times."""
+    locked_indices = {idx for idx, node in enumerate(stage1_nodes) if node.locked}
+
+    by_day: dict[int, list[tuple[int, Candidate, int]]] = defaultdict(list)
+    for idx, cand, start in winning:
+        by_day[cand.day].append((idx, cand, start))
+    for items in by_day.values():
+        items.sort(key=lambda item: item[2])  # order recovered from solved start times
+
+    model = cp_model.CpModel()
+    delta = settings.double_minutes - settings.standard_minutes  # 20
+
+    upgrade_vars: dict[int, object] = {}  # idx -> BoolVar, or python 0 if upgrade is impossible
+    start_vars: dict[int, object] = {}
+    dbl_drop: dict[int, Location | None] = {}
+
+    for day, items in by_day.items():
+        for idx, cand, stage1_start in items:
+            if idx in locked_indices:
+                upgrade_vars[idx] = 0
+                start_var = model.NewIntVar(cand.earliest_start, cand.earliest_start, f"s_{idx}")
+                start_vars[idx] = start_var
+                dbl_drop[idx] = None
+                continue
+
+            student = students_by_id[cand.student_id]
+            dbl_place = drop_place_for(LessonType.DOUBLE, cand.pickup.place)
+            drop_loc = location_for(student, dbl_place) if dbl_place else None
+            if drop_loc is not None and not drop_loc.verified:
+                drop_loc = None
+            dbl_drop[idx] = drop_loc
+
+            # H6: clip by whichever working-hours range stage 1 actually placed this lesson in
+            # (it already proved that range contains the candidate's own duration).
+            working_range = next(
+                wr for wr in settings.ranges_for(day) if wr.start <= stage1_start < wr.end
+            )
+            earliest = max(cand.earliest_start, working_range.start)
+            latest_base = min(cand.latest_start, working_range.end - cand.duration)
+
+            start_var = model.NewIntVar(0, 24 * 60, f"start_{idx}")
+            model.AddModuloEquality(0, start_var, settings.time_step_minutes)
+            start_vars[idx] = start_var
+            model.Add(start_var >= earliest)
+
+            if drop_loc is None:
+                upgrade_vars[idx] = 0
+                model.Add(start_var <= latest_base)
+            else:
+                upgrade = model.NewBoolVar(f"upgrade_{idx}")
+                upgrade_vars[idx] = upgrade
+                model.Add(start_var <= latest_base - delta * upgrade)
+
+    value_terms, tier2_terms, tier3_terms = [], [], []
+
+    for items in by_day.values():
+        for pos, (idx, cand, _) in enumerate(items):
+            upgrade = upgrade_vars[idx]
+            value_terms.append(
+                VALUE[cand.lesson_type] + (upgrade if cand.lesson_type == LessonType.STANDARD
+                                            else 0)
+            )
+
+            if pos == 0:
+                continue
+            prev_idx, prev_cand, _ = items[pos - 1]
+            prev_upgrade = upgrade_vars[prev_idx]
+
+            leg_base = _chain_leg(prev_cand, cand, settings, travel_minutes)
+            gap_base = _unchained_gap(prev_cand, cand, settings, travel_minutes)
+            chained = chain_resolved[(prev_idx, idx)]
+
+            leg_dbl, gap_dbl = leg_base, gap_base
+            if dbl_drop[prev_idx] is not None:
+                dbl_variant = Candidate(
+                    student_id=prev_cand.student_id, lesson_type=LessonType.DOUBLE,
+                    day=prev_cand.day, pickup=prev_cand.pickup, drop=dbl_drop[prev_idx],
+                    duration=settings.double_minutes, earliest_start=prev_cand.earliest_start,
+                    latest_start=prev_cand.latest_start - delta,
+                )
+                if chained:
+                    leg_dbl = _chain_leg(dbl_variant, cand, settings, travel_minutes)
+                    if leg_dbl is None:
+                        leg_dbl = settings.transfer_max_minutes + 1  # forces upgrade off below
+                else:
+                    gap_dbl = _unchained_gap(dbl_variant, cand, settings, travel_minutes)
+                    if gap_dbl is None:
+                        gap_dbl = gap_base
+
+            duration_expr = prev_cand.duration + delta * prev_upgrade
+
+            if chained:
+                leg_expr = leg_base + (leg_dbl - leg_base) * prev_upgrade
+                # Chained: next starts exactly when prev ends, no gap (production semantics --
+                # the leg happens inside next's own nominal time, not added to the timing); the
+                # leg only gates feasibility via the hard cap below and the overage objective.
+                model.Add(start_vars[idx] == start_vars[prev_idx] + duration_expr)
+                model.Add(leg_expr <= settings.transfer_max_minutes)
+                overage = model.NewIntVar(0, 120, f"overage_{prev_idx}_{idx}")
+                model.AddMaxEquality(overage, [leg_expr - settings.transfer_target_minutes, 0])
+                tier3_terms.append(overage)
+            else:
+                gap_expr = gap_base + (gap_dbl - gap_base) * prev_upgrade
+                model.Add(start_vars[idx] >= start_vars[prev_idx] + duration_expr + gap_expr)
+                tier2_terms.append(gap_expr)
+
+    tier_value = sum(value_terms)
+    tier2 = sum(tier2_terms) if tier2_terms else 0
+    tier3 = sum(tier3_terms) if tier3_terms else 0
+    tiers = ((tier_value, False, None), (tier2, True, None), (tier3, True, None))
+
+    # Stage 2 is cheap by construction (no circuit); giving it the same total budget as stage 1
+    # is a generous ceiling, not an expectation it'll ever be needed.
+    result = _run_tiers(model, [], tiers, settings.solver_time_limit_seconds)
+    if result.last_good_solver is None:
+        raise RuntimeError("stage 2 (DOUBLE upgrade) found no feasible re-timing")
+    solver = result.last_good_solver
+
+    lessons: list[Lesson] = []
+    for day, items in by_day.items():
+        for pos, (idx, cand, _) in enumerate(items):
+            var = upgrade_vars[idx]
+            upgraded = False if isinstance(var, int) else bool(solver.Value(var))
+            lesson_type = LessonType.DOUBLE if upgraded else cand.lesson_type
+            start = solver.Value(start_vars[idx])
+            duration = settings.minutes_for(lesson_type) if upgraded else cand.duration
+            drop = dbl_drop[idx] if upgraded else cand.drop
+            chained = pos > 0 and chain_resolved[(items[pos - 1][0], idx)]
+            lessons.append(Lesson(
+                student_id=cand.student_id, day=day, start=start, end=start + duration,
+                lesson_type=lesson_type, pickup=cand.pickup, drop=drop, chained=chained,
+                locked=idx in locked_indices,
+            ))
+    return lessons, result.possibly_nonreproducible
+
+
+def solve(
+    parsed: ParseResult,
+    settings: Settings,
+    travel_minutes: TravelMinutes,
+    location_for: LocationFor,
+    locked_lessons: tuple[Lesson, ...] = (),
+    on_checkpoint: Callable[[SolveResult], None] | None = None,
+) -> SolveResult:
+    """The production solver (SPEC §7): stage 1 (STANDARD-only circuit, fairness then
+    alone-driving/chain-overage/idle/tie-break, lexicographically) followed by stage 2 (DOUBLE
+    upgrade and re-timing, SPEC §6.3). `locked_lessons` (H4) are held exactly through both
+    stages. `on_checkpoint`, if given, is called with the result-so-far after each stage 1 tier
+    (using that tier's STANDARD-only schedule, before stage 2's upgrades) and once more after
+    stage 2 completes -- so a caller running this as a background job can publish progress."""
+    students_by_id = {s.id: s for s in parsed.students}
+
+    def stage1_checkpoint(solver: cp_model.CpSolver, nodes: list[_Node], tier_index: int) -> None:
+        if on_checkpoint is None:
+            return
+        provisional = _build_result(
+            [
+                Lesson(
+                    student_id=n.candidate.student_id, day=n.candidate.day,
+                    start=solver.Value(n.start), end=solver.Value(n.start) + n.candidate.duration,
+                    lesson_type=n.candidate.lesson_type, pickup=n.candidate.pickup,
+                    drop=n.candidate.drop, locked=n.locked,
+                )
+                for n in nodes if solver.Value(n.scheduled)
+            ],
+            parsed, settings, location_for, nodes,
+            tier_index + 1, 0.0, False,
+        )
+        on_checkpoint(provisional)
+
+    stage1_result, winning, chain_resolved, stage1_nodes = _solve_stage1(
+        parsed, settings, travel_minutes, location_for, locked_lessons,
+        on_tier_done=stage1_checkpoint,
+    )
+
+    lessons, stage2_nonreproducible = _solve_stage2(
+        winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
+        students_by_id,
+    )
+
+    result = _build_result(
+        lessons, parsed, settings, location_for, stage1_nodes,
+        stage1_result.tiers_completed, stage1_result.deterministic_time_used,
+        stage1_result.possibly_nonreproducible or stage2_nonreproducible,
+        status="OPTIMAL" if stage1_result.all_optimal else "FEASIBLE",
+        objective_gap=stage1_result.worst_gap,
+    )
+    if on_checkpoint is not None:
+        on_checkpoint(result)
+    return result
+
+
 def _build_result(
-    last_good_solver: cp_model.CpSolver,
-    nodes: list[_Node],
-    requests: tuple[Request, ...],
+    lessons: list[Lesson],
     parsed: ParseResult,
     settings: Settings,
     location_for: LocationFor,
-    locked_lessons: tuple[Lesson, ...],
-    all_optimal: bool,
-    worst_gap: float,
+    stage1_nodes: list[_Node],
     tiers_completed: int,
     deterministic_time_used: float,
     possibly_nonreproducible: bool,
+    status: str = "FEASIBLE",
+    objective_gap: float = 0.0,
 ) -> SolveResult:
-    """The schedule and unscheduled report for whichever tier's solver is passed in -- shared
-    by `solve()`'s own return and by every `on_checkpoint` call, so a checkpoint is built
-    exactly the same way as the final result, never a cheaper approximation of it."""
-    lessons = []
-    for node in nodes:
-        if last_good_solver.Value(node.scheduled):
-            c = node.candidate
-            start = last_good_solver.Value(node.start)
-            chained = bool(
-                node.chained_incoming is not None
-                and last_good_solver.Value(node.chained_incoming)
-            )
-            is_locked = any(
-                lk.student_id == c.student_id and lk.day == c.day and lk.start == start
-                for lk in locked_lessons
-            )
-            lessons.append(Lesson(
-                student_id=c.student_id, day=c.day, start=start, end=start + c.duration,
-                lesson_type=c.lesson_type, pickup=c.pickup, drop=c.drop,
-                chained=chained, locked=is_locked,
-            ))
-
-    # Unscheduled report (SPEC §7): one entry per request-unit still short of its requested
-    # count, with the most specific reason. MORE_REQUESTS_THAN_DAYS is checked before the
-    # NO_FREE_SLOT catch-all: H3 allows at most one lesson per day regardless of type, so a
-    # student who requested more lessons (any type combined) than they offered distinct days
-    # has some number of units that are mathematically unschedulable no matter how well the
-    # solver converges -- not genuine contention with other students.
-    students_by_id = {s.id: s for s in parsed.students}
-    scheduled_counts = Counter((lesson.student_id, lesson.lesson_type) for lesson in lessons)
-    requested_counts = Counter((r.student_id, r.lesson_type) for r in requests)
-    node_types = {(n.candidate.student_id, n.candidate.lesson_type) for n in nodes}
-
-    total_requested_by_student = Counter(r.student_id for r in requests)
-    structural_remaining: dict[str, int] = {}
-    for student_id, total in total_requested_by_student.items():
-        student = students_by_id.get(student_id)
-        distinct_days = len({option.day for option in student.options}) if student else 0
-        # A student with zero days offered gets NO_AVAILABILITY from the normal cascade below,
-        # not MORE_REQUESTS_THAN_DAYS -- that code is for "some days, just not enough of them",
-        # a more specific condition than "nothing at all".
-        structural_remaining[student_id] = max(0, total - distinct_days) if distinct_days else 0
+    """The schedule and unscheduled report (SPEC §7: a student is unscheduled only if they end
+    up with zero lessons, across either type)."""
+    scheduled_student_ids = {lesson.student_id for lesson in lessons}
+    node_student_ids = {n.candidate.student_id for n in stage1_nodes}
 
     unscheduled: list[Unscheduled] = []
-    for (student_id, lesson_type), requested in sorted(
-        requested_counts.items(), key=lambda item: (item[0][0], item[0][1].value),
-    ):
-        missing = requested - scheduled_counts.get((student_id, lesson_type), 0)
-        if missing <= 0:
+    for student in sorted(parsed.students, key=lambda s: s.id):
+        if student.id in scheduled_student_ids:
             continue
-
-        structural_here = min(missing, structural_remaining.get(student_id, 0))
-        structural_remaining[student_id] -= structural_here
-        unscheduled.extend(
-            Unscheduled(student_id, lesson_type, "MORE_REQUESTS_THAN_DAYS")
-            for _ in range(structural_here)
+        has_model_candidate = student.id in node_student_ids
+        reason, detail = _unscheduled_reason_for_student(
+            student, settings, location_for, has_model_candidate,
         )
-
-        contention_here = missing - structural_here
-        if contention_here <= 0:
-            continue
-        student = students_by_id.get(student_id)
-        if student is None:
-            reason, detail = "NO_AVAILABILITY", ""
-        else:
-            has_model_candidate = (student_id, lesson_type) in node_types
-            reason, detail = _unscheduled_reason(
-                student, lesson_type, settings, location_for, has_model_candidate,
-            )
-        unscheduled.extend(
-            Unscheduled(student_id, lesson_type, reason, detail) for _ in range(contention_here)
-        )
+        unscheduled.append(Unscheduled(student.id, reason, detail))
 
     return SolveResult(
         schedule=Schedule(tuple(lessons)),
-        status="OPTIMAL" if all_optimal else "FEASIBLE",
-        objective_gap=worst_gap,
+        status=status,
+        objective_gap=objective_gap,
         unscheduled=tuple(unscheduled),
         tiers_completed=tiers_completed,
         deterministic_time_used=deterministic_time_used,
