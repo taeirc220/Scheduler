@@ -432,7 +432,11 @@ def _build_model(
 
     tier_firsts_terms = []
     tier_extras_terms = []
-    for student_id, indices in by_student.items():
+    # Variable names use the loop index, never the student-ID string: naming a CP-SAT variable
+    # from raw string data makes model-building (and so the search) sensitive to Python's
+    # per-process hash-seed randomization (PYTHONHASHSEED), even when the model's data is
+    # identical -- see test_solver.py's cross-process determinism test.
+    for student_num, (student_id, indices) in enumerate(by_student.items()):
         multiplier = multiplier_by_student.get(student_id, 1.0)
         if multiplier != int(multiplier):
             raise ValueError(
@@ -440,7 +444,7 @@ def _build_model(
             )
         multiplier = int(multiplier)
         total = sum(nodes[i].scheduled for i in indices)
-        has_any = model.NewBoolVar(f"has_any_{student_id}")
+        has_any = model.NewBoolVar(f"has_any_{student_num}")
         model.Add(total >= 1).OnlyEnforceIf(has_any)
         model.Add(total == 0).OnlyEnforceIf(has_any.Not())
         tier_firsts_terms.append(multiplier * has_any)

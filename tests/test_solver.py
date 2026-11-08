@@ -1,6 +1,10 @@
 """Tests for the solver (SPEC §7)."""
 
 import dataclasses
+import json
+import os
+import subprocess
+import sys
 import time
 import zlib
 from pathlib import Path
@@ -528,6 +532,72 @@ def test_deterministic_when_cut_off_by_the_time_limit():
     second = solve(parsed, requests, settings, travel, locations)
     assert first.schedule == second.schedule
     assert first.objective_gap == second.objective_gap
+
+
+_CROSS_PROCESS_WORKER = """
+import json
+import sys
+sys.path.insert(0, {backend_dir!r})
+from scheduler.models import (
+    LessonType, Location, ParseResult, Place, Request, Settings, Student, Window, WorkingRange,
+)
+from scheduler.solver import solve
+
+HOME = Place.HOME
+students = [
+    Student(id=f"S{{i}}", name="t", row=2, windows=(Window(0, 480, 480 + 60 * 12, (HOME,)),))
+    for i in range(12)
+]
+requests = tuple(Request(s.id, LessonType.STANDARD) for s in students)
+locations = {{(s.id, HOME): Location(HOME, f"HOME:{{s.id}}") for s in students}}
+table = {{
+    (f"HOME:S{{i}}", f"HOME:S{{j}}"): ((i * 7 + j * 13) % 29) + 1
+    for i in range(12) for j in range(12) if i != j
+}}
+travel = lambda origin, destination: table.get((origin.key, destination.key))
+location_for = lambda student, place: locations.get((student.id, place))
+settings = Settings(
+    working_hours={{d: (WorkingRange(0, 24 * 60),) for d in range(6)}},
+    solver_time_limit_seconds=0.05,
+)
+parsed = ParseResult(students=students, issues=[])
+
+result = solve(parsed, requests, settings, travel, location_for)
+print(json.dumps({{
+    "status": result.status,
+    "objective_gap": result.objective_gap,
+    "lessons": sorted(
+        (l.student_id, l.day, l.start, l.end, l.lesson_type.value, l.chained)
+        for l in result.schedule.lessons
+    ),
+}}))
+"""
+
+
+def test_deterministic_across_processes_with_different_hash_seeds():
+    """Regression test for a real, previously-shipped bug: naming a CP-SAT variable from a raw
+    string (the student ID, in tier_firsts/tier_extras) made model-building -- and so the
+    search path -- sensitive to Python's per-process hash-seed randomization (PYTHONHASHSEED),
+    even though the model's data was identical across processes. Only externally visible when a
+    tier is cut short (FEASIBLE, not OPTIMAL) -- same scenario as
+    test_deterministic_when_cut_off_by_the_time_limit, but run as two real subprocesses with
+    different hash seeds instead of twice in one process, which is what originally caught this."""
+    backend_dir = str(Path(__file__).resolve().parents[1] / "backend")
+    script = _CROSS_PROCESS_WORKER.format(backend_dir=backend_dir)
+
+    def run_with_seed(seed: str) -> dict:
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True, text=True, check=True,
+            env={**os.environ, "PYTHONHASHSEED": seed},
+        )
+        return json.loads(completed.stdout)
+
+    first = run_with_seed("1")
+    second = run_with_seed("12345")
+    assert first["status"] == "FEASIBLE"  # confirms the budget actually cut it off
+    assert first["objective_gap"] > 0
+    assert first == second
 
 
 # --- unscheduled reasons (SPEC §7) ---------------------------------------------------------------
