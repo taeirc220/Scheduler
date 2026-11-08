@@ -71,6 +71,44 @@ while the morning is underused. This means at least part of the thin 2nd-lesson 
 real week is genuine availability-side congestion, not purely the fairness tier failing to prove
 optimal -- both factors are real and neither alone explains the gap.
 
+## Fragility found in production testing (2026-11-09)
+
+Testing the Solve/Review screens against the real week surfaced a much more severe version of
+the viability risk above: overriding one flagged home (adding exactly one more candidate-
+complete student, 32 vs. 31, otherwise identical data and settings) collapsed stage 1's result
+from 34 lessons to **10**, with the fairness tier reporting `tiers_completed=5/5` but
+`all_optimal=False, worst_gap=2.61` (a 261% gap) -- i.e. it finished within budget, confidently,
+on a feasible point far below what's achievable (34+ lessons are known reachable with the
+near-identical 31-student candidate set, so the 32-student optimum can only be >= that, by
+construction: an extra candidate can never make the optimum worse). Adding a plausible
+lunch-gap blocked range on top of the override gave a third, different result (30 lessons).
+All three outcomes are individually deterministic (reproduced 3x each) but wildly different
+from each other for near-identical inputs -- confirming the documented search-symmetry risk is
+not just a "slightly below ceiling" issue but can swing the result by 70%+ from a one-student
+input change. This was found while chasing an unrelated `RuntimeError` crash report (see below);
+no single reproduction of that exact crash was achieved, but this fragility is the most likely
+underlying cause of why a stage 2 model built on top of an unusually bad stage-1 result could
+behave unexpectedly. **Open**: whether the combined-fairness-tier encoding needs a further
+rework (e.g. explicit symmetry-breaking constraints, or a different formulation entirely) to be
+production-ready, or whether this is tolerable given the two safety nets added below.
+
+## Hardening added in response (2026-11-09)
+
+Two defensive fixes, independent of pinning the exact root cause of the crash report:
+
+1. **Stage 2 now fails safe.** "Never upgrade anything" is always a feasible point for stage 2
+   (it's exactly stage 1's own schedule) -- if stage 2's own search nonetheless finds nothing
+   (an OR-Tools quirk, not a genuinely infeasible model, as far as could be determined), `solve()`
+   now returns stage 1's schedule unmodified (flagging `possibly_nonreproducible=True`) instead
+   of raising and losing the whole run. Regression test:
+   `test_stage2_failure_falls_back_to_stage1_schedule_instead_of_raising`.
+2. **No raw exception ever reaches the UI.** `main.py`'s solve job now reports any non-`GeoError`
+   failure as the generic category `SOLVE_FAILED` (translated to a clear Hebrew message by
+   `solveErrorLabels.ts`), with the actual exception logged server-side only (`logging.exception`,
+   never containing student PII since nothing in the solve path logs student records). Previously
+   it reported the raw exception class name (e.g. literally "RuntimeError") to the instructor.
+   Regression test: `test_solve_failure_reports_a_safe_category_never_the_exception_type_or_message`.
+
 ## Conclusion
 
 Given as design decision: proceed with the two-stage production design (combined fairness tier,

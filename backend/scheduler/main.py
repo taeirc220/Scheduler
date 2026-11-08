@@ -1,3 +1,4 @@
+import logging
 import threading
 import time
 from dataclasses import replace
@@ -413,8 +414,13 @@ def _run_solve(
     except GeoError as exc:
         session.solve_error = exc.category  # never the exception's own text (CLAUDE.md)
         session.solve_status = "error"
-    except Exception as exc:  # the job must never vanish a user's run without a status
-        session.solve_error = type(exc).__name__
+    except Exception:  # the job must never vanish a user's run without a status
+        # A safe, generic category for the instructor (never the exception's own type or
+        # message, CLAUDE.md) -- the real detail goes to the server log only, student IDs at
+        # most, never names/addresses (logging.exception captures the traceback; nothing here
+        # ever touches student records, so there's nothing personal in it to begin with).
+        logging.exception("solve() failed unexpectedly")
+        session.solve_error = "SOLVE_FAILED"
         session.solve_status = "error"
 
 

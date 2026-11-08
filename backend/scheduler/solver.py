@@ -551,8 +551,10 @@ def _run_tiers(
     least as good as what it achieved, hint the next tier with this tier's solution, repeat.
     `tiers` is `(objective, minimize, cap)`; `cap`, if given, additionally bounds that tier's
     own budget share. If a tier is cut short without even reaching FEASIBLE, the last tier that
-    *did* succeed is kept (`tiers_completed` says how many ran) -- only the first tier finding
-    nothing at all is a hard failure."""
+    *did* succeed is kept (`tiers_completed` says how many ran, 0 if even the first tier found
+    nothing) -- never raises itself: whether "0 tiers completed" is fatal or has a fallback is
+    the caller's call, not this shared loop's (stage 1 has none; stage 2 falls back to stage
+    1's own schedule)."""
     deterministic_time_used = 0.0
     tiers_completed = 0
     possibly_nonreproducible = False
@@ -576,11 +578,7 @@ def _run_tiers(
             possibly_nonreproducible = True
 
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            if last_good_solver is None:
-                raise RuntimeError(
-                    f"solver returned {solver.StatusName(status)} on tier 1: no schedule found"
-                )
-            break  # keep the last tier that succeeded; the rest never ran
+            break  # keep the last tier that succeeded (if any); the rest never ran
 
         all_optimal = all_optimal and status == cp_model.OPTIMAL
         worst_gap = max(worst_gap, _tier_gap(solver, status))
@@ -647,6 +645,31 @@ def _solve_stage1(
                 )
 
     return result, winning, chain_resolved, nodes
+
+
+def _lessons_from_stage1(
+    winning: list[tuple[int, Candidate, int]],
+    chain_resolved: dict[tuple[int, int], bool],
+    locked_indices: set[int],
+) -> list[Lesson]:
+    """Stage 1's own schedule, verbatim (no upgrades, no re-timing) -- stage 2's fallback if
+    its own search ever finds nothing."""
+    by_day: dict[int, list[tuple[int, Candidate, int]]] = defaultdict(list)
+    for idx, cand, start in winning:
+        by_day[cand.day].append((idx, cand, start))
+    for items in by_day.values():
+        items.sort(key=lambda item: item[2])
+
+    lessons: list[Lesson] = []
+    for items in by_day.values():
+        for pos, (idx, cand, start) in enumerate(items):
+            chained = pos > 0 and chain_resolved[(items[pos - 1][0], idx)]
+            lessons.append(Lesson(
+                student_id=cand.student_id, day=cand.day, start=start, end=start + cand.duration,
+                lesson_type=cand.lesson_type, pickup=cand.pickup, drop=cand.drop,
+                chained=chained, locked=idx in locked_indices,
+            ))
+    return lessons
 
 
 def _solve_stage2(
@@ -775,10 +798,14 @@ def _solve_stage2(
     tiers = ((tier_value, False, None), (tier2, True, None), (tier3, True, None))
 
     # Stage 2 is cheap by construction (no circuit); giving it the same total budget as stage 1
-    # is a generous ceiling, not an expectation it'll ever be needed.
+    # is a generous ceiling, not an expectation it'll ever be needed. "Never upgrade anything"
+    # is always a feasible point (it's exactly stage 1's own solution), so stage 2's own search
+    # finding nothing should not happen -- but if it ever does (a solver quirk, not a model
+    # that's actually infeasible), fail safe to stage 1's schedule verbatim rather than losing
+    # the whole solve to it (the job must never vanish a user's run without a usable result).
     result = _run_tiers(model, [], tiers, settings.solver_time_limit_seconds)
     if result.last_good_solver is None:
-        raise RuntimeError("stage 2 (DOUBLE upgrade) found no feasible re-timing")
+        return _lessons_from_stage1(winning, chain_resolved, locked_indices), True
     solver = result.last_good_solver
 
     lessons: list[Lesson] = []
@@ -837,6 +864,9 @@ def solve(
         parsed, settings, travel_minutes, location_for, locked_lessons,
         on_tier_done=stage1_checkpoint,
     )
+    if stage1_result.tiers_completed == 0:
+        # Unlike stage 2, there is no earlier result to fall back to here.
+        raise RuntimeError("stage 1 (fairness tier) found no schedule at all")
 
     lessons, stage2_nonreproducible = _solve_stage2(
         winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,

@@ -372,6 +372,26 @@ def test_solve_without_a_provider_key_reports_a_category_not_an_exception_messag
     assert status["error"] == "NO_KEY"
 
 
+def test_solve_failure_reports_a_safe_category_never_the_exception_type_or_message(monkeypatch):
+    """Any exception from the solve itself (not a known GeoError) must surface as the generic
+    "SOLVE_FAILED" category -- never the exception's own class name or message (CLAUDE.md; a
+    real incident showed the instructor a raw "RuntimeError" with no explanation)."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("some very specific internal detail that must never reach the UI")
+
+    monkeypatch.setattr(main_module, "solve_schedule", explode)
+    _set_minimal_ready_session()
+
+    client.post("/api/solve")
+    status = _wait_for_solve()
+
+    assert status["status"] == "error"
+    assert status["error"] == "SOLVE_FAILED"
+
+
 def test_starting_solve_again_while_running_is_rejected_not_merged(monkeypatch):
     """No two CP-SAT runs at once: a second POST while one is running is rejected outright with
     a clear error, not silently merged into or replacing the one already going."""

@@ -766,6 +766,38 @@ def test_only_tier1_failure_raises(monkeypatch):
         solve(_parsed(student), _settings(), _fixed_travel(0), locations)
 
 
+def test_stage2_failure_falls_back_to_stage1_schedule_instead_of_raising(monkeypatch):
+    """"Never upgrade anything" is always feasible for stage 2 (it's exactly stage 1's own
+    solution) -- if its own search ever finds nothing anyway (an OR-Tools quirk, not a
+    genuinely infeasible model), solve() must still return stage 1's schedule, not crash the
+    whole run (found via a real production incident; the two-stage split must never lose a
+    schedule it already had)."""
+    student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    student2 = _student("S2", [Window(1, 480, 540, (HOME,))])  # a different day: no interaction
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    real_solve = cp_model.CpSolver.Solve
+    calls = {"n": 0}
+
+    def fake_solve(self, model):
+        calls["n"] += 1
+        if calls["n"] > 5:  # stage 1 has 5 tiers; every later call is stage 2's
+            return cp_model.UNKNOWN
+        return real_solve(self, model)
+
+    monkeypatch.setattr(cp_model.CpSolver, "Solve", fake_solve)
+    result = solve(_parsed(student1, student2), _settings(), _fixed_travel(0), locations)
+
+    assert len(result.schedule.lessons) == 2  # stage 1's own schedule, kept
+    assert {lesson.lesson_type for lesson in result.schedule.lessons} == {LessonType.STANDARD}
+    assert result.possibly_nonreproducible is True  # flagged: an unusual fallback happened
+    issues = validate(
+        result.schedule, _parsed(student1, student2), _settings(), travel_minutes=_fixed_travel(0),
+    )
+    assert [i for i in issues if i.severity == Severity.ERROR] == []
+
+
 def test_forced_cutoff_is_deterministic(monkeypatch):
     """The hint/relaxed-constraint machinery added for the graceful cutoff must not itself
     introduce nondeterminism."""

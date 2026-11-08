@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { getSolveStatus, isError, startSolve, type SolveStatus } from '../api'
+import { solveErrorMessage } from '../solveErrorLabels'
 
 interface SolveScreenProps {
   onDone: () => void
@@ -64,7 +65,7 @@ function SolveScreen({ onDone }: SolveScreenProps) {
     return (
       <section>
         <h2>שיבוץ</h2>
-        <p role="alert">השיבוץ נכשל: {status.error}</p>
+        <p role="alert">{solveErrorMessage(status.error ?? '')}</p>
         <button onClick={() => void handleSolve()}>ניסיון חוזר</button>
       </section>
     )
