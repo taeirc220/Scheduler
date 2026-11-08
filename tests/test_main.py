@@ -198,67 +198,93 @@ def test_a_new_upload_clears_requests_and_window_toggles():
     assert all(w["enabled"] for w in first["windows"])
 
 
-def test_working_hours_start_empty_and_unconfirmed():
+def test_working_hours_start_with_sun_thu_defaults_no_blocks_and_unconfirmed():
     session.reset()
     body = client.get("/api/working-hours").json()
-    assert body == {"working_hours": {}, "confirmed": False}
-
-
-def test_set_working_hours_stores_ranges_per_day():
-    session.reset()
-    response = client.post(
-        "/api/working-hours",
-        json={"working_hours": {"0": [{"start": 480, "end": 720}], "5": []}},
-    )
-    body = response.json()
-    assert body["working_hours"]["0"] == [{"start": 480, "end": 720}]
-    assert body["working_hours"]["5"] == []
+    assert body["defaults"] == {
+        str(day): [{"start": 420, "end": 1200}] for day in range(5)
+    }
+    assert body["friday_enabled"] is False
+    assert body["blocks"] == {}
+    assert body["working_hours"]["5"] == []  # Friday off by default
     assert body["confirmed"] is False
 
 
-def test_set_working_hours_rejects_end_before_start():
+def test_set_blocked_ranges_carves_them_out_of_the_default():
+    session.reset()
     response = client.post(
-        "/api/working-hours",
-        json={"working_hours": {"0": [{"start": 720, "end": 480}]}},
+        "/api/working-hours/blocks",
+        json={"blocks": {"0": [{"start": 480, "end": 600}]}},
+    )
+    body = response.json()
+    # Default day 0 is 07:00-20:00; the 08:00-10:00 block splits it in two.
+    assert body["working_hours"]["0"] == [
+        {"start": 420, "end": 480}, {"start": 600, "end": 1200},
+    ]
+    assert body["confirmed"] is False
+
+
+def test_set_blocked_ranges_rejects_end_before_start():
+    response = client.post(
+        "/api/working-hours/blocks",
+        json={"blocks": {"0": [{"start": 720, "end": 480}]}},
     )
     assert response.status_code == 422
 
 
-def test_set_working_hours_rejects_an_out_of_range_day():
+def test_set_blocked_ranges_rejects_an_out_of_range_day():
     response = client.post(
-        "/api/working-hours",
-        json={"working_hours": {"6": [{"start": 480, "end": 720}]}},
+        "/api/working-hours/blocks",
+        json={"blocks": {"6": [{"start": 480, "end": 720}]}},
     )
     assert response.status_code == 422
+
+
+def test_friday_is_off_until_enabled():
+    session.reset()
+    body = client.get("/api/working-hours").json()
+    assert body["working_hours"]["5"] == []
+
+    response = client.post(
+        "/api/working-hours/friday", json={"enabled": True, "hours": [{"start": 540, "end": 720}]},
+    )
+    body = response.json()
+    assert body["friday_enabled"] is True
+    assert body["working_hours"]["5"] == [{"start": 540, "end": 720}]
+    assert body["confirmed"] is False
 
 
 def test_confirm_working_hours():
-    client.post("/api/working-hours", json={"working_hours": {"0": [{"start": 480, "end": 720}]}})
     response = client.post("/api/working-hours/confirm")
     assert response.json()["confirmed"] is True
     assert client.get("/api/working-hours").json()["confirmed"] is True
 
 
 def test_changing_working_hours_after_confirming_requires_reconfirmation():
-    client.post("/api/working-hours", json={"working_hours": {"0": [{"start": 480, "end": 720}]}})
     client.post("/api/working-hours/confirm")
 
     response = client.post(
-        "/api/working-hours", json={"working_hours": {"0": [{"start": 480, "end": 600}]}},
+        "/api/working-hours/blocks", json={"blocks": {"0": [{"start": 480, "end": 600}]}},
     )
 
     assert response.json()["confirmed"] is False
 
 
-def test_working_hours_survive_a_fresh_upload_but_confirmation_does_not():
-    client.post("/api/working-hours", json={"working_hours": {"0": [{"start": 480, "end": 720}]}})
+def test_blocked_ranges_start_empty_each_week_but_friday_setting_does_not():
+    session.reset()
+    client.post("/api/working-hours/blocks", json={"blocks": {"0": [{"start": 480, "end": 600}]}})
+    client.post(
+        "/api/working-hours/friday", json={"enabled": True, "hours": [{"start": 540, "end": 720}]},
+    )
     client.post("/api/working-hours/confirm")
 
     _upload_fixture()  # a fresh "next week" upload
 
     body = client.get("/api/working-hours").json()
-    assert body["working_hours"]["0"] == [{"start": 480, "end": 720}]  # pre-filled, kept
-    assert body["confirmed"] is False  # but must be reconfirmed
+    assert body["blocks"] == {}  # this run's blocks reset
+    assert body["friday_enabled"] is True  # but the Friday setting is pre-filled, kept
+    assert body["friday_hours"] == [{"start": 540, "end": 720}]
+    assert body["confirmed"] is False  # must be reconfirmed
 
 
 # --- Solve (background job, SPEC §12 M4 scope note) -----------------------------------------
@@ -300,7 +326,7 @@ def _set_minimal_ready_session():
         issues=[],
     )
     session.validation_acknowledged = True
-    session.working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),)}
     session.working_hours_confirmed = True
 
 
@@ -557,7 +583,7 @@ def test_school_resolution_in_a_solve_uses_the_places_list(monkeypatch, tmp_path
         issues=[],
     )
     session.validation_acknowledged = True
-    session.working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),)}
     session.working_hours_confirmed = True
 
     client.post("/api/solve")
@@ -706,7 +732,7 @@ def _solve_one_student_two_windows(monkeypatch):
         issues=[],
     )
     session.validation_acknowledged = True
-    session.working_hours = {0: (WorkingRange(0, 24 * 60),), 1: (WorkingRange(0, 24 * 60),)}
+    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),), 1: (WorkingRange(0, 24 * 60),)}
     session.working_hours_confirmed = True
     client.post("/api/solve")
     _wait_for_solve()
@@ -764,7 +790,7 @@ def test_add_lesson_with_an_unresolved_location_is_422(monkeypatch):
         issues=[],
     )
     session.validation_acknowledged = True
-    session.working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),)}
     session.working_hours_confirmed = True
     client.post("/api/solve")
     _wait_for_solve()
@@ -810,7 +836,7 @@ def _solve_one_student_with_mall_known(monkeypatch):
         issues=[],
     )
     session.validation_acknowledged = True
-    session.working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),)}
     session.working_hours_confirmed = True
     client.post("/api/solve")
     _wait_for_solve()
@@ -999,9 +1025,10 @@ def test_solve_after_upload_reuses_the_eagerly_built_week_routing(monkeypatch):
     assert geocode_calls_at_upload > 0
 
     client.post("/api/validation/acknowledge")
+    session.default_working_hours = {d: (WorkingRange(0, 24 * 60),) for d in range(5)}
     client.post(
-        "/api/working-hours",
-        json={"working_hours": {str(d): [{"start": 0, "end": 24 * 60}] for d in range(6)}},
+        "/api/working-hours/friday",
+        json={"enabled": True, "hours": [{"start": 0, "end": 24 * 60}]},
     )
     client.post("/api/working-hours/confirm")
     client.post("/api/solve")

@@ -270,19 +270,66 @@ def toggle_window(student_id: str, index: int, body: SetWindowEnabled) -> dict:
     return _student_requests_dict(student)
 
 
+def _subtract_ranges(
+    ranges: tuple[WorkingRange, ...], blocks: tuple[WorkingRange, ...],
+) -> tuple[WorkingRange, ...]:
+    """Carves each blocked range out of `ranges`, splitting a range in two if a block falls in
+    its middle. `ranges` and `blocks` need not be sorted or non-overlapping."""
+    result: list[WorkingRange] = []
+    for r in ranges:
+        pieces = [(r.start, r.end)]
+        for b in blocks:
+            next_pieces = []
+            for start, end in pieces:
+                if b.end <= start or b.start >= end:
+                    next_pieces.append((start, end))
+                    continue
+                if b.start > start:
+                    next_pieces.append((start, b.start))
+                if b.end < end:
+                    next_pieces.append((b.end, end))
+            pieces = next_pieces
+        result.extend(WorkingRange(start, end) for start, end in pieces if end > start)
+    return tuple(result)
+
+
+def _effective_working_hours() -> dict[int, tuple[WorkingRange, ...]]:
+    """SPEC §5.1: the instructor's default week minus this run's blocked ranges, with Friday
+    (day 5) coming from its own toggle/hours instead of the Sun-Thu defaults."""
+    result = {
+        day: _subtract_ranges(ranges, session.blocked_ranges.get(day, ()))
+        for day, ranges in session.default_working_hours.items()
+    }
+    result[5] = (
+        _subtract_ranges(session.friday_hours, session.blocked_ranges.get(5, ()))
+        if session.friday_enabled else ()
+    )
+    return result
+
+
+def _ranges_dict(ranges_by_day: dict[int, tuple[WorkingRange, ...]]) -> dict:
+    return {
+        str(day): [{"start": r.start, "end": r.end} for r in ranges]
+        for day, ranges in ranges_by_day.items()
+    }
+
+
 def _working_hours_summary() -> dict:
     return {
-        "working_hours": {
-            str(day): [{"start": r.start, "end": r.end} for r in ranges]
-            for day, ranges in session.working_hours.items()
-        },
+        "defaults": _ranges_dict(session.default_working_hours),
+        "friday_enabled": session.friday_enabled,
+        "friday_hours": [{"start": r.start, "end": r.end} for r in session.friday_hours],
+        "blocks": _ranges_dict(session.blocked_ranges),
+        "working_hours": _ranges_dict(_effective_working_hours()),
         "confirmed": session.working_hours_confirmed,
     }
 
 
 @app.get("/api/working-hours")
 def get_working_hours() -> dict:
-    """SPEC §2 step 4 / §5.1: the instructor's own weekly ranges, independent of any upload."""
+    """SPEC §2 step 4 / §5.1: the instructor's default week, Friday toggle, and this run's
+    blocked ranges, plus the effective (defaults minus blocks) hours -- independent of any
+    upload."""
     return _working_hours_summary()
 
 
@@ -297,24 +344,39 @@ class Range(BaseModel):
         return self
 
 
-class SetWorkingHours(BaseModel):
-    working_hours: dict[int, list[Range]]
+class SetBlockedRanges(BaseModel):
+    blocks: dict[int, list[Range]]
 
     @model_validator(mode="after")
-    def _known_days(self) -> "SetWorkingHours":
-        if any(not 0 <= day < len(DAY_HEADERS) for day in self.working_hours):
+    def _known_days(self) -> "SetBlockedRanges":
+        if any(not 0 <= day < len(DAY_HEADERS) for day in self.blocks):
             raise ValueError(f"day must be 0-{len(DAY_HEADERS) - 1}")
         return self
 
 
-@app.post("/api/working-hours")
-def set_working_hours(body: SetWorkingHours) -> dict:
-    """Setting the hours requires reconfirming them before Solve (SPEC §2) -- a day missing
-    from the body, or mapped to an empty list, is a day off (SPEC §5.1)."""
-    session.working_hours = {
+@app.post("/api/working-hours/blocks")
+def set_blocked_ranges(body: SetBlockedRanges) -> dict:
+    """This run's blocked ranges (SPEC §5.1) -- starts empty each week; a day missing from the
+    body, or mapped to an empty list, has no blocks. Requires reconfirming before Solve."""
+    session.blocked_ranges = {
         day: tuple(WorkingRange(r.start, r.end) for r in ranges)
-        for day, ranges in body.working_hours.items()
+        for day, ranges in body.blocks.items()
     }
+    session.working_hours_confirmed = False
+    return _working_hours_summary()
+
+
+class SetFriday(BaseModel):
+    enabled: bool
+    hours: list[Range] = Field(default_factory=list)
+
+
+@app.post("/api/working-hours/friday")
+def set_friday(body: SetFriday) -> dict:
+    """Friday is off unless this toggle is on; `hours` is kept even while off, so turning it
+    back on pre-fills from last use (SPEC §5.1)."""
+    session.friday_enabled = body.enabled
+    session.friday_hours = tuple(WorkingRange(r.start, r.end) for r in body.hours)
     session.working_hours_confirmed = False
     return _working_hours_summary()
 
@@ -375,7 +437,7 @@ def _build_solve_inputs() -> tuple[ParseResult, tuple[Request, ...], Settings, d
         for s in parsed.students
         for lesson_type in session.requests.get(s.id, DEFAULT_REQUEST)
     )
-    settings = Settings(working_hours=session.working_hours)
+    settings = Settings(working_hours=_effective_working_hours())
     places = dict(session.places)
     return parsed, requests, settings, places
 
@@ -676,7 +738,7 @@ def _lesson_at(schedule: Schedule, index: int) -> Lesson:
 def _validate_edit(schedule: Schedule) -> list[Issue]:
     """Every review-screen edit goes through the one rules module (CLAUDE.md) -- never a
     separate, UI-side notion of what's legal."""
-    settings = Settings(working_hours=session.working_hours)
+    settings = Settings(working_hours=_effective_working_hours())
     requested_counts = {
         s.id: len(session.requests.get(s.id, DEFAULT_REQUEST)) for s in session.parsed.students
     }
@@ -792,7 +854,7 @@ def add_lesson(body: AddLesson) -> dict:
     if pickup_location is None or drop_location is None:
         raise HTTPException(status_code=422, detail="LOCATION_UNRESOLVED")
 
-    settings = Settings(working_hours=session.working_hours)
+    settings = Settings(working_hours=_effective_working_hours())
     duration = settings.minutes_for(body.lesson_type)
     new_lesson = Lesson(
         student_id=student.id, day=body.day, start=body.start, end=body.start + duration,
@@ -821,7 +883,7 @@ def change_lesson_type(index: int, body: ChangeLessonType) -> dict:
     if drop_location is None:
         raise HTTPException(status_code=422, detail="LOCATION_UNRESOLVED")
 
-    settings = Settings(working_hours=session.working_hours)
+    settings = Settings(working_hours=_effective_working_hours())
     duration = settings.minutes_for(body.lesson_type)
     lessons = list(schedule.lessons)
     lessons[index] = replace(

@@ -7,3 +7,20 @@ body {
   margin: 0;
   padding: 2rem;
 }
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+th,
+td {
+  border: 1px solid light-dark(#ccc, #444);
+  padding: 0.4rem 0.6rem;
+  text-align: start;
+  vertical-align: top;
+}
+
+tr.requests-row-highlighted {
+  background: light-dark(#fff6d6, #4a4321);
+}

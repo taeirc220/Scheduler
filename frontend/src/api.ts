@@ -223,26 +223,41 @@ export interface WorkingHoursRange {
 }
 
 export interface WorkingHoursSummary {
+  defaults: Record<string, WorkingHoursRange[]>
+  friday_enabled: boolean
+  friday_hours: WorkingHoursRange[]
+  blocks: Record<string, WorkingHoursRange[]>
   working_hours: Record<string, WorkingHoursRange[]>
   confirmed: boolean
 }
 
-export function getWorkingHours(): Promise<WorkingHoursSummary> {
-  return fetch('/api/working-hours').then(asJson<WorkingHoursSummary>)
+export function getWorkingHours(): Promise<ApiResult<WorkingHoursSummary>> {
+  return fetch('/api/working-hours').then(asJsonOrError<WorkingHoursSummary>)
 }
 
-export function setWorkingHours(
-  workingHours: Record<number, WorkingHoursRange[]>,
+export function setBlockedRanges(
+  blocks: Record<number, WorkingHoursRange[]>,
 ): Promise<ApiResult<WorkingHoursSummary>> {
-  return fetch('/api/working-hours', {
+  return fetch('/api/working-hours/blocks', {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify({ working_hours: workingHours }),
+    body: JSON.stringify({ blocks }),
   }).then(asJsonOrError<WorkingHoursSummary>)
 }
 
-export function confirmWorkingHours(): Promise<WorkingHoursSummary> {
+export function setFriday(
+  enabled: boolean,
+  hours: WorkingHoursRange[],
+): Promise<ApiResult<WorkingHoursSummary>> {
+  return fetch('/api/working-hours/friday', {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ enabled, hours }),
+  }).then(asJsonOrError<WorkingHoursSummary>)
+}
+
+export function confirmWorkingHours(): Promise<ApiResult<WorkingHoursSummary>> {
   return fetch('/api/working-hours/confirm', { method: 'POST' }).then(
-    asJson<WorkingHoursSummary>,
+    asJsonOrError<WorkingHoursSummary>,
   )
 }

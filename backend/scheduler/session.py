@@ -14,6 +14,12 @@ from scheduler.routing import HomeResolution, PlaceResolution, WeekRouting
 
 DEFAULT_REQUEST = (LessonType.STANDARD,)  # SPEC §2/§6.3: one STANDARD request per student
 
+# SPEC §5.1: the instructor's default week, before this run's blocked ranges are subtracted.
+# Friday isn't in here -- it's off unless the Friday toggle is on (session.friday_enabled).
+DEFAULT_WORKING_HOURS: dict[int, tuple[WorkingRange, ...]] = {
+    day: (WorkingRange(7 * 60, 20 * 60),) for day in range(5)  # Sunday-Thursday
+}
+
 # The Places list (SPEC §5.2) is the one thing here actually persisted to disk, since it's
 # non-personal (place IDs, aliases, addresses of schools/the mall -- never a student's own
 # data). Lives outside the repo tree's tracked files (.gitignore's `data/`), overridable for
@@ -32,10 +38,19 @@ class Session:
     # window enabled, so these dicts only need to hold what's been *changed* from the default.
     requests: dict[str, tuple[LessonType, ...]] = field(default_factory=dict)
     disabled_windows: set[tuple[str, int]] = field(default_factory=set)  # (student_id, index)
-    # Working hours (SPEC §5.1) are the instructor's own, not the upload's -- they survive a
-    # fresh upload ("pre-filled from last week's run"); only the confirmation needs repeating
-    # each week (SPEC §2: "Solve stays blocked until he confirms them").
-    working_hours: dict[int, tuple[WorkingRange, ...]] = field(default_factory=dict)
+    # Working hours (SPEC §5.1): a default week (Sun-Thu) and the Friday toggle/hours are the
+    # instructor's own settings, not the upload's -- they survive a fresh upload ("pre-filled
+    # from last use"). Blocked ranges are this run's input and start empty each week (session
+    # .reset()). The effective working_hours fed to the solver is defaults minus blocks,
+    # computed on demand (main.py's _effective_working_hours) -- never stored here directly.
+    # Only the confirmation needs repeating each week (SPEC §2: "Solve stays blocked until he
+    # confirms them").
+    default_working_hours: dict[int, tuple[WorkingRange, ...]] = field(
+        default_factory=lambda: dict(DEFAULT_WORKING_HOURS),
+    )
+    friday_enabled: bool = False
+    friday_hours: tuple[WorkingRange, ...] = ()
+    blocked_ranges: dict[int, tuple[WorkingRange, ...]] = field(default_factory=dict)
     working_hours_confirmed: bool = False
     # Places list (SPEC §5.2): survives a fresh upload too, like working_hours -- it's the
     # instructor's own remembered places, not this week's roster. Loaded from PLACES_FILE at
@@ -67,6 +82,7 @@ class Session:
         self.validation_acknowledged = False
         self.requests = {}
         self.disabled_windows = set()
+        self.blocked_ranges = {}
         self.working_hours_confirmed = False
         self.solve_status = "idle"
         self.solve_result = None

@@ -11,15 +11,23 @@ function App() {
   const [summary, setSummary] = useState<ValidationSummary | null>(null)
   const [step, setStep] = useState<Step>('validation')
   const [requests, setRequests] = useState<RequestsList | null>(null)
+  const [requestsError, setRequestsError] = useState('')
 
   // Fetched right after upload (not gated on acknowledging the validation list, SPEC §2 step 2
   // vs step 3 -- this is just a display lookup, not entering the requests screen) so student
   // names are available to show instead of IDs everywhere, including the validation screen.
   useEffect(() => {
     if (summary === null) return
-    void getRequests().then((result) => {
-      if (!isError(result)) setRequests(result)
-    })
+    getRequests()
+      .then((result) => {
+        if (isError(result)) {
+          setRequestsError(result.error)
+        } else {
+          setRequestsError('')
+          setRequests(result)
+        }
+      })
+      .catch(() => setRequestsError('תקלת תקשורת עם השרת'))
   }, [summary])
 
   const studentNames: Record<string, string> = Object.fromEntries(
@@ -55,6 +63,12 @@ function App() {
             setStep('requests')
           }}
         />
+      )}
+      {summary !== null && step === 'requests' && requestsError && (
+        <p role="alert">לא ניתן לטעון את רשימת הבקשות: {requestsError}</p>
+      )}
+      {summary !== null && step === 'requests' && !requestsError && requests === null && (
+        <p role="status">טוען בקשות…</p>
       )}
       {summary !== null && step === 'requests' && requests !== null && (
         <RequestsScreen
