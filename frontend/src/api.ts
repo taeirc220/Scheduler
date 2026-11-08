@@ -2,6 +2,8 @@
 // expected "not ready yet" state (e.g. no upload); that's modeled here, not thrown as an
 // exception -- only a genuine network/HTTP failure throws.
 
+import { ruleIssueLabel } from './ruleIssueLabels'
+
 export interface Issue {
   severity: 'error' | 'warning'
   code: string
@@ -328,7 +330,9 @@ async function asEditResult<T>(response: Response): Promise<ApiResult<T>> {
       if (typeof value === 'string') {
         message = value
       } else if (Array.isArray(value)) {
-        message = (value as Issue[]).map((issue) => issue.detail || issue.code).join('; ')
+        message = (value as Issue[])
+          .map((issue) => `${ruleIssueLabel(issue.code)}${issue.detail ? ` (${issue.detail})` : ''}`)
+          .join('; ')
       }
     } catch {
       // keep statusText
