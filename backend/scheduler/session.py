@@ -72,6 +72,12 @@ class Session:
     solve_result: SolveResult | None = None
     solve_error: str | None = None
     solve_started_at: float | None = None
+    # Wall-clock seconds the completed solve actually took (SPEC §10's run-details sheet wants
+    # both this and `solve_result.deterministic_time_used` -- the latter is the stable,
+    # comparable number; this one is for reference only, SPEC §11). `solve_started_at` alone
+    # isn't enough once the job is done, since it's never cleared mid-run (SPEC §12 M4's
+    # "elapsed_seconds" needs it live) and gets reset on the next solve's own start.
+    solve_wall_seconds: float | None = None
     solve_thread: threading.Thread | None = None
     # This week's resolved locations/drive times (SPEC §9, M3.5), kept so a review-screen edit
     # that adds a lesson, or a partial re-solve, can reuse it with zero further provider calls
@@ -98,6 +104,7 @@ class Session:
         self.solve_result = None
         self.solve_error = None
         self.solve_started_at = None
+        self.solve_wall_seconds = None
         self.solve_thread = None
         self.week_routing = None
         self.home_resolutions = {}

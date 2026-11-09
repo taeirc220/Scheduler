@@ -430,6 +430,10 @@ def _run_solve(
             on_checkpoint=lambda checkpoint: setattr(session, "solve_result", checkpoint),
         )
         session.solve_status = "done"
+        session.solve_wall_seconds = (
+            time.monotonic() - session.solve_started_at
+            if session.solve_started_at is not None else None
+        )
     except GeoError as exc:
         session.solve_error = exc.category  # never the exception's own text (CLAUDE.md)
         session.solve_status = "error"
@@ -460,6 +464,7 @@ def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
     session.solve_status = "running"
     session.solve_error = None
     session.solve_started_at = time.monotonic()
+    session.solve_wall_seconds = None
     session.solve_thread = threading.Thread(
         target=_run_solve,
         args=(parsed, settings, places, locked_lessons, week_routing),

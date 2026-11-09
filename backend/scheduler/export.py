@@ -1,0 +1,367 @@
+"""The Excel export (SPEC §10, M5): the one artifact the instructor actually sends students --
+everything upstream (parsing, solving, review) only ever produces an in-memory schedule.
+`build_workbook` is pure (every input explicit, no session reads) so it can be tested without
+the API; `main.py`'s `/api/export` endpoint is the only caller that touches `session`.
+"""
+
+import io
+from datetime import date, timedelta
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font
+from openpyxl.worksheet.page import PageMargins
+from openpyxl.worksheet.pagebreak import Break
+from openpyxl.worksheet.worksheet import Worksheet
+
+from scheduler.models import (
+    DAY_HEADERS,
+    Lesson,
+    Location,
+    ParseResult,
+    Place,
+    Schedule,
+    Settings,
+    SolveResult,
+    Student,
+)
+from scheduler.places import PlaceEntry
+from scheduler.routing import HomeResolution
+from scheduler.rules import TravelMinutes, drive_minutes
+
+# Bare day names (no "יום" prefix -- that's its own column), Sunday first, matching DAY_HEADERS'
+# own order (SPEC §4).
+_DAY_NAMES = ("ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי")
+
+_PLACE_FALLBACK = {Place.HOME: "בית", Place.MALL: "קניון איילון", Place.SCHOOL: "בית הספר"}
+_LESSON_TYPE_LABELS = {"STANDARD": "שיעור וחצי", "DOUBLE": "שיעור כפול"}
+
+# Mirrors frontend/src/reasonLabels.ts exactly (SPEC §7) -- duplicated, not shared, since one is
+# TypeScript and one is Python.
+_REASON_LABELS = {
+    "NO_AVAILABILITY": "לא הציע זמינות כלל",
+    "WINDOW_TOO_SHORT": "כל החלונות שהציע קצרים מכדי להכיל שיעור",
+    "ADDRESS_MISSING_OR_FAILED": "כתובת הבית חסרה או לא אומתה",
+    "PLACE_UNRESOLVED": "מקום (קניון או בית ספר) לא זוהה ברשימת המקומות",
+    "LOCATION_UNVERIFIED": "מיקום לא אומת",
+    "OUTSIDE_WORKING_HOURS": "כל האפשרויות יוצאות משעות העבודה",
+    "NO_FREE_SLOT": "לא נמצא מקום פנוי -- האפשרויות הפנויות הלכו לשיעורים בעלי ערך גבוה יותר",
+}
+_DETAIL_LABELS = {"mall": "קניון", "school": "בית ספר"}
+
+_WEEKLY_HEADER = (
+    "תאריך", "יום", "שעת התחלה", "שעת סיום", "תלמיד/ה", "סוג שיעור", "איסוף", "הורדה",
+    "מחובר/נפרד", "זמן מעבר (דק')",
+)
+
+
+def _format_time(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def _place_display(location: Location, places_by_id: dict[str, PlaceEntry]) -> str:
+    """The specific place a pickup/drop-off means to the instructor (not just its type):
+    a school's own name, the mall's name, or "בית" for a home -- never the student's actual
+    home address (CLAUDE.md: home addresses are never persisted, and aren't shown here either,
+    even transiently in an exported file)."""
+    if location.place == Place.HOME:
+        return _PLACE_FALLBACK[Place.HOME]
+    place_id = location.key.split(":", 1)[1]
+    entry = places_by_id.get(place_id)
+    if entry is not None and entry.aliases:
+        return entry.aliases[0]
+    return _PLACE_FALLBACK[location.place]
+
+
+def _leg_minutes(
+    prev: Lesson, curr: Lesson, settings: Settings, travel_minutes: TravelMinutes,
+) -> float | None:
+    """The same leg definition `rules.py` validates against (SPEC §6.1): chained measures the
+    next student's own pickup-to-prev's-drop leg; unchained measures the instructor's alone
+    drive from prev's drop to next's pickup."""
+    if curr.chained:
+        return drive_minutes(curr.pickup, prev.drop, travel_minutes, settings)
+    return drive_minutes(prev.drop, curr.pickup, travel_minutes, settings)
+
+
+def _by_day_sorted(schedule: Schedule) -> dict[int, list[Lesson]]:
+    by_day: dict[int, list[Lesson]] = {}
+    for lesson in schedule.lessons:
+        by_day.setdefault(lesson.day, []).append(lesson)
+    return {
+        day: sorted(lessons, key=lambda lesson: lesson.start) for day, lessons in by_day.items()
+    }
+
+
+def _weekly_row(
+    lesson: Lesson, leg: float | None, week_start: date, students_by_id: dict[str, Student],
+    places_by_id: dict[str, PlaceEntry],
+) -> tuple:
+    student = students_by_id.get(lesson.student_id)
+    name = student.name if student is not None else lesson.student_id
+    return (
+        week_start + timedelta(days=lesson.day),
+        DAY_HEADERS[lesson.day].removeprefix("יום "),
+        _format_time(lesson.start),
+        _format_time(lesson.end),
+        name,
+        _LESSON_TYPE_LABELS[lesson.lesson_type.value],
+        _place_display(lesson.pickup, places_by_id),
+        _place_display(lesson.drop, places_by_id),
+        "מחובר" if lesson.chained else "נפרד",
+        leg if leg is not None else "",
+    )
+
+
+def _write_header(sheet: Worksheet, header: tuple) -> None:
+    sheet.append(header)
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+    sheet.sheet_view.rightToLeft = True
+    sheet.freeze_panes = "A2"
+    for index, title in enumerate(header, start=1):
+        sheet.column_dimensions[sheet.cell(row=1, column=index).column_letter].width = max(
+            12, min(40, len(str(title)) + 4),
+        )
+
+
+def _weekly_sheet(
+    workbook: Workbook, schedule: Schedule, settings: Settings, travel_minutes: TravelMinutes,
+    week_start: date, students_by_id: dict[str, Student], places_by_id: dict[str, PlaceEntry],
+) -> None:
+    sheet = workbook.active
+    sheet.title = "לו\"ז שבועי"
+    _write_header(sheet, _WEEKLY_HEADER)
+    for lessons in _by_day_sorted(schedule).values():
+        for index, lesson in enumerate(lessons):
+            leg = _leg_minutes(lessons[index - 1], lesson, settings, travel_minutes) \
+                if index > 0 else None
+            row = _weekly_row(lesson, leg, week_start, students_by_id, places_by_id)
+            sheet.append(row)
+    for row in sheet.iter_rows(min_row=2, min_col=1, max_col=1):
+        row[0].number_format = "DD/MM/YYYY"
+
+
+def _by_student_sheet(
+    workbook: Workbook, schedule: Schedule, settings: Settings, travel_minutes: TravelMinutes,
+    unscheduled_by_student: dict[str, str], week_start: date, students: list[Student],
+    places_by_id: dict[str, PlaceEntry],
+) -> None:
+    sheet = workbook.create_sheet("לפי תלמיד")
+    _write_header(sheet, (*_WEEKLY_HEADER, "הערה"))
+
+    by_day = _by_day_sorted(schedule)
+    leg_by_lesson: dict[int, float | None] = {}
+    for lessons in by_day.values():
+        for index, lesson in enumerate(lessons):
+            leg_by_lesson[id(lesson)] = (
+                _leg_minutes(lessons[index - 1], lesson, settings, travel_minutes)
+                if index > 0 else None
+            )
+    students_by_id = {s.id: s for s in students}
+
+    rows: list[tuple] = []
+    for student in sorted(students, key=lambda s: s.name):
+        lessons = sorted(
+            (lesson for lesson in schedule.lessons if lesson.student_id == student.id),
+            key=lambda lesson: (lesson.day, lesson.start),
+        )
+        if not lessons:
+            note = f"לא שובץ: {unscheduled_by_student.get(student.id, '')}"
+            rows.append((None, "", "", "", student.name, "", "", "", "", "", note))
+            continue
+        for lesson in lessons:
+            row = _weekly_row(
+                lesson, leg_by_lesson[id(lesson)], week_start, students_by_id, places_by_id,
+            )
+            rows.append((*row, ""))
+    for row in rows:
+        sheet.append(row)
+    for row in sheet.iter_rows(min_row=2, min_col=1, max_col=1):
+        if row[0].value is not None:
+            row[0].number_format = "DD/MM/YYYY"
+
+
+def _unscheduled_sheet(
+    workbook: Workbook, result: SolveResult, students_by_id: dict[str, Student],
+) -> None:
+    sheet = workbook.create_sheet("לא שובצו")
+    _write_header(sheet, ("תלמיד/ה", "סיבה", "פירוט"))
+    for item in result.unscheduled:
+        student = students_by_id.get(item.student_id)
+        name = student.name if student is not None else item.student_id
+        detail = _DETAIL_LABELS.get(item.detail, item.detail)
+        sheet.append((name, _REASON_LABELS.get(item.reason, item.reason), detail))
+
+
+def _messages_sheet(
+    workbook: Workbook, schedule: Schedule, week_start: date, students: list[Student],
+    places_by_id: dict[str, PlaceEntry],
+) -> None:
+    """A ready-to-copy Hebrew message per student listing their lessons this week -- the
+    instructor sends these manually (SPEC §8's Q14 decision: v1 never sends anything itself)."""
+    sheet = workbook.create_sheet("הודעות")
+    _write_header(sheet, ("תלמיד/ה", "הודעה"))
+    sheet.column_dimensions["B"].width = 60
+    by_day = _by_day_sorted(schedule)
+    for student in sorted(students, key=lambda s: s.name):
+        lessons = sorted(
+            (
+                lesson for day_lessons in by_day.values() for lesson in day_lessons
+                if lesson.student_id == student.id
+            ),
+            key=lambda lesson: (lesson.day, lesson.start),
+        )
+        if not lessons:
+            continue
+        lines = [f"שלום {student.name},", "השיעורים שלך השבוע:"]
+        for lesson in lessons:
+            lesson_date = (week_start + timedelta(days=lesson.day)).strftime("%d/%m")
+            lines.append(
+                f"יום {_DAY_NAMES[lesson.day]} ({lesson_date}), "
+                f"{_format_time(lesson.start)}-{_format_time(lesson.end)}: "
+                f"{_LESSON_TYPE_LABELS[lesson.lesson_type.value]}, "
+                f"איסוף מ{_place_display(lesson.pickup, places_by_id)}",
+            )
+        lines.append("בהצלחה!")
+        message = "\n".join(lines)
+        sheet.append((student.name, message))
+        sheet.cell(row=sheet.max_row, column=2).alignment = Alignment(wrap_text=True)
+
+
+_PRINT_HEADER = (
+    "שעת התחלה", "שעת סיום", "תלמיד/ה", "סוג שיעור", "איסוף", "הורדה", "מחובר/נפרד",
+    "זמן מעבר (דק')",
+)
+
+
+def _print_view_sheet(
+    workbook: Workbook, schedule: Schedule, settings: Settings, travel_minutes: TravelMinutes,
+    week_start: date, students_by_id: dict[str, Student], places_by_id: dict[str, PlaceEntry],
+) -> None:
+    """A print-friendly daily view (SPEC §10): one page per day, landscape, the header row
+    repeated on every printed page -- for the instructor to print and carry, not to scroll."""
+    sheet = workbook.create_sheet("תצוגה להדפסה")
+    sheet.sheet_view.rightToLeft = True
+    sheet.page_setup.orientation = "landscape"
+    sheet.page_margins = PageMargins(left=0.5, right=0.5, top=0.5, bottom=0.5)
+    sheet.print_title_rows = "1:1"
+
+    by_day = _by_day_sorted(schedule)
+    days = sorted(by_day)
+    sheet.append(("יום", "שעת התחלה", "שעת סיום", "תלמיד/ה", "סוג שיעור", "איסוף", "הורדה",
+                   "מחובר/נפרד", "זמן מעבר (דק')"))
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+    sheet.freeze_panes = "A2"
+
+    for day in days:
+        lessons = by_day[day]
+        day_date = (week_start + timedelta(days=day)).strftime("%d/%m/%Y")
+        day_label = f"יום {_DAY_NAMES[day]} ({day_date})"
+        for index, lesson in enumerate(lessons):
+            leg = _leg_minutes(lessons[index - 1], lesson, settings, travel_minutes) \
+                if index > 0 else None
+            student = students_by_id.get(lesson.student_id)
+            name = student.name if student is not None else lesson.student_id
+            sheet.append((
+                day_label if index == 0 else "",
+                _format_time(lesson.start), _format_time(lesson.end), name,
+                _LESSON_TYPE_LABELS[lesson.lesson_type.value],
+                _place_display(lesson.pickup, places_by_id),
+                _place_display(lesson.drop, places_by_id),
+                "מחובר" if lesson.chained else "נפרד",
+                leg if leg is not None else "",
+            ))
+        if day != days[-1]:
+            sheet.row_breaks.append(Break(id=sheet.max_row))
+
+
+_STATUS_LABELS = {"OPTIMAL": "אופטימלי (הוכח שאין טוב יותר)", "FEASIBLE": "תקין"}
+
+
+def _run_details_sheet(
+    workbook: Workbook, result: SolveResult, settings: Settings, week_start: date,
+    deterministic_time_used: float, wall_seconds: float | None,
+    home_resolutions: dict[str, HomeResolution], students_by_id: dict[str, Student],
+    generated_at: str,
+) -> None:
+    sheet = workbook.create_sheet("פרטי הרצה")
+    _write_header(sheet, ("פרט", "ערך"))
+    sheet.column_dimensions["A"].width = 40
+    sheet.column_dimensions["B"].width = 50
+
+    overridden_names = [
+        students_by_id[sid].name
+        for sid, resolution in home_resolutions.items()
+        if resolution.status == "overridden" and sid in students_by_id
+    ]
+
+    rows: list[tuple[str, object]] = [
+        ("תאריך תחילת השבוע", week_start.strftime("%d/%m/%Y")),
+        ("סטטוס פתרון", _STATUS_LABELS.get(result.status, result.status)),
+        ("שלבים שהושלמו", f"{result.tiers_completed} מתוך 5"),
+        ("זמן דטרמיניסטי (שניות)", round(deterministic_time_used, 2)),
+        ("זמן שעון (שניות)", round(wall_seconds, 1) if wall_seconds is not None else "לא נמדד"),
+        (
+            "ייתכן שאינו משתכפל בדיוק בהרצה חוזרת",
+            "כן" if result.possibly_nonreproducible else "לא",
+        ),
+        ("משך שיעור וחצי (דק')", settings.standard_minutes),
+        ("משך שיעור כפול (דק')", settings.double_minutes),
+        ("זמן מעבר מקסימלי (דק')", settings.transfer_max_minutes),
+        ("זמן מעבר רצוי (דק')", settings.transfer_target_minutes),
+        ("חציצת איסוף (דק')", settings.pickup_buffer_minutes),
+        (
+            "כתובות שאושרו באופן חריג (מיקום לא מאומת)",
+            ", ".join(overridden_names) if overridden_names else "אין",
+        ),
+        ("חותמת זמן", generated_at),
+    ]
+    for row in rows:
+        sheet.append(row)
+
+
+def build_workbook(
+    parsed: ParseResult,
+    result: SolveResult,
+    settings: Settings,
+    travel_minutes: TravelMinutes,
+    week_start: date,
+    places: dict[str, PlaceEntry],
+    home_resolutions: dict[str, HomeResolution],
+    deterministic_time_used: float,
+    wall_seconds: float | None,
+    generated_at: str,
+) -> bytes:
+    """The full export workbook (SPEC §10): one sheet per artifact, all RTL. Pure function --
+    every input explicit, so this is testable without a running session."""
+    students_by_id = {s.id: s for s in parsed.students}
+    places_by_id = {entry.place_id: entry for entry in places.values()}
+    unscheduled_by_student = {
+        item.student_id: _REASON_LABELS.get(item.reason, item.reason)
+        for item in result.unscheduled
+    }
+
+    workbook = Workbook()
+    _weekly_sheet(
+        workbook, result.schedule, settings, travel_minutes, week_start, students_by_id,
+        places_by_id,
+    )
+    _by_student_sheet(
+        workbook, result.schedule, settings, travel_minutes, unscheduled_by_student, week_start,
+        parsed.students, places_by_id,
+    )
+    _unscheduled_sheet(workbook, result, students_by_id)
+    _print_view_sheet(
+        workbook, result.schedule, settings, travel_minutes, week_start, students_by_id,
+        places_by_id,
+    )
+    _messages_sheet(workbook, result.schedule, week_start, parsed.students, places_by_id)
+    _run_details_sheet(
+        workbook, result, settings, week_start, deterministic_time_used, wall_seconds,
+        home_resolutions, students_by_id, generated_at,
+    )
+
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()

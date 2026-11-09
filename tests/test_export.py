@@ -1,0 +1,333 @@
+"""Tests for the Excel export (SPEC §10, M5)."""
+
+import io
+from datetime import date
+from pathlib import Path
+
+from openpyxl import load_workbook
+
+from scheduler.export import build_workbook
+from scheduler.models import (
+    Lesson,
+    LessonType,
+    Location,
+    ParseResult,
+    Place,
+    Schedule,
+    Settings,
+    SolveResult,
+    Student,
+    Unscheduled,
+    Window,
+    WorkingRange,
+)
+from scheduler.parser import parse_workbook
+from scheduler.places import PlaceEntry
+from scheduler.routing import HomeResolution
+from scheduler.solver import build_candidates, solve
+
+FIXTURE = Path(__file__).parent / "fixtures" / "sample_week_anonymized.xlsx"
+
+
+def _settings(**overrides):
+    base = {"working_hours": {day: (WorkingRange(0, 24 * 60),) for day in range(6)}}
+    base.update(overrides)
+    return Settings(**base)
+
+
+def _student(student_id, name, windows):
+    return Student(id=student_id, name=name, row=2, windows=tuple(windows))
+
+
+def _home(student_id):
+    return Location(Place.HOME, f"home:{student_id}", verified=True)
+
+
+def _fixed_travel(minutes):
+    return lambda origin, destination: minutes
+
+
+def _workbook_sheets(data: bytes) -> dict:
+    wb = load_workbook(io.BytesIO(data))
+    return {name: wb[name] for name in wb.sheetnames}
+
+
+def _rows(sheet, skip_header=True):
+    rows = list(sheet.iter_rows(values_only=True))
+    return rows[1:] if skip_header else rows
+
+
+def _basic_export(lessons, students, unscheduled=(), places=None, home_resolutions=None):
+    parsed = ParseResult(students=students, issues=[])
+    result = SolveResult(
+        schedule=Schedule(tuple(lessons)), status="FEASIBLE", objective_gap=0.1,
+        unscheduled=tuple(unscheduled), tiers_completed=3, deterministic_time_used=10.0,
+        possibly_nonreproducible=False,
+    )
+    settings = _settings()
+    data = build_workbook(
+        parsed, result, settings, _fixed_travel(5), date(2026, 11, 15),
+        places or {}, home_resolutions or {}, 10.0, 20.0, "2026-11-15T09:00:00",
+    )
+    return _workbook_sheets(data)
+
+
+# --- sheet structure ----------------------------------------------------------------------------
+
+
+def test_all_sheets_are_right_to_left():
+    student = _student("S1", "דנה", [Window(0, 480, 540, (Place.HOME,))])
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    sheets = _basic_export([lesson], [student])
+    assert sheets  # sanity: at least one sheet
+    for sheet in sheets.values():
+        assert sheet.sheet_view.rightToLeft is True
+
+
+def test_sheet_names_match_spec():
+    student = _student("S1", "דנה", [Window(0, 480, 540, (Place.HOME,))])
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    sheets = _basic_export([lesson], [student])
+    assert set(sheets) == {
+        'לו"ז שבועי', "לפי תלמיד", "לא שובצו", "תצוגה להדפסה", "הודעות", "פרטי הרצה",
+    }
+
+
+# --- weekly sheet --------------------------------------------------------------------------------
+
+
+def test_weekly_sheet_has_the_right_date_and_fields():
+    student = _student("S1", "דנה כהן", [Window(0, 480, 540, (Place.HOME,))])
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"), chained=False,
+    )
+    sheets = _basic_export([lesson], [student])
+    rows = _rows(sheets['לו"ז שבועי'])
+    assert len(rows) == 1
+    row = rows[0]
+    assert row[0].date() == date(2026, 11, 15)  # day 0 == week_start itself
+    assert row[1] == "ראשון"
+    assert row[2] == "08:00"
+    assert row[3] == "09:00"
+    assert row[4] == "דנה כהן"
+    assert row[5] == "שיעור וחצי"
+    assert row[6] == "בית"
+    assert row[7] == "בית"
+    assert row[8] == "נפרד"
+    assert row[9] is None  # first lesson of the day: no leg
+
+
+def test_weekly_sheet_date_offsets_by_day():
+    student = _student("S1", "דנה", [Window(2, 480, 540, (Place.HOME,))])
+    lesson = Lesson(
+        student_id="S1", day=2, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    sheets = _basic_export([lesson], [student])
+    rows = _rows(sheets['לו"ז שבועי'])
+    assert rows[0][0].date() == date(2026, 11, 17)  # week_start + 2 days
+    assert rows[0][1] == "שלישי"
+
+
+def test_weekly_sheet_leg_minutes_chained_vs_unchained():
+    student_a = _student("A", "א", [Window(0, 480, 540, (Place.HOME,))])
+    student_b = _student("B", "ב", [Window(0, 480, 600, (Place.HOME,))])
+    first = Lesson(
+        student_id="A", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("A"), drop=_home("A"), chained=False,
+    )
+    chained_next = Lesson(
+        student_id="B", day=0, start=540, end=600, lesson_type=LessonType.STANDARD,
+        pickup=_home("B"), drop=_home("B"), chained=True,
+    )
+    sheets = _basic_export([first, chained_next], [student_a, student_b])
+    rows = _rows(sheets['לו"ז שבועי'])
+    assert rows[0][9] is None
+    assert rows[1][8] == "מחובר"
+    assert rows[1][9] == 5  # _fixed_travel(5): the chain leg is 5 minutes
+
+
+# --- by-student sheet ----------------------------------------------------------------------------
+
+
+def test_by_student_sheet_marks_zero_lesson_students():
+    scheduled = _student("S1", "דנה", [Window(0, 480, 540, (Place.HOME,))])
+    unscheduled_student = _student("S2", "יוסי", [Window(0, 480, 540, (Place.HOME,))])
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    sheets = _basic_export(
+        [lesson], [scheduled, unscheduled_student],
+        unscheduled=[Unscheduled(student_id="S2", reason="NO_FREE_SLOT")],
+    )
+    rows = _rows(sheets["לפי תלמיד"])
+    by_name = {row[4]: row for row in rows}
+    assert "לא שובץ" in by_name["יוסי"][-1]
+    assert by_name["דנה"][-1] is None  # a scheduled student's row has no note
+
+
+def test_by_student_sheet_sorted_by_name_then_chronological():
+    s_b = _student(
+        "B", "ב", [Window(0, 480, 540, (Place.HOME,)), Window(1, 480, 540, (Place.HOME,))],
+    )
+    s_a = _student("A", "א", [Window(0, 480, 540, (Place.HOME,))])
+    lessons = [
+        Lesson(student_id="B", day=1, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("B"), drop=_home("B")),
+        Lesson(student_id="B", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("B"), drop=_home("B")),
+        Lesson(student_id="A", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("A"), drop=_home("A")),
+    ]
+    sheets = _basic_export(lessons, [s_b, s_a])
+    rows = _rows(sheets["לפי תלמיד"])
+    names_and_days = [(row[4], row[1]) for row in rows]
+    assert names_and_days == [("א", "ראשון"), ("ב", "ראשון"), ("ב", "שני")]
+
+
+# --- unscheduled sheet ---------------------------------------------------------------------------
+
+
+def test_unscheduled_sheet_translates_reason_and_detail():
+    student = _student("S1", "דנה", [Window(0, 480, 540, (Place.SCHOOL,))])
+    sheets = _basic_export(
+        [], [student],
+        unscheduled=[Unscheduled(student_id="S1", reason="PLACE_UNRESOLVED", detail="school")],
+    )
+    rows = _rows(sheets["לא שובצו"])
+    assert rows == [("דנה", "מקום (קניון או בית ספר) לא זוהה ברשימת המקומות", "בית ספר")]
+
+
+# --- place display (not just the type) -----------------------------------------------------------
+
+
+def test_pickup_drop_show_the_specific_place_name():
+    student = _student("S1", "דנה", [Window(0, 480, 600, (Place.SCHOOL,))])
+    school = Location(Place.SCHOOL, "place:school1", verified=True)
+    mall = Location(Place.MALL, "place:mall1", verified=True)
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=560, lesson_type=LessonType.DOUBLE,
+        pickup=school, drop=mall,
+    )
+    places = {
+        "school1": PlaceEntry(place_id="school1", address="x", aliases=("תיכון עירוני",)),
+        "mall1": PlaceEntry(place_id="mall1", address="y", aliases=("קניון איילון",)),
+    }
+    sheets = _basic_export([lesson], [student], places=places)
+    rows = _rows(sheets['לו"ז שבועי'])
+    assert rows[0][6] == "תיכון עירוני"
+    assert rows[0][7] == "קניון איילון"
+
+
+def test_unknown_place_falls_back_to_its_type_label():
+    student = _student("S1", "דנה", [Window(0, 480, 540, (Place.MALL,))])
+    mall = Location(Place.MALL, "place:unknown", verified=True)
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=mall, drop=mall,
+    )
+    sheets = _basic_export([lesson], [student], places={})
+    rows = _rows(sheets['לו"ז שבועי'])
+    assert rows[0][6] == "קניון איילון"
+
+
+# --- messages sheet -------------------------------------------------------------------------------
+
+
+def test_messages_sheet_lists_every_lesson_for_a_scheduled_student_only():
+    scheduled = _student("S1", "דנה", [Window(0, 480, 540, (Place.HOME,))])
+    unscheduled_student = _student("S2", "יוסי", [Window(0, 480, 540, (Place.HOME,))])
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    sheets = _basic_export(
+        [lesson], [scheduled, unscheduled_student],
+        unscheduled=[Unscheduled(student_id="S2", reason="NO_FREE_SLOT")],
+    )
+    rows = _rows(sheets["הודעות"])
+    assert len(rows) == 1  # only the scheduled student gets a message
+    name, message = rows[0]
+    assert name == "דנה"
+    assert "דנה" in message
+    assert "08:00-09:00" in message
+    assert "שיעור וחצי" in message
+
+
+# --- run details sheet ----------------------------------------------------------------------------
+
+
+def test_run_details_sheet_reports_overrides_and_status():
+    student = _student("S1", "דנה", [Window(0, 480, 540, (Place.HOME,))])
+    sheets = _basic_export(
+        [], [student],
+        home_resolutions={"S1": HomeResolution(student_id="S1", outcome="WRONG", overridden=True)},
+    )
+    rows = dict(_rows(sheets["פרטי הרצה"], skip_header=False))
+    assert rows["תאריך תחילת השבוע"] == "15/11/2026"
+    assert rows["סטטוס פתרון"] == "תקין"
+    assert rows["שלבים שהושלמו"] == "3 מתוך 5"
+    assert rows["כתובות שאושרו באופן חריג (מיקום לא מאומת)"] == "דנה"
+
+
+# --- print view --------------------------------------------------------------------------------
+
+
+def test_print_view_is_landscape_with_a_page_break_between_days():
+    student = _student(
+        "S1", "דנה", [Window(0, 480, 540, (Place.HOME,)), Window(1, 480, 540, (Place.HOME,))],
+    )
+    lessons = [
+        Lesson(student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("S1"), drop=_home("S1")),
+        Lesson(student_id="S1", day=1, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("S1"), drop=_home("S1")),
+    ]
+    sheets = _basic_export(lessons, [student])
+    sheet = sheets["תצוגה להדפסה"]
+    assert sheet.page_setup.orientation == "landscape"
+    assert len(sheet.row_breaks.brk) == 1  # one break, between the two days
+
+
+# --- fixture integration ------------------------------------------------------------------------
+
+
+def test_fixture_end_to_end_export_has_no_crashes_and_covers_every_student():
+    """One integration test against the real anonymised fixture (matches the other modules'
+    own pattern): parse -> solve -> export, with no network (a fixed travel_minutes double).
+    A small subset of students, like `test_fixture_solve_is_fast_and_validate_clean` in
+    test_solver.py -- export correctness doesn't need the full roster or solve quality, just a
+    real-shaped schedule to format."""
+    full = parse_workbook(FIXTURE)
+    parsed = ParseResult(students=full.students[:8], issues=full.issues)
+    locations = {
+        (s.id, place): Location(place, f"{place.value}:{s.id}", verified=True)
+        for s in parsed.students for place in (Place.HOME, Place.MALL, Place.SCHOOL)
+    }
+
+    def location_for(student, place):
+        return locations.get((student.id, place))
+
+    settings = _settings(working_hours={day: (WorkingRange(7 * 60, 21 * 60),) for day in range(6)})
+    candidates = build_candidates(parsed, settings, location_for)
+    assert candidates  # sanity: the fixture does produce candidates
+    result = solve(parsed, settings, _fixed_travel(7), location_for)
+
+    data = build_workbook(
+        parsed, result, settings, _fixed_travel(7), date(2026, 11, 15), {}, {},
+        result.deterministic_time_used, 30.0, "2026-11-15T09:00:00",
+    )
+    sheets = _workbook_sheets(data)
+    weekly_names = {row[4] for row in _rows(sheets['לו"ז שבועי'])}
+    student_names = {s.name for s in parsed.students if s.name}
+    assert weekly_names <= student_names
+    by_student_names = {row[4] for row in _rows(sheets["לפי תלמיד"])}
+    assert by_student_names == student_names
