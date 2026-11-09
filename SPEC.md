@@ -179,6 +179,23 @@ The instructor confirmed these don't need a rule or setting: a mandatory break (
 - The acknowledged list of dropped or excluded items (§4) stays reachable from the review screen, and excluded students are shown next to the unscheduled requests, so nobody disappears from the schedule without a visible reason.
 - Save/restore the working state as a downloadable project file (`.json`) so the instructor can continue later without server-side storage.
 
+**Planned visual design pass (not yet scheduled).** Found testing the Solve/Review screens
+against the real week (2026-11-09); recorded here so they aren't lost, not yet actioned:
+
+- **Address repair is unclear to a non-technical user.** Next to each option, say in plain
+  Hebrew what happens: pick the suggestion (recommended if street and number match), override
+  (the student is scheduled, but drive times may be inaccurate), skip (this student won't be
+  scheduled). Show the address as typed next to the suggestion. Pinning by latitude/longitude is
+  unusable for the instructor: replace it with a map click, or remove it.
+- The review screen shows the long student ID next to every name again; it should be a tooltip
+  only (as on the other screens).
+- **"סטטוס: חלקי" reads as a failure.** Replace it with plain Hebrew (e.g. the schedule is
+  valid; the search stopped before proving no better one exists), or hide it unless something
+  needs attention.
+- The review table is cluttered: move/swap/lock/delete controls on every row. Consider showing
+  them only when a row is selected.
+- Show idle gaps between lessons per day, so the instructor can spot long breaks.
+
 ## 9. Geocoding and routing
 
 - Interface: `geocode(text) → (lat, lng) | failure` and `travel_minutes(a, b)` via a matrix call. Implement behind an abstraction so the provider can change.
