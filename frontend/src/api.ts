@@ -231,6 +231,7 @@ export interface WorkingHoursSummary {
   blocks: Record<string, WorkingHoursRange[]>
   working_hours: Record<string, WorkingHoursRange[]>
   confirmed: boolean
+  week_start: string // ISO date (YYYY-MM-DD), always a Sunday
 }
 
 export function getWorkingHours(): Promise<ApiResult<WorkingHoursSummary>> {
@@ -262,6 +263,14 @@ export function confirmWorkingHours(): Promise<ApiResult<WorkingHoursSummary>> {
   return fetch('/api/working-hours/confirm', { method: 'POST' }).then(
     asJsonOrError<WorkingHoursSummary>,
   )
+}
+
+export function setWeekStart(weekStart: string): Promise<ApiResult<WorkingHoursSummary>> {
+  return fetch('/api/working-hours/week-start', {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ week_start: weekStart }),
+  }).then(asJsonOrError<WorkingHoursSummary>)
 }
 
 // --- Solve (SPEC §2 step 5, §12 M4 scope note) -----------------------------------------------

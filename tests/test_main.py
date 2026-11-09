@@ -2,6 +2,7 @@
 requests, working hours, and solve. No real network calls -- solve tests use a fake provider."""
 
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -29,7 +30,7 @@ from scheduler.routing import (
     PlaceResolution,
     week_routing_from_resolutions,
 )
-from scheduler.session import session
+from scheduler.session import next_sunday, session
 
 client = TestClient(app)
 
@@ -182,6 +183,30 @@ def test_working_hours_start_with_sun_thu_defaults_no_blocks_and_unconfirmed():
     assert body["blocks"] == {}
     assert body["working_hours"]["5"] == []  # Friday off by default
     assert body["confirmed"] is False
+    assert date.fromisoformat(body["week_start"]).weekday() == 6  # pre-filled: next Sunday
+
+
+def test_set_week_start_accepts_a_sunday():
+    session.reset()
+    a_sunday = next_sunday() + timedelta(days=7)
+
+    response = client.post(
+        "/api/working-hours/week-start", json={"week_start": a_sunday.isoformat()},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["week_start"] == a_sunday.isoformat()
+
+
+def test_set_week_start_rejects_a_non_sunday():
+    session.reset()
+    not_a_sunday = next_sunday() + timedelta(days=1)
+
+    response = client.post(
+        "/api/working-hours/week-start", json={"week_start": not_a_sunday.isoformat()},
+    )
+
+    assert response.status_code == 422
 
 
 def test_set_blocked_ranges_carves_them_out_of_the_default():

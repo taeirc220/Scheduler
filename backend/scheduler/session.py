@@ -6,6 +6,7 @@ developer, operating the app on the instructor's behalf, §11)."""
 import os
 import threading
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from pathlib import Path
 
 from scheduler.models import ParseResult, SolveResult, WorkingRange
@@ -17,6 +18,14 @@ from scheduler.routing import HomeResolution, PlaceResolution, WeekRouting
 DEFAULT_WORKING_HOURS: dict[int, tuple[WorkingRange, ...]] = {
     day: (WorkingRange(7 * 60, 20 * 60),) for day in range(5)  # Sunday-Thursday
 }
+
+
+def next_sunday() -> date:
+    """SPEC §2 step 5: the week-start date picker's own default -- today if it's a Sunday,
+    otherwise the next one (Python's `weekday()` is Monday=0, so Sunday=6)."""
+    today = date.today()
+    days_ahead = (6 - today.weekday()) % 7
+    return today + timedelta(days=days_ahead)
 
 # The Places list (SPEC §5.2) is the one thing here actually persisted to disk, since it's
 # non-personal (place IDs, aliases, addresses of schools/the mall -- never a student's own
@@ -49,6 +58,10 @@ class Session:
     friday_hours: tuple[WorkingRange, ...] = ()
     blocked_ranges: dict[int, tuple[WorkingRange, ...]] = field(default_factory=dict)
     working_hours_confirmed: bool = False
+    # SPEC §2 step 5 / §10: this run's week-start date (must be a Sunday), used by the export's
+    # per-lesson dates and run-details sheet. Starts empty each week like blocked_ranges (not a
+    # remembered default like default_working_hours) -- main.py pre-fills next Sunday on GET.
+    week_start: date | None = None
     # Places list (SPEC §5.2): survives a fresh upload too, like working_hours -- it's the
     # instructor's own remembered places, not this week's roster. Loaded from PLACES_FILE at
     # startup; every mutation (add_alias/add_place) is saved back immediately (main.py), so
@@ -80,6 +93,7 @@ class Session:
         self.disabled_windows = set()
         self.blocked_ranges = {}
         self.working_hours_confirmed = False
+        self.week_start = None
         self.solve_status = "idle"
         self.solve_result = None
         self.solve_error = None

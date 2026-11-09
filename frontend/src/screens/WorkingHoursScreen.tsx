@@ -5,6 +5,7 @@ import {
   isError,
   setBlockedRanges,
   setFriday,
+  setWeekStart,
   type WorkingHoursRange,
   type WorkingHoursSummary,
 } from '../api'
@@ -25,6 +26,16 @@ function toDayRanges(ranges: Record<string, WorkingHoursRange[]>): DayRanges {
     result[day] = ranges[String(day)] ?? []
   }
   return result
+}
+
+/** SPEC §2 step 5: the week-start date picker must always land on a Sunday -- a plain
+ * `<input type="date">` has no day-of-week restriction, so any pick is snapped to its own
+ * week's Sunday here instead of relying on the backend's rejection (that stays as a safety
+ * net, not the primary UX). */
+function snapToSunday(iso: string): string {
+  const picked = new Date(`${iso}T00:00:00`)
+  picked.setDate(picked.getDate() - picked.getDay())
+  return picked.toISOString().slice(0, 10)
 }
 
 function RangesDisplay({ ranges }: { ranges: WorkingHoursRange[] }) {
@@ -128,6 +139,22 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
     void saveFriday(true, hours)
   }
 
+  async function handleWeekStartChange(value: string) {
+    if (!value) return
+    setError('')
+    const snapped = snapToSunday(value)
+    try {
+      const result = await setWeekStart(snapped)
+      if (isError(result)) {
+        setError(result.error)
+      } else {
+        setSummary(result)
+      }
+    } catch {
+      setError('תקלת תקשורת עם השרת')
+    }
+  }
+
   async function handleConfirm() {
     setConfirming(true)
     setError('')
@@ -156,6 +183,16 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
   return (
     <section>
       <h2>שעות עבודה השבוע</h2>
+      <p>
+        <label>
+          תחילת השבוע (יום ראשון):{' '}
+          <input
+            type="date"
+            value={summary.week_start}
+            onChange={(event) => void handleWeekStartChange(event.target.value)}
+          />
+        </label>
+      </p>
       <p>
         שעות העבודה שלך בימים א׳-ה׳ הן {' '}
         <TimeRange

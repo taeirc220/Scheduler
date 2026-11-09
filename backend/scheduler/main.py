@@ -2,6 +2,7 @@ import logging
 import threading
 import time
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -44,7 +45,7 @@ from scheduler.routing import (
     week_routing_from_resolutions,
 )
 from scheduler.rules import TravelMinutes, drive_minutes, validate
-from scheduler.session import PLACES_FILE, session
+from scheduler.session import PLACES_FILE, next_sunday, session
 from scheduler.solver import build_candidates
 from scheduler.solver import solve as solve_schedule
 
@@ -309,6 +310,7 @@ def _working_hours_summary() -> dict:
         "blocks": _ranges_dict(session.blocked_ranges),
         "working_hours": _ranges_dict(_effective_working_hours()),
         "confirmed": session.working_hours_confirmed,
+        "week_start": (session.week_start or next_sunday()).isoformat(),
     }
 
 
@@ -372,6 +374,23 @@ def set_friday(body: SetFriday) -> dict:
 def confirm_working_hours() -> dict:
     """SPEC §2 step 4: "Solve stays blocked until he confirms them.\""""
     session.working_hours_confirmed = True
+    return _working_hours_summary()
+
+
+class SetWeekStart(BaseModel):
+    week_start: date
+
+    @model_validator(mode="after")
+    def _is_sunday(self) -> "SetWeekStart":
+        if self.week_start.weekday() != 6:
+            raise ValueError("week_start must be a Sunday")
+        return self
+
+
+@app.post("/api/working-hours/week-start")
+def set_week_start(body: SetWeekStart) -> dict:
+    """SPEC §2 step 5: the week this run's schedule is for (used by the export, §10)."""
+    session.week_start = body.week_start
     return _working_hours_summary()
 
 
