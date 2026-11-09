@@ -452,7 +452,10 @@ def test_full_fixture_solves_within_deterministic_time_budget():
     Asserts on deterministic_time_used, not wall-clock: wall-clock on this machine varied
     2.5-7.8x run to run during development (confirmed by instrumenting solve() directly, same
     code and scenario, back to back), purely from machine load -- it's not a meaningful signal
-    for "did a change make this faster or slower.\""""
+    for "did a change make this faster or slower." The budget check allows ~2x a single stage
+    1 budget, not 1x: SPEC §6.2's "best of two" fragility fix runs stage 1 twice (unhinted, then
+    greedy-hinted) and reports their summed deterministic time, by design (the user-facing cost
+    of no longer regressing below greedy on some inputs)."""
     parsed = parse_workbook(FIXTURE)
     locations = _locations({
         (s.id, place): _verified(place, f":{s.id}")
@@ -462,9 +465,10 @@ def test_full_fixture_solves_within_deterministic_time_budget():
 
     result = solve(parsed, settings, synthetic_travel_minutes(), locations)
 
-    assert result.deterministic_time_used < 65.0, (
+    assert result.deterministic_time_used < 2 * settings.solver_time_limit_seconds + 5, (
         f"solve used {result.deterministic_time_used:.1f}s of deterministic time, "
-        f"expected well under the {settings.solver_time_limit_seconds}s budget"
+        f"expected well under 2x the {settings.solver_time_limit_seconds}s budget "
+        f"(stage 1 runs twice: unhinted, then greedy-hinted)"
     )
     assert len(result.schedule.lessons) > 0
     issues = validate(
@@ -800,11 +804,12 @@ def test_stage1_fairness_floor_matches_greedy_and_is_enforced():
     candidates = build_candidates(
         parsed, settings, locations, lesson_types=(LessonType.STANDARD,),
     )
-    model, _nodes, tier_fairness, *_rest, greedy_floor_value, greedy_winning, _chain = (
-        scheduler.solver._build_stage1_model(
-            candidates, settings, travel, (), greedy_result.schedule.lessons,
+    model, _nodes, tier_fairness, *_rest, greedy_floor_value, greedy_winning, _chain, \
+        _max_days_by_student, _max_k, _num_students = (
+            scheduler.solver._build_stage1_model(
+                candidates, settings, travel, (), greedy_result.schedule.lessons,
+            )
         )
-    )
     assert greedy_floor_value > 0
     assert len(greedy_winning) == 2
 
@@ -935,7 +940,11 @@ def test_possibly_nonreproducible_is_false_on_a_normal_solve():
     assert result.possibly_nonreproducible is False
 
 
-def test_on_checkpoint_fires_once_per_stage1_tier_plus_a_final_one(monkeypatch):
+def test_on_checkpoint_fires_for_each_stage1_tier_in_both_variants_plus_a_final_one(monkeypatch):
+    """"Best of two" (SPEC §6.2) runs stage 1 twice -- unhinted, then greedy-hinted -- each
+    firing its own checkpoint per completed tier, so the sequence is two monotonic runs back to
+    back (not one single run up to the final result's own tier count, since the winner could be
+    either variant), plus one final call after stage 2."""
     student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
     student2 = _student("S2", [Window(0, 480, 540, (HOME,))])
     locations = _locations({
@@ -948,11 +957,15 @@ def test_on_checkpoint_fires_once_per_stage1_tier_plus_a_final_one(monkeypatch):
         on_checkpoint=checkpoints.append,
     )
 
-    # One call per stage 1 tier that actually ran, plus one final call after stage 2.
-    assert len(checkpoints) == result.tiers_completed + 1
-    stage1_checkpoints = [c.tiers_completed for c in checkpoints[:-1]]
-    assert stage1_checkpoints == list(range(1, result.tiers_completed + 1))
+    assert len(checkpoints) > 1
     assert checkpoints[-1] == result  # the last checkpoint matches solve()'s own return exactly
+    stage1_checkpoints = [c.tiers_completed for c in checkpoints[:-1]]
+    # Exactly one reset: the boundary between the unhinted run's tiers and the hinted run's.
+    resets = sum(
+        1 for prev, curr in zip(stage1_checkpoints, stage1_checkpoints[1:], strict=False)
+        if curr <= prev
+    )
+    assert resets == 1
 
 
 def test_on_checkpoint_none_is_the_default_and_changes_nothing():

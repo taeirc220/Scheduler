@@ -147,38 +147,67 @@ before the collapsing solve ran).
    chain. Regression tests: `test_move_into_a_back_to_back_slot_is_chained_automatically`,
    `test_move_into_a_back_to_back_slot_with_no_legal_chain_is_rejected`.
 
-Measured again on the real file, both scenarios, and the fixture (same settings as the table
-above; `transfer_max_minutes=10`, `pickup_buffer_minutes=0`):
+An initial version of this fix (greedy hint only, no unhinted run at all) measured the fixture
+dropping from 41 to 29 lessons -- reported at the time as a real quality trade-off of the hint.
+**That finding was wrong**, caught re-measuring for this section: the measurement script itself
+had a day-index bug (Friday is working-hours day index 5, not 4), so every fixture measurement
+in this session before now was quietly missing Friday entirely and running Thursday as a half
+day instead -- a capacity loss that had nothing to do with the greedy hint. With that fixed, the
+*same* greedy-hinted-only model actually reaches 42 lessons on the fixture, at least matching the
+historical 41. The real-file scenarios were unaffected (that script never touched Friday, by
+design, matching the original fragility measurement above) -- so the "10 → 35" and "34 → 35"
+numbers already reported stand.
+
+## "Best of two" (2026-11-09)
+
+Even with the measurement bug fixed, relying on the greedy hint alone is still a single, fixed
+bet: nothing guarantees the hinted search is the better of the two on every input, only that it's
+*no worse than greedy itself*. SPEC §6.2's fix was reworked to run stage 1 **twice**, each with
+the model's full `solver_time_limit_seconds` budget -- once with no greedy involvement at all
+(CP-SAT's own unaided search, exactly as before any of this), and once with the greedy floor and
+hint -- and keep whichever of the two actually scores higher on the fairness tier (ties: more
+lessons, then less alone-driving). This roughly doubles stage 1's time, reported as the *summed*
+`deterministic_time_used` of both runs. No averaging, no half-budget split: either variant alone
+was measured to be the worse choice on some real input (unhinted collapsed on the real week's
+repaired-home scenario before the floor existed; greedy-hinted-only would have been stuck below
+the unhinted baseline if the fixture's true ceiling were ever *above* what greedy's shape
+reaches, even though that didn't turn out to be the case here once the measurement bug was
+fixed) -- picking the actual winner per input is the only way to get the best of both.
+
+Final measurements, all three cases, with the day-index bug fixed and "best of two" in place
+(same settings as the table above; `transfer_max_minutes=10`, `pickup_buffer_minutes=0`):
 
 | | Fixture (25 students) | Real week, home excluded (31) | Real week, home repaired (32) |
 |---|---|---|---|
 | Status | FEASIBLE | FEASIBLE | FEASIBLE |
-| Stage 1 tiers completed | 1 / 5 | 5 / 5 | 5 / 5 |
-| Deterministic time used | 36.00s | 63.01s | 63.05s |
+| Stage 1 tiers completed | 1 / 5 | 1 / 5 | 5 / 5 |
+| Deterministic time used (both variants, summed) | 72.00s | 99.05s | 102.42s |
+| Wall time | 306.3s | 299.7s | 257.5s |
 | `possibly_nonreproducible` | False | False | False |
-| Total lessons | 29 | 35 | 35 |
-| STANDARD / DOUBLE | 28 / 1 | 27 / 8 | 27 / 8 |
-| Students, 0 lessons | 3 | 3 | 2 |
-| Students, 1 lesson | 14 | 24 | 26 |
-| Students, 2 lessons | 7 | 4 | 3 |
-| Students, 3+ lessons | 0 | 1 | 1 |
+| `validate()` errors | 0 | 0 | 0 |
+| Total lessons | **42** | **35** | **35** |
+| STANDARD / DOUBLE | 38 / 4 | 28 / 7 | 27 / 8 |
+| Students, 0 lessons | 2 | 3 | 2 |
+| Students, 1 lesson | 9 | 24 | 26 |
+| Students, 2 lessons | 9 | 4 | 3 |
+| Students, 3+ lessons | 5 | 1 | 1 |
 
-The repaired scenario now reaches 35 lessons, at least matching the excluded baseline (the
-original ask) -- no collapse. The fixture's own total dropped from the 41 measured for the
-original design (table above) to 29: the greedy-derived hint pulls CP-SAT's time-limited search
-toward greedy's own (weaker, append-only) shape on this dataset, and the fixture's 36s tier-1
-budget isn't enough to fully escape that starting point. This is a real quality trade-off of the
-fix, not a correctness regression -- `test_cp_sat_is_at_least_as_good_as_greedy_on_the_fixture`
-(the floor's own guarantee) still passes, and the full suite (567 tests: 158 in solver + greedy +
-main, 409 in everything else, run separately) is green. Removing the arc-level part of the hint (node-only: scheduled + start)
-was tried as a fix for this trade-off and made things worse, not better: it dropped the real
-file's excluded-home scenario back to `tiers_completed=0/5` (CP-SAT couldn't even reach `FEASIBLE`
-within budget, falling back to greedy's own 24 lessons) while *still* leaving the fixture at 24.
-The full arc-level hint is strictly better on every measured scenario and is what's committed.
-**Open**: whether a smarter hint (e.g. only the floor constraint, no hint at all, accepting
-slower convergence) or an explicit symmetry-breaking reformulation would recover the fixture's
-pre-fix quality without this trade-off -- not pursued further here since every measured scenario
-still meets its own bar (never worse than greedy, real week >= 35).
+All three targets are met: the fixture is back to ~41 (42, slightly better), both real-file
+scenarios hold >= 35 (no collapse either way), and every scenario validates clean. Determinism
+was checked directly, not just assumed from the fixed-seed/single-worker settings: the fixture
+scenario was solved twice in separate Python processes (one with the default `PYTHONHASHSEED`,
+one with it forced to a different fixed value, since `_build_stage1_model` names CP-SAT
+variables from strings and a prior hash-seed-sensitivity bug in this exact area was already
+fixed once this session) -- both runs produced a byte-identical schedule (same SHA-256 digest of
+every lesson's full field tuple).
+
+`_build_stage1_model`'s two call sites (one per variant) must build a model with genuinely no
+greedy involvement when given no greedy lessons -- an earlier draft of the "complete hint"
+unconditionally hinted every unmatched node's `scheduled` to `0` and every day's `empty` arc
+according to greedy's own day usage, even with an empty greedy schedule, which quietly biased
+the "unhinted" variant toward scheduling nothing. Both hint sites are now guarded on
+`greedy_lessons` being non-empty; this is what makes the unhinted variant in the table above a
+faithful "as before" baseline rather than a crippled one.
 
 ## Conclusion
 
