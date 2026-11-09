@@ -2,13 +2,14 @@ import logging
 import threading
 import time
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, model_validator
 
+from scheduler import export
 from scheduler.geo import GeoError
 from scheduler.geo_quality import normalize
 from scheduler.models import (
@@ -563,6 +564,36 @@ def review() -> dict:
         "lessons": [_lesson_dict(lesson) for lesson in result.schedule.lessons],
         "unscheduled": [_unscheduled_dict(item) for item in result.unscheduled],
     }
+
+
+@app.get("/api/export")
+def export_workbook() -> Response:
+    """SPEC §10/§12 M5: the Excel export -- built fresh from the current session on every
+    request (never cached/stored server-side), returned directly to the browser so nothing is
+    saved inside the repo or on disk at all."""
+    if session.solve_result is None or session.parsed is None:
+        raise HTTPException(status_code=400, detail="NO_SOLVE_RESULT")
+    week_start = session.week_start or next_sunday()
+    travel_minutes = session.week_routing.travel_minutes if session.week_routing else (
+        lambda origin, destination: None
+    )
+    data = export.build_workbook(
+        session.parsed,
+        session.solve_result,
+        Settings(working_hours=_effective_working_hours()),
+        travel_minutes,
+        week_start,
+        session.places,
+        session.home_resolutions,
+        session.solve_result.deterministic_time_used,
+        session.solve_wall_seconds,
+        datetime.now().isoformat(timespec="seconds"),
+    )
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="schedule_{week_start}.xlsx"'},
+    )
 
 
 def _place_dict(entry: PlaceEntry) -> dict:

@@ -419,3 +419,25 @@ export function swapLessons(index: number, otherIndex: number): Promise<ApiResul
     body: JSON.stringify({ other_index: otherIndex }),
   }).then(asEditResult<ReviewData>)
 }
+
+// --- export (SPEC §10, M5) --------------------------------------------------------------------
+
+// Not JSON, so it doesn't fit ApiResult<T> -- the caller downloads the blob directly and builds
+// its own (Hebrew) filename; the backend's Content-Disposition is an ASCII-safe fallback only.
+export async function exportWorkbook(): Promise<{ blob: Blob } | { error: string }> {
+  const response = await fetch('/api/export')
+  if (!response.ok) {
+    let detail = response.statusText
+    try {
+      const body: unknown = await response.json()
+      if (typeof body === 'object' && body !== null && 'detail' in body) {
+        const value = (body as { detail: unknown }).detail
+        if (typeof value === 'string') detail = value
+      }
+    } catch {
+      // keep statusText
+    }
+    return { error: detail }
+  }
+  return { blob: await response.blob() }
+}

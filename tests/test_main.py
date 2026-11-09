@@ -1381,4 +1381,33 @@ def test_load_dotenv_sets_a_key_from_an_env_file_without_ever_printing_it(tmp_pa
     load_dotenv(fake_env)
 
     assert os.environ.get("GOOGLE_MAPS_API_KEY") == "placeholder-for-this-test-only"
-    print("RESULT:", session.solve_result)
+
+
+# --- export (SPEC §10, M5) ---------------------------------------------------------------------
+
+
+def test_export_without_a_solve_result_is_400():
+    session.reset()
+    response = client.get("/api/export")
+    assert response.status_code == 400
+
+
+def test_export_returns_an_xlsx_workbook_named_with_the_week_start(monkeypatch):
+    import io
+
+    from openpyxl import load_workbook
+
+    _solve_two_students(monkeypatch)
+    week_start = client.get("/api/working-hours").json()["week_start"]
+
+    response = client.get("/api/export")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    assert f"schedule_{week_start}.xlsx" in response.headers["content-disposition"]
+    workbook = load_workbook(io.BytesIO(response.content))
+    assert set(workbook.sheetnames) == {
+        'לו"ז שבועי', "לפי תלמיד", "לא שובצו", "תצוגה להדפסה", "הודעות", "פרטי הרצה",
+    }

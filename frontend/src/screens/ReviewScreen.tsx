@@ -3,7 +3,9 @@ import {
   addLesson,
   changeLessonType,
   deleteLesson,
+  exportWorkbook,
   getReview,
+  getWorkingHours,
   isError,
   lockLesson,
   moveLesson,
@@ -208,6 +210,8 @@ function ReviewScreen({ studentNames }: ReviewScreenProps) {
   const [loadError, setLoadError] = useState('')
   const [actionError, setActionError] = useState('')
   const [resolving, setResolving] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState('')
 
   useEffect(() => {
     getReview()
@@ -243,6 +247,31 @@ function ReviewScreen({ studentNames }: ReviewScreenProps) {
     }
   }
 
+  async function handleExport() {
+    setExporting(true)
+    setExportError('')
+    try {
+      const [exported, hours] = await Promise.all([exportWorkbook(), getWorkingHours()])
+      if ('error' in exported) {
+        setExportError(exported.error)
+        return
+      }
+      const weekStart = isError(hours) ? '' : hours.week_start
+      const url = URL.createObjectURL(exported.blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `לוח-זמנים-${weekStart || 'שבועי'}.xlsx`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+    } catch {
+      setExportError('תקלת תקשורת עם השרת')
+    } finally {
+      setExporting(false)
+    }
+  }
+
   if (loadError) {
     return <p role="alert">לא ניתן לטעון את השיבוץ: {loadError}</p>
   }
@@ -270,9 +299,13 @@ function ReviewScreen({ studentNames }: ReviewScreenProps) {
         {review.status === 'OPTIMAL' ? 'אופטימלי' : 'חלקי'}
       </p>
       {actionError && <p role="alert">{actionError}</p>}
+      {exportError && <p role="alert">לא ניתן לייצא: {exportError}</p>}
 
       <button onClick={() => void handleResolve()} disabled={resolving}>
         שבץ מחדש (שומר על שיעורים נעולים)
+      </button>
+      <button onClick={() => void handleExport()} disabled={exporting}>
+        {exporting ? 'מייצא…' : 'ייצוא ללוח זמנים'}
       </button>
 
       {[...byDay.entries()]
