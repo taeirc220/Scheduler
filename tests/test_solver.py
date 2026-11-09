@@ -755,15 +755,81 @@ def test_forced_cutoff_returns_last_good_solution_not_a_crash(monkeypatch):
     assert len(result.unscheduled) == 1  # still re-time/upgrade it, never drop or add one)
 
 
-def test_only_tier1_failure_raises(monkeypatch):
-    """There's no "last good" solution to fall back to if the first tier itself finds nothing."""
+def test_only_tier1_failure_falls_back_to_greedy(monkeypatch):
+    """CP-SAT finding nothing at all is no longer fatal: the greedy floor (SPEC §6.2) gives
+    stage 1 a schedule to fall back to whenever greedy itself can produce one."""
     student = _student("S1", [Window(0, 480, 540, (HOME,))])
     locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
 
     monkeypatch.setattr(cp_model.CpSolver, "Solve", lambda self, model: cp_model.UNKNOWN)
 
+    result = solve(_parsed(student), _settings(), _fixed_travel(0), locations)
+    assert len(result.schedule.lessons) == 1
+    assert result.possibly_nonreproducible is True
+
+
+def test_only_tier1_failure_raises_when_greedy_also_finds_nothing(monkeypatch):
+    """There's genuinely no fallback left when not even greedy can schedule anyone (no student
+    has any usable candidate at all)."""
+    student = _student("S1", [Window(0, 480, 540, (HOME,))])
+    locations = _locations({})  # the home never resolves: no candidate exists for anyone
+
+    monkeypatch.setattr(cp_model.CpSolver, "Solve", lambda self, model: cp_model.UNKNOWN)
+
     with pytest.raises(RuntimeError):
         solve(_parsed(student), _settings(), _fixed_travel(0), locations)
+
+
+def test_stage1_fairness_floor_matches_greedy_and_is_enforced():
+    """`_build_stage1_model`'s hard floor (SPEC §6.2's fragility fix) is set to greedy's own
+    fairness score, and the model genuinely enforces it: forcing the objective below that floor
+    must make the model infeasible, proving the constraint -- not just a hint -- is what stands
+    between stage 1 and a regression below the known-good baseline."""
+    student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    student2 = _student("S2", [Window(1, 480, 540, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    settings = _settings()
+    travel = _fixed_travel(0)
+    parsed = _parsed(student1, student2)
+
+    greedy_result = greedy_solve(parsed, settings, travel, locations)
+    assert len(greedy_result.schedule.lessons) == 2
+
+    candidates = build_candidates(
+        parsed, settings, locations, lesson_types=(LessonType.STANDARD,),
+    )
+    model, _nodes, tier_fairness, *_rest, greedy_floor_value, greedy_winning, _chain = (
+        scheduler.solver._build_stage1_model(
+            candidates, settings, travel, (), greedy_result.schedule.lessons,
+        )
+    )
+    assert greedy_floor_value > 0
+    assert len(greedy_winning) == 2
+
+    model.Add(tier_fairness < greedy_floor_value)
+    solver = cp_model.CpSolver()
+    status = solver.Solve(model)
+    assert status == cp_model.INFEASIBLE
+
+
+def test_stage1_never_regresses_below_greedy_floor():
+    """End-to-end sanity check for the same fix: a normal solve() never schedules fewer lessons
+    than greedy's own baseline would on its own."""
+    student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    student2 = _student("S2", [Window(1, 480, 540, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+
+    greedy_result = greedy_solve(
+        _parsed(student1, student2), _settings(), _fixed_travel(0), locations,
+    )
+    assert len(greedy_result.schedule.lessons) == 2
+
+    result = solve(_parsed(student1, student2), _settings(), _fixed_travel(0), locations)
+    assert len(result.schedule.lessons) == 2
 
 
 def test_stage2_failure_falls_back_to_stage1_schedule_instead_of_raising(monkeypatch):

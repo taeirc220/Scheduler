@@ -43,7 +43,7 @@ from scheduler.routing import (
     sync_week_coordinates,
     week_routing_from_resolutions,
 )
-from scheduler.rules import validate
+from scheduler.rules import TravelMinutes, drive_minutes, validate
 from scheduler.session import PLACES_FILE, session
 from scheduler.solver import build_candidates
 from scheduler.solver import solve as solve_schedule
@@ -729,19 +729,41 @@ def _validate_edit(schedule: Schedule) -> list[Issue]:
     return validate(schedule, session.parsed, settings, travel_minutes)
 
 
-def _clear_stale_chain_flags(lessons: tuple[Lesson, ...]) -> tuple[Lesson, ...]:
-    """A lesson's `chained=True` is only valid if some other lesson in the schedule ends
-    exactly when it starts (H2) -- an edit that removes or moves away its predecessor (delete,
-    move, swap, ...) must clear it first, or validate() correctly (but unhelpfully) rejects the
-    now-stale flag as H2_CHAIN_NOT_CONSECUTIVE instead of just no longer being chained."""
-    ends_by_day: dict[int, set[int]] = {}
+def _resolve_chain_flags(
+    lessons: tuple[Lesson, ...], travel_minutes: TravelMinutes | None, settings: Settings,
+) -> tuple[Lesson, ...]:
+    """A lesson's `chained` flag can go stale in either direction after an edit (delete, move,
+    swap, add, type-change, ...), in a way the UI-side edit itself has no reason to know about:
+    1. `chained=True` is only valid if some other lesson now ends exactly when it starts (H2) --
+       clear it if its predecessor moved or vanished, or validate() correctly (but unhelpfully)
+       rejects the now-stale flag as H2_CHAIN_NOT_CONSECUTIVE instead of simply not chaining.
+    2. Two lessons can land back-to-back (gap 0) *without* `chained` being set -- e.g. a move
+       that happens to close the gap to exactly zero. If the resulting leg is actually legal
+       (<= transfer_max_minutes), set `chained=True` rather than let validate() reject a
+       perfectly legal chain as H2_GAP_TOO_SHORT for a gap that was never meant to exist. If the
+       leg is NOT legal, the flag is left False and validate() correctly rejects the edit (no
+       real gap exists, and chaining isn't legal either) -- a real production incident (one
+       more candidate-complete student made several back-to-back pairs incorrectly unchained)."""
+    by_day: dict[int, list[Lesson]] = {}
     for lesson in lessons:
-        ends_by_day.setdefault(lesson.day, set()).add(lesson.end)
-    return tuple(
-        lesson if not lesson.chained or lesson.start in ends_by_day[lesson.day]
-        else replace(lesson, chained=False)
-        for lesson in lessons
-    )
+        by_day.setdefault(lesson.day, []).append(lesson)
+
+    resolved: dict[int, Lesson] = {}
+    for day_lessons in by_day.values():
+        ordered = sorted(day_lessons, key=lambda lesson: lesson.start)
+        for pos, lesson in enumerate(ordered):
+            back_to_back = pos > 0 and lesson.start == ordered[pos - 1].end
+            if not back_to_back:
+                resolved[id(lesson)] = replace(lesson, chained=False) if lesson.chained else lesson
+                continue
+            if lesson.chained or travel_minutes is None:
+                resolved[id(lesson)] = lesson
+                continue
+            prev = ordered[pos - 1]
+            leg = drive_minutes(lesson.pickup, prev.drop, travel_minutes, settings)
+            can_chain = leg is not None and leg <= settings.transfer_max_minutes
+            resolved[id(lesson)] = replace(lesson, chained=True) if can_chain else lesson
+    return tuple(resolved[id(lesson)] for lesson in lessons)
 
 
 def _apply_edit(lessons: tuple[Lesson, ...]) -> list[Issue]:
@@ -749,7 +771,9 @@ def _apply_edit(lessons: tuple[Lesson, ...]) -> list[Issue]:
     the session (and so GET /api/review) is left exactly as it was otherwise. A warning (e.g.
     H2_CHAIN_LEG_OVER_TARGET -- legal, just over the soft target) never blocks an edit, same as
     it never blocks a solve; only an error does."""
-    lessons = _clear_stale_chain_flags(lessons)
+    settings = Settings(working_hours=_effective_working_hours())
+    travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
+    lessons = _resolve_chain_flags(lessons, travel_minutes, settings)
     errors = [i for i in _validate_edit(Schedule(lessons)) if i.severity == Severity.ERROR]
     if not errors:
         session.solve_result = replace(session.solve_result, schedule=Schedule(lessons))

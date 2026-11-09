@@ -607,6 +607,16 @@ def test_lock_sets_the_flag_and_is_reflected_in_review(monkeypatch):
     assert client.get("/api/review").json()["lessons"][0]["locked"] is True
 
 
+class _FakeProviderOverTransferMax(_FakeProvider):
+    """A 15-minute transfer everywhere: over transfer_max_minutes (10) -- no pair can ever
+    legally chain, for the regression test below."""
+
+    def matrix_rect(self, origins, destinations):
+        durations = [[15 * 60.0 for _ in destinations] for _ in origins]
+        return MatrixResult(durations_s=durations, distances_m=None,
+                             snapped_m=[None] * len(origins), elapsed_s=0.0)
+
+
 class _FakeProviderWithWarningLeg(_FakeProvider):
     """A 9-minute transfer everywhere: over transfer_target_minutes (7, a warning) but still
     under transfer_max_minutes (10, legal) -- for the regression test below."""
@@ -658,6 +668,87 @@ def test_move_to_a_no_op_slot_succeeds(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["lessons"][0]["start"] == lesson["start"]
+
+
+def _set_two_student_session_wide_window():
+    """Like `_set_minimal_ready_session`, but with a 320-minute window (instead of 120) -- wide
+    enough to place a 60-minute lesson away from the other and then move it back."""
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=480, end=800, places=(Place.HOME,)),),
+                    home_address="address a"),
+            Student(id="S2", name="B", row=3,
+                    windows=(Window(day=0, start=480, end=800, places=(Place.HOME,)),),
+                    home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.working_hours_confirmed = True
+
+
+def test_move_into_a_back_to_back_slot_is_chained_automatically(monkeypatch):
+    """A move that lands one lesson exactly where another ends (gap 0) must be recognised as a
+    legal chain (SPEC H2) rather than rejected as a too-short gap -- a real production bug
+    (adding one more candidate-complete student made several legally-chainable back-to-back
+    pairs land with `chained` still False, since nothing but an edit ever sets it). The second
+    lesson is first moved away -- so it starts out definitely not chained, regardless of what
+    the solver itself picked -- then into the back-to-back slot, to exercise the fix either way."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_two_student_session_wide_window()
+    client.post("/api/solve")
+    _wait_for_solve()
+
+    lessons = client.get("/api/review").json()["lessons"]
+    first, second = lessons[0], lessons[1]
+
+    away = client.post(
+        "/api/review/lessons/1/move", json={"day": first["day"], "start": first["end"] + 60},
+    )
+    assert away.status_code == 200
+    moved_away = next(
+        lesson for lesson in away.json()["lessons"]
+        if lesson["student_id"] == second["student_id"]
+    )
+    assert moved_away["chained"] is False
+
+    response = client.post(
+        "/api/review/lessons/1/move", json={"day": first["day"], "start": first["end"]},
+    )
+
+    assert response.status_code == 200
+    moved = next(
+        lesson for lesson in response.json()["lessons"]
+        if lesson["student_id"] == second["student_id"]
+    )
+    assert moved["start"] == first["end"]
+    assert moved["chained"] is True
+
+
+def test_move_into_a_back_to_back_slot_with_no_legal_chain_is_rejected(monkeypatch):
+    """The other side of the same fix: a back-to-back move that is NOT a legal chain (leg over
+    transfer_max_minutes) must still be rejected with a clear reason, not silently accepted."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderOverTransferMax())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_two_student_session_wide_window()
+    client.post("/api/solve")
+    _wait_for_solve()
+    lessons = client.get("/api/review").json()["lessons"]
+    first = lessons[0]
+
+    response = client.post(
+        "/api/review/lessons/1/move", json={"day": first["day"], "start": first["end"]},
+    )
+
+    assert response.status_code == 422
+    codes = {issue["code"] for issue in response.json()["detail"]}
+    assert "H2_GAP_TOO_SHORT" in codes
+    assert client.get("/api/review").json()["lessons"] == lessons  # untouched
 
 
 def test_move_outside_every_window_and_working_hour_is_rejected_and_leaves_the_schedule_unchanged(

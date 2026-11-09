@@ -253,23 +253,71 @@ def _locked_candidate(locked: Lesson) -> Candidate:
     )
 
 
+def _schedule_from_greedy(
+    greedy_lessons: tuple[Lesson, ...],
+    nodes: list[_Node],
+) -> tuple[list[tuple[int, Candidate, int]], dict[tuple[int, int], bool]]:
+    """Builds a stage-1-shaped (winning, chain_resolved) pair directly from a greedy schedule,
+    for the rare case stage 1's own CP-SAT search can't reach greedy's fairness value even with
+    the hard floor constraint below (e.g. the floor made the model infeasible). Matched by
+    (student, day, pickup, drop) rather than just (student, day), since a student can have more
+    than one same-day candidate (distinct windows); a lesson with no matching node is dropped
+    rather than crashing -- it shouldn't happen since greedy uses the same candidate pool, but
+    this fallback only exists for "for any reason" cases to begin with. Greedy's own `chained`
+    flag is kept verbatim (already correct per H2) rather than re-derived."""
+    node_lookup: dict[tuple[str, int, str, str], int] = {}
+    for idx, node in enumerate(nodes):
+        c = node.candidate
+        node_lookup.setdefault((c.student_id, c.day, c.pickup.key, c.drop.key), idx)
+
+    by_day: dict[int, list[Lesson]] = defaultdict(list)
+    for lesson in greedy_lessons:
+        by_day[lesson.day].append(lesson)
+    for lessons in by_day.values():
+        lessons.sort(key=lambda lesson: lesson.start)
+
+    winning: list[tuple[int, Candidate, int]] = []
+    chain_resolved: dict[tuple[int, int], bool] = {}
+    for lessons in by_day.values():
+        prev_idx: int | None = None
+        for lesson in lessons:
+            idx = node_lookup.get(
+                (lesson.student_id, lesson.day, lesson.pickup.key, lesson.drop.key),
+            )
+            if idx is None:
+                continue
+            winning.append((idx, nodes[idx].candidate, lesson.start))
+            if prev_idx is not None:
+                chain_resolved[(prev_idx, idx)] = lesson.chained
+            prev_idx = idx
+    return winning, chain_resolved
+
+
 def _build_stage1_model(
     candidates: list[Candidate],
     settings: Settings,
     travel_minutes: TravelMinutes,
     locked_lessons: tuple[Lesson, ...],
+    greedy_lessons: tuple[Lesson, ...] = (),
 ) -> tuple[
     cp_model.CpModel, list[_Node], cp_model.LinearExpr, cp_model.LinearExpr,
     cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
-    dict[tuple[int, int], object],
+    dict[tuple[int, int], object], int, list[tuple[int, Candidate, int]],
+    dict[tuple[int, int], bool],
 ]:
     """Stage 1's model: per-day circuit (H2, H4, H6; H5 via candidate generation), H3 (at most
     one lesson a day, no other cap -- SPEC §6.3), and the combined fairness tier plus
     alone-driving/chain-overage/idle/tie-break expressions. Returns `(model, nodes,
-    tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain)` -- `pair_chain` records,
-    for every (i, j) pair an adjacency arc was built for, whether being adjacent means chained
-    (`True`/`False` if only one mode was structurally possible, else the `chained`/`both`
-    BoolVar to read after solving) -- stage 2 keeps this fixed rather than re-deciding it."""
+    tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain, greedy_floor_value,
+    greedy_winning, greedy_chain_resolved)` -- `pair_chain` records, for every (i, j) pair an
+    adjacency arc was built for, whether being adjacent means chained (`True`/`False` if only
+    one mode was structurally possible, else the `chained`/`both` BoolVar to read after
+    solving) -- stage 2 keeps this fixed rather than re-deciding it. `greedy_floor_value` is
+    `greedy_lessons`'s own fairness-tier score (0 if none given); the model also gets a hard
+    constraint that `tier_fairness` can never fall below it, plus a scheduled-hint from
+    `greedy_lessons` to help CP-SAT find at least that good a point quickly (one extra
+    candidate-complete student must never make the result *worse* -- SPEC §6.2's fragility
+    fix)."""
     model = cp_model.CpModel()
     nodes: list[_Node] = []
     by_day: dict[int, list[int]] = defaultdict(list)
@@ -310,6 +358,36 @@ def _build_stage1_model(
     # its only job is to make an otherwise-tied optimum unique.
     tier_tiebreak = sum((idx + 1) * node.start for idx, node in enumerate(nodes))
 
+    # SPEC §6.2's fragility fix: which (global_i, global_j) arcs and which `chained` nature
+    # greedy's own schedule used, so the day loop below can hint AddCircuit's own arc/chained
+    # variables too -- a node-only hint (scheduled + start) isn't enough on its own to make the
+    # hard floor constraint's feasibility obvious to the search (measured: the excluded-student
+    # scenario couldn't even reach FEASIBLE within budget on a node-only hint).
+    node_by_key: dict[tuple[str, int, str, str], int] = {
+        (node.candidate.student_id, node.candidate.day, node.candidate.pickup.key,
+         node.candidate.drop.key): idx
+        for idx, node in enumerate(nodes)
+    }
+    greedy_order_by_day: dict[int, list[int]] = defaultdict(list)
+    for lesson in sorted(greedy_lessons, key=lambda lesson: (lesson.day, lesson.start)):
+        idx = node_by_key.get(
+            (lesson.student_id, lesson.day, lesson.pickup.key, lesson.drop.key),
+        )
+        if idx is not None:
+            greedy_order_by_day[lesson.day].append(idx)
+    greedy_chained_by_idx: dict[int, bool] = {}
+    for lesson in greedy_lessons:
+        idx = node_by_key.get(
+            (lesson.student_id, lesson.day, lesson.pickup.key, lesson.drop.key),
+        )
+        if idx is not None:
+            greedy_chained_by_idx[idx] = lesson.chained
+    greedy_adjacent_pairs: set[tuple[int, int]] = {
+        (a, b)
+        for order in greedy_order_by_day.values()
+        for a, b in zip(order, order[1:], strict=False)
+    }
+
     # Per-day sequencing (H2), via one circuit per day: START -> a sequence of scheduled
     # candidates, in order -> END -> (closing arc back to) START. A candidate not on the path
     # that day uses its self-loop instead. Each arc between two real candidates is either
@@ -330,12 +408,24 @@ def _build_stage1_model(
         close = model.NewBoolVar(f"close_d{day}")
         model.Add(close == 1)
         arcs.append((end_node, start_node, close))
-        arcs.append((start_node, end_node, model.NewBoolVar(f"empty_d{day}")))
+        empty_arc = model.NewBoolVar(f"empty_d{day}")
+        arcs.append((start_node, end_node, empty_arc))
+
+        day_order = greedy_order_by_day.get(day, [])
+        greedy_first = day_order[0] if day_order else None
+        greedy_last = day_order[-1] if day_order else None
+        model.AddHint(empty_arc, 0 if day_order else 1)
 
         for local_i, global_i in enumerate(indices):
             arcs.append((local_i, local_i, nodes[global_i].scheduled.Not()))
-            arcs.append((start_node, local_i, model.NewBoolVar(f"start_d{day}_{local_i}")))
-            arcs.append((local_i, end_node, model.NewBoolVar(f"end_d{day}_{local_i}")))
+            start_arc = model.NewBoolVar(f"start_d{day}_{local_i}")
+            end_arc = model.NewBoolVar(f"end_d{day}_{local_i}")
+            arcs.append((start_node, local_i, start_arc))
+            arcs.append((local_i, end_node, end_arc))
+            if global_i == greedy_first:
+                model.AddHint(start_arc, 1)
+            if global_i == greedy_last:
+                model.AddHint(end_arc, 1)
             for local_j, global_j in enumerate(indices):
                 if local_i == local_j:
                     continue
@@ -356,6 +446,9 @@ def _build_stage1_model(
 
                 adjacent = model.NewBoolVar(f"arc_d{day}_{local_i}_{local_j}")
                 arcs.append((local_i, local_j, adjacent))
+                greedy_arc = (global_i, global_j) in greedy_adjacent_pairs
+                if greedy_arc:
+                    model.AddHint(adjacent, 1)
 
                 if not chain_ok and gap is None:
                     model.Add(adjacent == 0)  # neither timing is possible: never adjacent
@@ -386,6 +479,8 @@ def _build_stage1_model(
                 else:
                     # Both are legal: the solver picks freely per pair (H2).
                     chained = model.NewBoolVar(f"chained_d{day}_{local_i}_{local_j}")
+                    if greedy_arc:
+                        model.AddHint(chained, 1 if greedy_chained_by_idx.get(global_j) else 0)
                     model.Add(node_j.start == node_i.start + node_i.candidate.duration).\
                         OnlyEnforceIf([adjacent, chained])
                     model.Add(
@@ -449,6 +544,29 @@ def _build_stage1_model(
     max_k = max(max_days_by_student.values()) if max_days_by_student else 0
     num_students = len(by_student)
 
+    greedy_days_by_student: dict[str, set[int]] = defaultdict(set)
+    for lesson in greedy_lessons:
+        greedy_days_by_student[lesson.student_id].add(lesson.day)
+
+    # A *complete* hint (every node's scheduled bool, plus the start time for the ones greedy
+    # used) -- not just "scheduled=1" for a few nodes -- so CP-SAT can verify the hard floor
+    # below is satisfiable almost immediately from a known-good point, instead of having to
+    # search for feasibility of a global sum constraint with very large coefficients from
+    # scratch (measured: a partial hint left the excluded-student scenario unable to even reach
+    # FEASIBLE on tier 1 within budget, the opposite of what this fix is for).
+    greedy_lesson_by_key: dict[tuple[str, int, str, str], Lesson] = {
+        (lesson.student_id, lesson.day, lesson.pickup.key, lesson.drop.key): lesson
+        for lesson in greedy_lessons
+    }
+    for node in nodes:
+        c = node.candidate
+        lesson = greedy_lesson_by_key.get((c.student_id, c.day, c.pickup.key, c.drop.key))
+        if lesson is not None:
+            model.AddHint(node.scheduled, 1)
+            model.AddHint(node.start, lesson.start)
+        else:
+            model.AddHint(node.scheduled, 0)
+
     fairness_terms = []
     for student_num, (sid, indices) in enumerate(by_student.items()):
         n_s = sum(nodes[i].scheduled for i in indices)
@@ -464,9 +582,27 @@ def _build_stage1_model(
         model.Add(sum(ys) <= n_s)
     tier_fairness = sum(fairness_terms) if fairness_terms else 0
 
+    # SPEC §6.2's fragility fix: one extra candidate-complete student must never make the
+    # result *worse* than what the cheap, deterministic greedy baseline already guarantees
+    # (`greedy.greedy_solve` -- never the real API's own path, but a known-good lower bound on
+    # fairness). The hard floor below is the primary mechanism; `_solve_stage1` falls back to
+    # `greedy_winning`/`greedy_chain_resolved` directly if stage 1 still can't reach it (e.g.
+    # the floor makes the model infeasible for some reason this audit didn't anticipate).
+    greedy_floor_value = sum(
+        (num_students + 1) ** (max_k - k)
+        for sid in by_student
+        for k in range(
+            1, min(len(greedy_days_by_student.get(sid, ())), max_days_by_student[sid]) + 1,
+        )
+    )
+    if greedy_floor_value:
+        model.Add(tier_fairness >= greedy_floor_value)
+    greedy_winning, greedy_chain_resolved = _schedule_from_greedy(greedy_lessons, nodes)
+
     return (
         model, nodes, tier_fairness,
         sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier_tiebreak, pair_chain,
+        greedy_floor_value, greedy_winning, greedy_chain_resolved,
     )
 
 
@@ -615,12 +751,22 @@ def _solve_stage1(
     on_tier_done: Callable[[cp_model.CpSolver, list[_Node], int], None] | None = None,
 ) -> tuple[
     _TierRunResult, list[tuple[int, Candidate, int]], dict[tuple[int, int], object], list[_Node],
+    bool,
 ]:
+    # Local import: greedy.py imports from this module (build_candidates etc.), so importing it
+    # back at module level would be circular -- deferred here instead (SPEC §6.2's fragility
+    # fix: greedy is the floor stage 1 may never fall below).
+    from scheduler.greedy import greedy_solve
+
     standard_candidates = build_candidates(
         parsed, settings, location_for, lesson_types=(LessonType.STANDARD,),
     )
-    model, nodes, tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain = \
-        _build_stage1_model(standard_candidates, settings, travel_minutes, locked_lessons)
+    greedy_result = greedy_solve(parsed, settings, travel_minutes, location_for, locked_lessons)
+    model, nodes, tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain, \
+        greedy_floor_value, greedy_winning, greedy_chain_resolved = _build_stage1_model(
+            standard_candidates, settings, travel_minutes, locked_lessons,
+            greedy_result.schedule.lessons,
+        )
 
     total_budget = settings.solver_time_limit_seconds
     tiers = (
@@ -633,8 +779,10 @@ def _solve_stage1(
 
     winning: list[tuple[int, Candidate, int]] = []
     chain_resolved: dict[tuple[int, int], bool] = {}
+    achieved_fairness: int | None = None
     if result.last_good_solver is not None:
         solver = result.last_good_solver
+        achieved_fairness = solver.Value(tier_fairness)
         for idx, node in enumerate(nodes):
             if solver.Value(node.scheduled):
                 winning.append((idx, node.candidate, solver.Value(node.start)))
@@ -644,7 +792,14 @@ def _solve_stage1(
                     solver.Value(value)
                 )
 
-    return result, winning, chain_resolved, nodes
+    # Safety net (SPEC §6.2): the hard floor added in _build_stage1_model should make this
+    # unreachable, but if stage 1 ends up worse than greedy for any reason (including finding
+    # no schedule at all), use greedy's own schedule verbatim rather than a regression.
+    used_greedy_floor = achieved_fairness is None or achieved_fairness < greedy_floor_value
+    if used_greedy_floor:
+        winning, chain_resolved = greedy_winning, greedy_chain_resolved
+
+    return result, winning, chain_resolved, nodes, used_greedy_floor
 
 
 def _lessons_from_stage1(
@@ -860,12 +1015,14 @@ def solve(
         )
         on_checkpoint(provisional)
 
-    stage1_result, winning, chain_resolved, stage1_nodes = _solve_stage1(
+    stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = _solve_stage1(
         parsed, settings, travel_minutes, location_for, locked_lessons,
         on_tier_done=stage1_checkpoint,
     )
-    if stage1_result.tiers_completed == 0:
-        # Unlike stage 2, there is no earlier result to fall back to here.
+    if stage1_result.tiers_completed == 0 and not winning:
+        # Unlike stage 2, there is no earlier result to fall back to here -- and this means
+        # even the greedy floor found nothing, i.e. truly no student has any schedulable
+        # candidate at all.
         raise RuntimeError("stage 1 (fairness tier) found no schedule at all")
 
     lessons, stage2_nonreproducible = _solve_stage2(
@@ -876,8 +1033,8 @@ def solve(
     result = _build_result(
         lessons, parsed, settings, location_for, stage1_nodes,
         stage1_result.tiers_completed, stage1_result.deterministic_time_used,
-        stage1_result.possibly_nonreproducible or stage2_nonreproducible,
-        status="OPTIMAL" if stage1_result.all_optimal else "FEASIBLE",
+        stage1_result.possibly_nonreproducible or stage2_nonreproducible or used_greedy_floor,
+        status="OPTIMAL" if stage1_result.all_optimal and not used_greedy_floor else "FEASIBLE",
         objective_gap=stage1_result.worst_gap,
     )
     if on_checkpoint is not None:
