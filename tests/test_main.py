@@ -177,11 +177,11 @@ def test_working_hours_start_with_sun_thu_defaults_no_blocks_and_unconfirmed():
     session.reset()
     body = client.get("/api/working-hours").json()
     assert body["defaults"] == {
-        str(day): [{"start": 420, "end": 1200}] for day in range(5)
+        str(day): {"earliest_start": 420, "latest_start": 1140} for day in range(5)
     }
     assert body["friday_enabled"] is False
     assert body["blocks"] == {}
-    assert body["working_hours"]["5"] == []  # Friday off by default
+    assert "5" not in body["working_hours"]  # Friday off by default: a day off
     assert body["confirmed"] is False
     assert date.fromisoformat(body["week_start"]).weekday() == 6  # pre-filled: next Sunday
 
@@ -216,10 +216,12 @@ def test_set_blocked_ranges_carves_them_out_of_the_default():
         json={"blocks": {"0": [{"start": 480, "end": 600}]}},
     )
     body = response.json()
-    # Default day 0 is 07:00-20:00; the 08:00-10:00 block splits it in two.
-    assert body["working_hours"]["0"] == [
-        {"start": 420, "end": 480}, {"start": 600, "end": 1200},
-    ]
+    # Default day 0 is 07:00-19:00 (earliest/latest start); the block stays listed separately,
+    # no longer splitting the start-window itself (H6 redefined 2026-11-10).
+    assert body["working_hours"]["0"] == {
+        "earliest_start": 420, "latest_start": 1140,
+        "blocked": [{"start": 480, "end": 600}],
+    }
     assert body["confirmed"] is False
 
 
@@ -239,17 +241,62 @@ def test_set_blocked_ranges_rejects_an_out_of_range_day():
     assert response.status_code == 422
 
 
+# --- Per-day earliest/latest start (SPEC §5.1/H6, redefined 2026-11-10) --------------------
+
+
+def test_set_day_hours_updates_that_days_defaults():
+    session.reset()
+    response = client.post(
+        "/api/working-hours/days/1", json={"earliest_start": 465, "latest_start": 1110},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["defaults"]["1"] == {"earliest_start": 465, "latest_start": 1110}
+    assert body["working_hours"]["1"]["earliest_start"] == 465
+    assert body["working_hours"]["1"]["latest_start"] == 1110
+    assert body["confirmed"] is False
+
+
+def test_set_day_hours_rejects_latest_before_earliest():
+    response = client.post(
+        "/api/working-hours/days/0", json={"earliest_start": 600, "latest_start": 480},
+    )
+    assert response.status_code == 422
+
+
+def test_set_day_hours_rejects_friday_and_beyond():
+    response = client.post(
+        "/api/working-hours/days/5", json={"earliest_start": 480, "latest_start": 600},
+    )
+    assert response.status_code == 422
+
+
+def test_set_day_hours_survives_a_fresh_upload_like_the_rest_of_the_defaults():
+    session.reset()
+    client.post("/api/working-hours/days/0", json={"earliest_start": 465, "latest_start": 1110})
+    client.post("/api/working-hours/confirm")
+
+    _upload_fixture()
+
+    body = client.get("/api/working-hours").json()
+    assert body["defaults"]["0"] == {"earliest_start": 465, "latest_start": 1110}
+    assert body["confirmed"] is False  # must be reconfirmed
+
+
 def test_friday_is_off_until_enabled():
     session.reset()
     body = client.get("/api/working-hours").json()
-    assert body["working_hours"]["5"] == []
+    assert "5" not in body["working_hours"]
 
     response = client.post(
-        "/api/working-hours/friday", json={"enabled": True, "hours": [{"start": 540, "end": 720}]},
+        "/api/working-hours/friday",
+        json={"enabled": True, "earliest_start": 540, "latest_start": 720},
     )
     body = response.json()
     assert body["friday_enabled"] is True
-    assert body["working_hours"]["5"] == [{"start": 540, "end": 720}]
+    assert body["working_hours"]["5"] == {
+        "earliest_start": 540, "latest_start": 720, "blocked": [],
+    }
     assert body["confirmed"] is False
 
 
@@ -273,7 +320,8 @@ def test_blocked_ranges_start_empty_each_week_but_friday_setting_does_not():
     session.reset()
     client.post("/api/working-hours/blocks", json={"blocks": {"0": [{"start": 480, "end": 600}]}})
     client.post(
-        "/api/working-hours/friday", json={"enabled": True, "hours": [{"start": 540, "end": 720}]},
+        "/api/working-hours/friday",
+        json={"enabled": True, "earliest_start": 540, "latest_start": 720},
     )
     client.post("/api/working-hours/confirm")
 
@@ -282,7 +330,7 @@ def test_blocked_ranges_start_empty_each_week_but_friday_setting_does_not():
     body = client.get("/api/working-hours").json()
     assert body["blocks"] == {}  # this run's blocks reset
     assert body["friday_enabled"] is True  # but the Friday setting is pre-filled, kept
-    assert body["friday_hours"] == [{"start": 540, "end": 720}]
+    assert body["friday_hours"] == {"earliest_start": 540, "latest_start": 720}
     assert body["confirmed"] is False  # must be reconfirmed
 
 
@@ -325,7 +373,7 @@ def _set_minimal_ready_session():
         issues=[],
     )
     session.validation_acknowledged = True
-    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
 
 
@@ -395,6 +443,38 @@ def test_solve_without_a_provider_key_reports_a_category_not_an_exception_messag
 
     assert status["status"] == "error"
     assert status["error"] == "NO_KEY"
+
+
+def test_a_solve_result_that_violates_a_rule_is_logged_as_a_safety_net(monkeypatch, caplog):
+    """SPEC's investigation of a reported out-of-window lesson (§6.1 H1): the solver itself
+    never calls validate() on its own output (it trusts its own constraints by construction),
+    so this is the one check that would actually catch a solver bug producing an illegal
+    schedule -- a deliberately broken result (ends after the student's only window) must be
+    logged, not silently accepted without a trace."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()  # S1's only window is day 0, 480-600
+
+    broken_lesson = Lesson(
+        student_id="S1", day=0, start=480, end=700, lesson_type=LessonType.STANDARD,
+        pickup=Location(Place.HOME, key="home:S1", verified=True),
+        drop=Location(Place.HOME, key="home:S1", verified=True),
+    )
+    broken_result = SolveResult(
+        schedule=Schedule((broken_lesson,)), status="FEASIBLE", objective_gap=0.0,
+        unscheduled=(), tiers_completed=5, deterministic_time_used=0.1,
+        possibly_nonreproducible=False,
+    )
+    monkeypatch.setattr(main_module, "solve_schedule", lambda *a, **k: broken_result)
+
+    import logging as logging_module
+    with caplog.at_level(logging_module.ERROR):
+        client.post("/api/solve")
+        _wait_for_solve()
+
+    assert any("rule violation" in record.message for record in caplog.records)
+    # still surfaced, not silently dropped -- the safety net only logs, never rewrites the result
+    assert client.get("/api/review").json()["lessons"][0]["end"] == 700
 
 
 def test_solve_failure_reports_a_safe_category_never_the_exception_type_or_message(monkeypatch):
@@ -602,7 +682,7 @@ def test_school_resolution_in_a_solve_uses_the_places_list(monkeypatch, tmp_path
         issues=[],
     )
     session.validation_acknowledged = True
-    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
 
     client.post("/api/solve")
@@ -712,7 +792,7 @@ def _set_two_student_session_wide_window():
         issues=[],
     )
     session.validation_acknowledged = True
-    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
 
 
@@ -787,6 +867,49 @@ def test_move_outside_every_window_and_working_hour_is_rejected_and_leaves_the_s
     assert response.status_code == 422
     assert response.json()["detail"]  # at least one Issue explaining why
     assert client.get("/api/review").json()["lessons"] == before  # untouched
+
+
+def test_move_into_a_disabled_window_is_rejected_even_though_a_raw_window_would_cover_it(
+    monkeypatch,
+):
+    """Real gap found investigating a reported lesson that ended after its student's window
+    (SPEC §2's per-window toggle): `_validate_edit` checked the edit against the raw, unfiltered
+    roster, so a disabled window -- meant to produce no candidates, same as never offered -- was
+    still available to validate() for an edit's H1 check. A student with a narrow enabled window
+    and a wider *disabled* one: a move that only fits the wider (disabled) window must still be
+    rejected."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(
+                        Window(day=0, start=420, end=525, places=(Place.HOME,)),  # 07:00-08:45
+                        Window(day=0, start=420, end=600, places=(Place.HOME,)),  # 07:00-10:00
+                    ),
+                    home_address="address a"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    client.post("/api/solve")
+    _wait_for_solve()
+    assert len(client.get("/api/review").json()["lessons"]) == 1
+
+    # Disable the wider window -- only the narrow 07:00-08:45 one stays usable.
+    response = client.post("/api/requests/S1/windows/1/toggle", json={"enabled": False})
+    assert response.status_code == 200
+
+    # A STANDARD (60 min) lesson starting at 08:00 ends at 09:00 -- fits the wide window (which
+    # is now disabled) but not the narrow one (ends 08:45).
+    response = client.post("/api/review/lessons/0/move", json={"day": 0, "start": 480})
+
+    assert response.status_code == 422
+    assert any(issue["code"] == "H1_WINDOW" for issue in response.json()["detail"])
 
 
 def test_delete_removes_the_lesson_and_does_not_add_it_to_unscheduled(monkeypatch):
@@ -871,7 +994,7 @@ def _solve_one_student_two_windows(monkeypatch):
         issues=[],
     )
     session.validation_acknowledged = True
-    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),), 1: (WorkingRange(0, 24 * 60),)}
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60), 1: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
     client.post("/api/solve")
     _wait_for_solve()
@@ -931,7 +1054,7 @@ def test_add_lesson_with_an_unresolved_location_is_422(monkeypatch):
         issues=[],
     )
     session.validation_acknowledged = True
-    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
     client.post("/api/solve")
     _wait_for_solve()
@@ -977,7 +1100,7 @@ def _solve_one_student_with_mall_known(monkeypatch):
         issues=[],
     )
     session.validation_acknowledged = True
-    session.default_working_hours = {0: (WorkingRange(0, 24 * 60),)}
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
     client.post("/api/solve")
     _wait_for_solve()
@@ -1046,6 +1169,73 @@ def test_swap_exchanges_students_and_rebuilds_locations(monkeypatch):
     assert (after[1]["day"], after[1]["start"], after[1]["end"]) == (
         before[1]["day"], before[1]["start"], before[1]["end"],
     )
+
+
+def _solve_school_student_and_home_student(monkeypatch):
+    """A (school pickup, day 0) and B (home pickup, day 1) -- A has no overlap with B's own
+    day/time and vice versa, but each one's *other* day is also declared as a usable home
+    window, so a swap between them has somewhere legal to land after the fallback below."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {
+        normalize("בית ספר לדוגמה"): PlaceEntry(
+            place_id="SCHOOL1", address="", aliases=("בית ספר לדוגמה",),
+        ),
+    }
+    session.parsed = ParseResult(
+        students=[
+            Student(id="A", name="א", row=2,
+                    windows=(
+                        Window(day=0, start=480, end=540, places=(Place.SCHOOL,)),
+                        Window(day=1, start=480, end=540, places=(Place.HOME,)),
+                    ),
+                    home_address="address a", school_text="בית ספר לדוגמה"),
+            Student(id="B", name="ב", row=3,
+                    windows=(
+                        Window(day=0, start=480, end=540, places=(Place.HOME,)),
+                        Window(day=1, start=480, end=540, places=(Place.HOME,)),
+                    ),
+                    home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {
+        0: WorkingRange(0, 24 * 60), 1: WorkingRange(0, 24 * 60),
+    }
+    session.working_hours_confirmed = True
+    client.post("/api/solve")
+    _wait_for_solve()
+
+
+def test_swap_falls_back_to_another_pickup_place_when_the_original_one_is_unresolved(monkeypatch):
+    """Real production bug (2026-11-10): a swap between two already-scheduled students, each
+    with a perfectly good home location, was rejected as LOCATION_UNRESOLVED just because the
+    slot being exchanged happened to be a school pickup and the incoming student had never
+    geocoded a school. The fix tries other A1/A2-legal pickup places for the new student before
+    giving up, so this swap -- both students have a home window on the other's day -- now
+    actually succeeds instead of failing on a location that was never really needed."""
+    _solve_school_student_and_home_student(monkeypatch)
+    lessons = client.get("/api/review").json()["lessons"]
+    assert len(lessons) == 2
+    school_index = next(i for i, lesson in enumerate(lessons) if lesson["pickup"] == "SCHOOL")
+    home_index = next(i for i, lesson in enumerate(lessons) if lesson["pickup"] == "HOME")
+
+    response = client.post(
+        f"/api/review/lessons/{school_index}/swap", json={"other_index": home_index},
+    )
+
+    assert response.status_code == 200
+    after = response.json()["lessons"]
+    # the school-pickup slot's day/time/type are kept, but the new occupant (B) gets HOME
+    # instead of the unresolved SCHOOL, since B never offered a school window at all
+    swapped_into_schools_slot = next(
+        lesson for lesson in after if lesson["day"] == lessons[school_index]["day"]
+        and lesson["start"] == lessons[school_index]["start"]
+    )
+    assert swapped_into_schools_slot["student_id"] == lessons[home_index]["student_id"]
+    assert swapped_into_schools_slot["pickup"] == "HOME"
 
 
 def test_swap_with_itself_is_422(monkeypatch):
@@ -1169,10 +1359,10 @@ def test_solve_after_upload_reuses_the_eagerly_built_week_routing(monkeypatch):
     assert geocode_calls_at_upload > 0
 
     client.post("/api/validation/acknowledge")
-    session.default_working_hours = {d: (WorkingRange(0, 24 * 60),) for d in range(5)}
+    session.default_working_hours = {d: WorkingRange(0, 24 * 60) for d in range(5)}
     client.post(
         "/api/working-hours/friday",
-        json={"enabled": True, "hours": [{"start": 0, "end": 24 * 60}]},
+        json={"enabled": True, "earliest_start": 0, "latest_start": 24 * 60},
     )
     client.post("/api/working-hours/confirm")
     client.post("/api/solve")

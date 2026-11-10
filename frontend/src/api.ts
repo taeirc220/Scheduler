@@ -35,6 +35,35 @@ async function asJson<T>(response: Response): Promise<T> {
   return response.json() as Promise<T>
 }
 
+// Known pydantic validator messages translated to plain Hebrew (the raw message is in English
+// and names no specific rule a non-technical instructor would recognise).
+const VALIDATION_MESSAGE_LABELS: Record<string, string> = {
+  'week_start must be a Sunday': 'תאריך תחילת השבוע חייב להיות יום ראשון',
+  'latest_start must be after earliest_start': 'שעת הסיום האחרונה להתחלת שיעור חייבת להיות מאוחרת משעת ההתחלה המוקדמת',
+}
+
+// Pydantic's own 422 body shapes `detail` as a list of error objects (each with its own `msg`),
+// not a plain string -- unlike the handwritten `HTTPException(detail=...)` used elsewhere in this
+// backend. Reading only `detail: string` left a pydantic validation failure (e.g. a non-Sunday
+// week-start date) silently falling back to `response.statusText` ("Unprocessable Entity"),
+// never explaining the actual reason.
+function detailFromBody(body: unknown): string | null {
+  if (typeof body !== 'object' || body === null || !('detail' in body)) return null
+  const value = (body as { detail: unknown }).detail
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    const messages = value
+      .map((item) => (typeof item === 'object' && item !== null && 'msg' in item
+        ? String((item as { msg: unknown }).msg) : null))
+      .filter((msg): msg is string => msg !== null)
+      .map((msg) => msg.replace(/^Value error, /, ''))
+    if (messages.length > 0) {
+      return messages.map((msg) => VALIDATION_MESSAGE_LABELS[msg] ?? msg).join('; ')
+    }
+  }
+  return null
+}
+
 // For the repair endpoints: a 404/422/502 is an expected outcome (unknown student, pin outside
 // the service area, geocoding unavailable), not a bug -- modeled as { error } like everything
 // else here, reading FastAPI's own `detail` field for the message.
@@ -43,10 +72,7 @@ async function asJsonOrError<T>(response: Response): Promise<ApiResult<T>> {
     let detail = response.statusText
     try {
       const body: unknown = await response.json()
-      if (typeof body === 'object' && body !== null && 'detail' in body) {
-        const value = (body as { detail: unknown }).detail
-        if (typeof value === 'string') detail = value
-      }
+      detail = detailFromBody(body) ?? detail
     } catch {
       // keep statusText
     }
@@ -217,19 +243,31 @@ export function toggleWindow(
   }).then(asJsonOrError<StudentRequest>)
 }
 
-// --- Working hours (SPEC §2 step 4, §5.1) ----------------------------------------------------
+// --- Working hours (SPEC §2 step 4, §5.1, H6 redefined 2026-11-10) ---------------------------
 
+// A *blocked* range only now (e.g. a lunch break) -- never a lesson's own start/end.
 export interface WorkingHoursRange {
   start: number
   end: number
 }
 
+// One day's working hours: a lesson must START inside [earliest_start, latest_start], but may
+// END later -- only `blocked` ranges (if any) still fully exclude the lesson's interval.
+export interface DayHours {
+  earliest_start: number
+  latest_start: number
+}
+
+export interface EffectiveDayHours extends DayHours {
+  blocked: WorkingHoursRange[]
+}
+
 export interface WorkingHoursSummary {
-  defaults: Record<string, WorkingHoursRange[]>
+  defaults: Record<string, DayHours>
   friday_enabled: boolean
-  friday_hours: WorkingHoursRange[]
+  friday_hours: DayHours | null
   blocks: Record<string, WorkingHoursRange[]>
-  working_hours: Record<string, WorkingHoursRange[]>
+  working_hours: Record<string, EffectiveDayHours>
   confirmed: boolean
   week_start: string // ISO date (YYYY-MM-DD), always a Sunday
 }
@@ -248,14 +286,25 @@ export function setBlockedRanges(
   }).then(asJsonOrError<WorkingHoursSummary>)
 }
 
+export function setDayHours(
+  day: number,
+  hours: DayHours,
+): Promise<ApiResult<WorkingHoursSummary>> {
+  return fetch(`/api/working-hours/days/${day}`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(hours),
+  }).then(asJsonOrError<WorkingHoursSummary>)
+}
+
 export function setFriday(
   enabled: boolean,
-  hours: WorkingHoursRange[],
+  hours: DayHours,
 ): Promise<ApiResult<WorkingHoursSummary>> {
   return fetch('/api/working-hours/friday', {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify({ enabled, hours }),
+    body: JSON.stringify({ enabled, ...hours }),
   }).then(asJsonOrError<WorkingHoursSummary>)
 }
 
@@ -327,6 +376,20 @@ export interface ReviewData extends SolveResultSummary {
   unscheduled: UnscheduledItem[]
 }
 
+// Plain-string error codes the edit endpoints raise directly (main.py), outside rules.validate()
+// -- e.g. a swap partner whose home/school/mall was never resolved. Without this map, these
+// codes reached the instructor completely unchanged ("LOCATION_UNRESOLVED"), which is as good as
+// no message at all for a non-technical Hebrew speaker: a rejected edit that shows nothing they
+// can read is indistinguishable from an edit that silently did nothing (SPEC §8).
+const EDIT_ERROR_LABELS: Record<string, string> = {
+  LOCATION_UNRESOLVED: 'המיקום של התלמיד/ה (בית, קניון או בית ספר) לא אומת עדיין',
+  ILLEGAL_PICKUP_PLACE: 'סוג השיעור הזה לא יכול להתחיל ממקום האיסוף הזה',
+  CANNOT_SWAP_WITH_ITSELF: 'לא ניתן להחליף שיעור עם עצמו',
+  LESSON_NOT_FOUND: 'השיעור הזה לא קיים יותר (ייתכן שהשיבוץ השתנה) -- רענן את המסך',
+  NO_SOLVE_RESULT: 'אין עדיין שיבוץ -- יש להריץ שיבוץ קודם',
+  NO_WEEK_ROUTING: 'זמני הנסיעה לשבוע הזה עדיין לא חושבו',
+}
+
 // A review edit's 422 body carries `detail` as a list of Issues (rules.validate()'s own
 // output), not a plain string -- asJsonOrError only handles the string case, so edits need
 // their own parsing to surface which rule actually failed, not just "Unprocessable Entity".
@@ -337,7 +400,7 @@ async function asEditResult<T>(response: Response): Promise<ApiResult<T>> {
       const body: unknown = await response.json()
       const value = (body as { detail?: unknown } | null)?.detail
       if (typeof value === 'string') {
-        message = value
+        message = EDIT_ERROR_LABELS[value] ?? value
       } else if (Array.isArray(value)) {
         message = (value as Issue[])
           .map((issue) => `${ruleIssueLabel(issue.code)}${issue.detail ? ` (${issue.detail})` : ''}`)

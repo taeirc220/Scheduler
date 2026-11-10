@@ -14,6 +14,7 @@ from scheduler.geo import GeoError
 from scheduler.geo_quality import normalize
 from scheduler.models import (
     DAY_HEADERS,
+    DayHours,
     Issue,
     Lesson,
     LessonType,
@@ -259,40 +260,20 @@ def toggle_window(student_id: str, index: int, body: SetWindowEnabled) -> dict:
     return _student_requests_dict(student)
 
 
-def _subtract_ranges(
-    ranges: tuple[WorkingRange, ...], blocks: tuple[WorkingRange, ...],
-) -> tuple[WorkingRange, ...]:
-    """Carves each blocked range out of `ranges`, splitting a range in two if a block falls in
-    its middle. `ranges` and `blocks` need not be sorted or non-overlapping."""
-    result: list[WorkingRange] = []
-    for r in ranges:
-        pieces = [(r.start, r.end)]
-        for b in blocks:
-            next_pieces = []
-            for start, end in pieces:
-                if b.end <= start or b.start >= end:
-                    next_pieces.append((start, end))
-                    continue
-                if b.start > start:
-                    next_pieces.append((start, b.start))
-                if b.end < end:
-                    next_pieces.append((b.end, end))
-            pieces = next_pieces
-        result.extend(WorkingRange(start, end) for start, end in pieces if end > start)
-    return tuple(result)
-
-
-def _effective_working_hours() -> dict[int, tuple[WorkingRange, ...]]:
-    """SPEC §5.1: the instructor's default week minus this run's blocked ranges, with Friday
-    (day 5) coming from its own toggle/hours instead of the Sun-Thu defaults."""
+def _effective_working_hours() -> dict[int, DayHours]:
+    """SPEC §5.1/H6 (redefined 2026-11-10): each day's earliest/latest *start*, plus this run's
+    blocked ranges for that day, with Friday (day 5) coming from its own toggle/hours instead of
+    the Sun-Thu defaults. A day missing from the result (Friday when its toggle is off) is a day
+    off."""
     result = {
-        day: _subtract_ranges(ranges, session.blocked_ranges.get(day, ()))
-        for day, ranges in session.default_working_hours.items()
+        day: DayHours(r.start, r.end, session.blocked_ranges.get(day, ()))
+        for day, r in session.default_working_hours.items()
     }
-    result[5] = (
-        _subtract_ranges(session.friday_hours, session.blocked_ranges.get(5, ()))
-        if session.friday_enabled else ()
-    )
+    if session.friday_enabled and session.friday_hours is not None:
+        result[5] = DayHours(
+            session.friday_hours.start, session.friday_hours.end,
+            session.blocked_ranges.get(5, ()),
+        )
     return result
 
 
@@ -305,11 +286,25 @@ def _ranges_dict(ranges_by_day: dict[int, tuple[WorkingRange, ...]]) -> dict:
 
 def _working_hours_summary() -> dict:
     return {
-        "defaults": _ranges_dict(session.default_working_hours),
+        "defaults": {
+            str(day): {"earliest_start": r.start, "latest_start": r.end}
+            for day, r in session.default_working_hours.items()
+        },
         "friday_enabled": session.friday_enabled,
-        "friday_hours": [{"start": r.start, "end": r.end} for r in session.friday_hours],
+        "friday_hours": (
+            {
+                "earliest_start": session.friday_hours.start,
+                "latest_start": session.friday_hours.end,
+            } if session.friday_hours is not None else None
+        ),
         "blocks": _ranges_dict(session.blocked_ranges),
-        "working_hours": _ranges_dict(_effective_working_hours()),
+        "working_hours": {
+            str(day): {
+                "earliest_start": hours.earliest_start, "latest_start": hours.latest_start,
+                "blocked": [{"start": b.start, "end": b.end} for b in hours.blocked],
+            }
+            for day, hours in _effective_working_hours().items()
+        },
         "confirmed": session.working_hours_confirmed,
         "week_start": (session.week_start or next_sunday()).isoformat(),
     }
@@ -356,17 +351,50 @@ def set_blocked_ranges(body: SetBlockedRanges) -> dict:
     return _working_hours_summary()
 
 
+class SetDayHours(BaseModel):
+    """H6 (redefined 2026-11-10): the instructor's per-day "first lesson starts no earlier
+    than" / "last lesson starts no later than" (a lesson may still END after `latest_start`)."""
+
+    earliest_start: int = Field(ge=0, le=24 * 60)
+    latest_start: int = Field(ge=0, le=24 * 60)
+
+    @model_validator(mode="after")
+    def _latest_after_earliest(self) -> "SetDayHours":
+        if self.latest_start <= self.earliest_start:
+            raise ValueError("latest_start must be after earliest_start")
+        return self
+
+
+@app.post("/api/working-hours/days/{day}")
+def set_day_hours(day: int, body: SetDayHours) -> dict:
+    """One Sunday-Thursday day's earliest/latest start (SPEC §5.1); survives a fresh upload,
+    like the rest of `default_working_hours` (pre-filled from last use). Friday has its own
+    endpoint below, since it also carries the on/off toggle."""
+    if not 0 <= day < 5:
+        raise HTTPException(status_code=422, detail="DAY_MUST_BE_SUNDAY_TO_THURSDAY")
+    session.default_working_hours[day] = WorkingRange(body.earliest_start, body.latest_start)
+    session.working_hours_confirmed = False
+    return _working_hours_summary()
+
+
 class SetFriday(BaseModel):
     enabled: bool
-    hours: list[Range] = Field(default_factory=list)
+    earliest_start: int = Field(ge=0, le=24 * 60, default=8 * 60)
+    latest_start: int = Field(ge=0, le=24 * 60, default=16 * 60)
+
+    @model_validator(mode="after")
+    def _latest_after_earliest(self) -> "SetFriday":
+        if self.latest_start <= self.earliest_start:
+            raise ValueError("latest_start must be after earliest_start")
+        return self
 
 
 @app.post("/api/working-hours/friday")
 def set_friday(body: SetFriday) -> dict:
-    """Friday is off unless this toggle is on; `hours` is kept even while off, so turning it
+    """Friday is off unless this toggle is on; its hours are kept even while off, so turning it
     back on pre-fills from last use (SPEC §5.1)."""
     session.friday_enabled = body.enabled
-    session.friday_hours = tuple(WorkingRange(r.start, r.end) for r in body.hours)
+    session.friday_hours = WorkingRange(body.earliest_start, body.latest_start)
     session.working_hours_confirmed = False
     return _working_hours_summary()
 
@@ -407,6 +435,26 @@ def _effective_parsed() -> ParseResult:
     return ParseResult(students=students, issues=session.parsed.issues)
 
 
+def _log_any_rule_violations(
+    schedule: Schedule, parsed: ParseResult, settings: Settings,
+    travel_minutes: TravelMinutes | None,
+) -> None:
+    """A final safety net, not a second rule implementation (CLAUDE.md): the solver trusts its
+    own constraints by construction and never calls validate() on its own output, so this is
+    the one place that actually checks a fresh solve's result the same way every edit already
+    is. Only logs (codes and student IDs, never names/addresses/times -- same privacy rule as
+    the exception handler just below); it does not change or reject the schedule, since a
+    violation here would mean the solver's own modelling has a bug to fix, not something the UI
+    should silently paper over."""
+    issues = validate(schedule, parsed, settings, travel_minutes)
+    errors = [i for i in issues if i.severity == Severity.ERROR]
+    if errors:
+        logging.error(
+            "solve() produced a schedule with %d rule violation(s): %s",
+            len(errors), sorted({i.code for i in errors}),
+        )
+
+
 def _run_solve(
     parsed: ParseResult, settings: Settings, places: dict,
     locked_lessons: tuple[Lesson, ...] = (), week_routing: WeekRouting | None = None,
@@ -414,14 +462,22 @@ def _run_solve(
     """`week_routing`, if given (a partial re-solve, SPEC §8), is reused as-is instead of
     rebuilt -- `build_location_for`/`build_travel_minutes` already skip anything it has."""
     try:
+        _t0 = time.monotonic()
         provider = make_provider()
         week = week_routing if week_routing is not None else build_location_for(
             provider, parsed.students, places,
         )
+        _t1 = time.monotonic()
         # Both lesson types (build_candidates' default): the matrix must cover every location
         # a DOUBLE upgrade could ever need too, not just stage 1's STANDARD-only candidates.
         candidates = build_candidates(parsed, settings, week.location_for)
+        _t2 = time.monotonic()
         travel_minutes = build_travel_minutes(provider, week, candidates)
+        _t3 = time.monotonic()
+        logging.info(
+            "pre-solve: %.1fs provider+locations, %.1fs candidates (%d), %.1fs matrix call",
+            _t1 - _t0, _t2 - _t1, len(candidates), _t3 - _t2,
+        )
         session.week_routing = week
         # on_checkpoint (SPEC §12 M4 scope note, layer 3): published after every completed
         # tier, so GET /api/review can serve the latest checkpoint while this is still running,
@@ -430,6 +486,7 @@ def _run_solve(
             parsed, settings, travel_minutes, week.location_for, locked_lessons,
             on_checkpoint=lambda checkpoint: setattr(session, "solve_result", checkpoint),
         )
+        _log_any_rule_violations(session.solve_result.schedule, parsed, settings, travel_minutes)
         session.solve_status = "done"
         session.solve_wall_seconds = (
             time.monotonic() - session.solve_started_at
@@ -757,11 +814,7 @@ def map_place_to_alias(body: MapPlaceAlias) -> dict:
 
 
 # --- Review edits (SPEC §8) -------------------------------------------------------------------
-#
-# Move, lock/unlock, and delete are implemented here. Change-type and swap-student are not yet
-# (deliberately deferred, reported separately) -- both need a fresh Location for the changed
-# side (a different pickup/drop place or a different student's own home), which is a materially
-# bigger piece than adjusting an existing Lesson's day/start/locked fields.
+# move, lock/unlock, delete, add-from-unscheduled, change-type, and swap-student are all here.
 
 
 def _get_schedule() -> Schedule:
@@ -778,10 +831,15 @@ def _lesson_at(schedule: Schedule, index: int) -> Lesson:
 
 def _validate_edit(schedule: Schedule) -> list[Issue]:
     """Every review-screen edit goes through the one rules module (CLAUDE.md) -- never a
-    separate, UI-side notion of what's legal."""
+    separate, UI-side notion of what's legal. Must use `_effective_parsed()`, not the raw
+    `session.parsed`: a disabled window (SPEC §2's per-window toggle) "produces no candidates,
+    same as if it were never offered" -- but the raw roster still has it, so checking against
+    that would let an edit's H1 window-fit check quietly pass against a window the instructor
+    explicitly turned off (found while investigating a reported lesson that ended after its
+    student's window)."""
     settings = Settings(working_hours=_effective_working_hours())
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
-    return validate(schedule, session.parsed, settings, travel_minutes)
+    return validate(schedule, _effective_parsed(), settings, travel_minutes)
 
 
 def _resolve_chain_flags(
@@ -978,14 +1036,33 @@ class SwapStudents(BaseModel):
 
 
 def _rebuilt_for_other_student(lesson: Lesson, student) -> Lesson | None:
-    """The same slot (day/start/end/type/chained/locked), but for a different student: its
-    pickup/drop *places* stay the same (e.g. still "home"), re-resolved to that student's own
-    Location -- never the old student's. `None` if either side doesn't resolve."""
-    pickup_location = _resolved_location_for(student, lesson.pickup.place)
-    drop_location = _resolved_location_for(student, lesson.drop.place)
-    if pickup_location is None or drop_location is None:
-        return None
-    return replace(lesson, student_id=student.id, pickup=pickup_location, drop=drop_location)
+    """The same slot (day/start/end/type/locked), but for a different student. Tries the
+    original pickup place first (e.g. still "home") so the swap changes as little as possible
+    when it can; if that place doesn't resolve for the new student (e.g. the old lesson was a
+    school pickup and the new student never offered a school window at all), falls back to any
+    other pickup place A1/A2 allows for this lesson's type that *does* resolve for them --
+    found as a real production bug (2026-11-10): a swap between two already-scheduled students
+    was rejected as LOCATION_UNRESOLVED even though both have a perfectly good home location,
+    just because the slot being exchanged happened to be a school pickup and the incoming
+    student had never geocoded a school. Whether the new place actually fits the student's own
+    window at that time is still validate()'s call (H1), not decided here -- a candidate that
+    resolves but doesn't fit is correctly rejected with a specific reason instead of a blanket
+    LOCATION_UNRESOLVED either way."""
+    candidate_places = (
+        lesson.pickup.place,
+        *(p for p in (Place.HOME, Place.MALL, Place.SCHOOL) if p != lesson.pickup.place),
+    )
+    for pickup_place in candidate_places:
+        required_drop = drop_place_for(lesson.lesson_type, pickup_place)
+        if required_drop is None:
+            continue
+        pickup_location = _resolved_location_for(student, pickup_place)
+        drop_location = _resolved_location_for(student, required_drop)
+        if pickup_location is not None and drop_location is not None:
+            return replace(
+                lesson, student_id=student.id, pickup=pickup_location, drop=drop_location,
+            )
+    return None
 
 
 @app.post("/api/review/lessons/{index}/swap")
