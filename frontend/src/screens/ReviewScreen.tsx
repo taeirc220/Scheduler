@@ -13,6 +13,7 @@ import {
   swapLessons,
   type ReviewData,
   type ReviewLesson,
+  type StudentRequest,
 } from '../api'
 import { DAY_LABELS, LESSON_TYPE_LABELS, PLACE_LABELS, minutesToTimeInput, timeInputToMinutes } from '../labels'
 import { reasonLabel } from '../reasonLabels'
@@ -21,6 +22,35 @@ import TimeRange from '../TimeRange'
 
 interface ReviewScreenProps {
   studentNames: Record<string, string>
+  students: StudentRequest[]
+}
+
+/** Whether `student` could plausibly take over a slot at `day`/`start`-`end` picked up at
+ * `place` -- an enabled window on that day, covering the full lesson time, that lists that
+ * pickup place (SPEC §2's per-window toggle, H1). This is a UX-level pre-filter for the swap
+ * dropdown, not a substitute for the server's own validate() check (location verification,
+ * travel times, working hours, etc. aren't checked here) -- the edit can still be rejected
+ * after a filtered pick, just far less often. */
+function studentCoversSlot(
+  student: StudentRequest | undefined, day: number, start: number, end: number, place: string,
+): boolean {
+  if (!student) return false
+  return student.windows.some(
+    (w) => w.enabled && w.day === day && w.start <= start && end <= w.end
+      && w.places.includes(place),
+  )
+}
+
+function canSwap(
+  a: IndexedLesson, b: IndexedLesson, studentsById: Record<string, StudentRequest>,
+): boolean {
+  if (a.lesson.student_id === b.lesson.student_id) return false
+  const studentForA = studentsById[b.lesson.student_id] // b's student would move into a's slot
+  const studentForB = studentsById[a.lesson.student_id]
+  return (
+    studentCoversSlot(studentForA, a.lesson.day, a.lesson.start, a.lesson.end, a.lesson.pickup)
+    && studentCoversSlot(studentForB, b.lesson.day, b.lesson.start, b.lesson.end, b.lesson.pickup)
+  )
 }
 
 const LESSON_TYPES = Object.keys(LESSON_TYPE_LABELS)
@@ -35,12 +65,14 @@ function LessonRow({
   entry,
   allLessons,
   studentNames,
+  studentsById,
   onChanged,
   onError,
 }: {
   entry: IndexedLesson
   allLessons: IndexedLesson[]
   studentNames: Record<string, string>
+  studentsById: Record<string, StudentRequest>
   onChanged: (review: ReviewData) => void
   onError: (message: string) => void
 }) {
@@ -62,7 +94,9 @@ function LessonRow({
     setBusy(false)
   }
 
-  const otherLessons = allLessons.filter((other) => other.index !== index)
+  const swappableLessons = allLessons.filter(
+    (other) => other.index !== index && canSwap(entry, other, studentsById),
+  )
 
   return (
     <tr>
@@ -118,20 +152,26 @@ function LessonRow({
         </button>
       </td>
       <td>
-        <select value={swapWith} onChange={(event) => setSwapWith(event.target.value)}>
-          <option value="">-- החלף עם --</option>
-          {otherLessons.map((other) => (
-            <option key={other.index} value={other.index}>
-              {studentNames[other.lesson.student_id] ?? other.lesson.student_id}
-            </option>
-          ))}
-        </select>
-        <button
-          disabled={busy || swapWith === ''}
-          onClick={() => void run(() => swapLessons(index, Number(swapWith)))}
-        >
-          החלף
-        </button>
+        {swappableLessons.length === 0 ? (
+          <em>אין שיעור מתאים להחלפה (זמינות או מקום לא מתאימים)</em>
+        ) : (
+          <>
+            <select value={swapWith} onChange={(event) => setSwapWith(event.target.value)}>
+              <option value="">-- החלף עם --</option>
+              {swappableLessons.map((other) => (
+                <option key={other.index} value={other.index}>
+                  {studentNames[other.lesson.student_id] ?? other.lesson.student_id}
+                </option>
+              ))}
+            </select>
+            <button
+              disabled={busy || swapWith === ''}
+              onClick={() => void run(() => swapLessons(index, Number(swapWith)))}
+            >
+              החלף
+            </button>
+          </>
+        )}
       </td>
       <td>
         <button disabled={busy} onClick={() => void run(() => deleteLesson(index))}>
@@ -205,7 +245,10 @@ function AddLessonForm({
   )
 }
 
-function ReviewScreen({ studentNames }: ReviewScreenProps) {
+function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
+  const studentsById: Record<string, StudentRequest> = Object.fromEntries(
+    students.map((s) => [s.id, s]),
+  )
   const [review, setReview] = useState<ReviewData | null>(null)
   const [loadError, setLoadError] = useState('')
   const [actionError, setActionError] = useState('')
@@ -334,6 +377,7 @@ function ReviewScreen({ studentNames }: ReviewScreenProps) {
                     entry={entry}
                     allLessons={indexed}
                     studentNames={studentNames}
+                    studentsById={studentsById}
                     onChanged={setReview}
                     onError={setActionError}
                   />

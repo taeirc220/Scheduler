@@ -84,11 +84,14 @@ def _leg_minutes(
 
 
 def _by_day_sorted(schedule: Schedule) -> dict[int, list[Lesson]]:
+    """Maps day -> lessons sorted by start time. Returned as a dict ordered by day (0 = Sunday
+    first), not by first appearance in `schedule.lessons`, so callers that iterate `.values()`
+    get the sheet in chronological order without having to re-sort the keys themselves."""
     by_day: dict[int, list[Lesson]] = {}
     for lesson in schedule.lessons:
         by_day.setdefault(lesson.day, []).append(lesson)
     return {
-        day: sorted(lessons, key=lambda lesson: lesson.start) for day, lessons in by_day.items()
+        day: sorted(by_day[day], key=lambda lesson: lesson.start) for day in sorted(by_day)
     }
 
 
@@ -186,6 +189,9 @@ def _unscheduled_sheet(
 ) -> None:
     sheet = workbook.create_sheet("לא שובצו")
     _write_header(sheet, ("תלמיד/ה", "סיבה", "פירוט"))
+    if not result.unscheduled:
+        sheet.append(("", "כל התלמידים שובצו", ""))
+        return
     for item in result.unscheduled:
         student = students_by_id.get(item.student_id)
         name = student.name if student is not None else item.student_id
@@ -216,11 +222,16 @@ def _messages_sheet(
         lines = [f"שלום {student.name},", "השיעורים שלך השבוע:"]
         for lesson in lessons:
             lesson_date = (week_start + timedelta(days=lesson.day)).strftime("%d/%m")
+            pickup_display = _place_display(lesson.pickup, places_by_id)
+            drop_display = _place_display(lesson.drop, places_by_id)
+            place_text = f"איסוף מ{pickup_display}"
+            if drop_display != pickup_display:
+                place_text += f", סיום ב{drop_display}"
             lines.append(
                 f"יום {_DAY_NAMES[lesson.day]} ({lesson_date}), "
                 f"{_format_time(lesson.start)}-{_format_time(lesson.end)}: "
                 f"{_LESSON_TYPE_LABELS[lesson.lesson_type.value]}, "
-                f"איסוף מ{_place_display(lesson.pickup, places_by_id)}",
+                f"{place_text}",
             )
         lines.append("בהצלחה!")
         message = "\n".join(lines)

@@ -8,6 +8,7 @@ from openpyxl import load_workbook
 
 from scheduler.export import build_workbook
 from scheduler.models import (
+    DayHours,
     Lesson,
     LessonType,
     Location,
@@ -19,7 +20,6 @@ from scheduler.models import (
     Student,
     Unscheduled,
     Window,
-    WorkingRange,
 )
 from scheduler.parser import parse_workbook
 from scheduler.places import PlaceEntry
@@ -30,7 +30,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "sample_week_anonymized.xlsx"
 
 
 def _settings(**overrides):
-    base = {"working_hours": {day: (WorkingRange(0, 24 * 60),) for day in range(6)}}
+    base = {"working_hours": {day: DayHours(0, 24 * 60) for day in range(6)}}
     base.update(overrides)
     return Settings(**base)
 
@@ -193,7 +193,42 @@ def test_by_student_sheet_sorted_by_name_then_chronological():
     assert names_and_days == [("א", "ראשון"), ("ב", "ראשון"), ("ב", "שני")]
 
 
+def test_weekly_sheet_is_sorted_by_day_not_by_first_appearance():
+    student = _student(
+        "S1", "דנה",
+        [Window(d, 480, 540, (Place.HOME,)) for d in range(6)],
+    )
+    # Lessons appended out of day order (day 4, then 3, then 1, then 0, then 2) --
+    # the sheet must still read Sunday..Friday.
+    lessons = [
+        Lesson(student_id="S1", day=4, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("S1"), drop=_home("S1")),
+        Lesson(student_id="S1", day=3, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("S1"), drop=_home("S1")),
+        Lesson(student_id="S1", day=1, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("S1"), drop=_home("S1")),
+        Lesson(student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("S1"), drop=_home("S1")),
+        Lesson(student_id="S1", day=2, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("S1"), drop=_home("S1")),
+    ]
+    sheets = _basic_export(lessons, [student])
+    rows = _rows(sheets['לו"ז שבועי'])
+    assert [row[1] for row in rows] == ["ראשון", "שני", "שלישי", "רביעי", "חמישי"]
+
+
 # --- unscheduled sheet ---------------------------------------------------------------------------
+
+
+def test_unscheduled_sheet_shows_a_single_row_when_everyone_is_scheduled():
+    student = _student("S1", "דנה", [Window(0, 480, 540, (Place.HOME,))])
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    sheets = _basic_export([lesson], [student], unscheduled=[])
+    rows = _rows(sheets["לא שובצו"])
+    assert rows == [(None, "כל התלמידים שובצו", None)]
 
 
 def test_unscheduled_sheet_translates_reason_and_detail():
@@ -262,6 +297,30 @@ def test_messages_sheet_lists_every_lesson_for_a_scheduled_student_only():
     assert "שיעור וחצי" in message
 
 
+def test_messages_sheet_names_the_end_place_when_it_differs_from_pickup():
+    student = _student("S1", "דנה", [Window(0, 480, 560, (Place.HOME,))])
+    mall = Location(Place.MALL, "place:mall1", verified=True)
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=560, lesson_type=LessonType.DOUBLE,
+        pickup=_home("S1"), drop=mall,
+    )
+    sheets = _basic_export([lesson], [student])
+    _, message = _rows(sheets["הודעות"])[0]
+    assert "איסוף מבית" in message
+    assert "סיום בקניון איילון" in message
+
+
+def test_messages_sheet_omits_end_place_when_it_matches_pickup():
+    student = _student("S1", "דנה", [Window(0, 480, 540, (Place.HOME,))])
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    sheets = _basic_export([lesson], [student])
+    _, message = _rows(sheets["הודעות"])[0]
+    assert "סיום ב" not in message
+
+
 # --- run details sheet ----------------------------------------------------------------------------
 
 
@@ -316,7 +375,7 @@ def test_fixture_end_to_end_export_has_no_crashes_and_covers_every_student():
     def location_for(student, place):
         return locations.get((student.id, place))
 
-    settings = _settings(working_hours={day: (WorkingRange(7 * 60, 21 * 60),) for day in range(6)})
+    settings = _settings(working_hours={day: DayHours(7 * 60, 21 * 60) for day in range(6)})
     candidates = build_candidates(parsed, settings, location_for)
     assert candidates  # sanity: the fixture does produce candidates
     result = solve(parsed, settings, _fixed_travel(7), location_for)
