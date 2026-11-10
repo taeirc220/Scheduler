@@ -2,6 +2,7 @@
 
 from scheduler.greedy import greedy_solve
 from scheduler.models import (
+    DayHours,
     Lesson,
     LessonType,
     Location,
@@ -10,7 +11,6 @@ from scheduler.models import (
     Settings,
     Student,
     Window,
-    WorkingRange,
 )
 from scheduler.rules import validate
 
@@ -19,7 +19,7 @@ MALL = Place.MALL
 
 
 def _settings(**overrides):
-    base = {"working_hours": {day: (WorkingRange(0, 24 * 60),) for day in range(6)}}
+    base = {"working_hours": {day: DayHours(0, 24 * 60) for day in range(6)}}
     base.update(overrides)
     return Settings(**base)
 

@@ -6,6 +6,7 @@ import pytest
 from scheduler.geo import GeoError, GeoResult, MatrixResult
 from scheduler.geo_quality import normalize
 from scheduler.models import (
+    DayHours,
     LessonType,
     Location,
     ParseResult,
@@ -13,7 +14,6 @@ from scheduler.models import (
     Settings,
     Student,
     Window,
-    WorkingRange,
 )
 from scheduler.places import PlaceEntry
 from scheduler.routing import (
@@ -48,7 +48,7 @@ MALL_ENTRY_KEY = normalize(MALL_DISPLAY_NAME)
 
 
 def _settings(**overrides):
-    base = {"working_hours": {day: (WorkingRange(0, 24 * 60),) for day in range(6)}}
+    base = {"working_hours": {day: DayHours(0, 24 * 60) for day in range(6)}}
     base.update(overrides)
     return Settings(**base)
 
@@ -468,7 +468,6 @@ def test_fixture_routing_pipeline_schedules_students_and_uses_far_fewer_elements
     import zlib
 
     from scheduler.geo_quality import Verdict
-    from scheduler.models import WorkingRange
     from scheduler.parser import parse_workbook
     from scheduler.solver import build_candidates, solve
 
@@ -522,7 +521,7 @@ def test_fixture_routing_pipeline_schedules_students_and_uses_far_fewer_elements
 
     provider = FixtureProvider()
     week = build_location_for(provider, parsed.students, places)
-    settings = _settings(working_hours={day: (WorkingRange(7 * 60, 21 * 60),) for day in range(6)})
+    settings = _settings(working_hours={day: DayHours(7 * 60, 21 * 60) for day in range(6)})
 
     candidates = build_candidates(parsed, settings, week.location_for)
     travel_minutes = build_travel_minutes(provider, week, candidates)
@@ -817,7 +816,7 @@ def test_school_only_student_is_scheduled_school_to_home_once_home_is_verified()
     homes, place_texts = resolve_week(provider, [student], places)
     week = week_routing_from_resolutions(homes, place_texts)
     parsed = ParseResult(students=[student], issues=[])
-    settings = Settings(working_hours={0: (WorkingRange(0, 24 * 60),)})
+    settings = Settings(working_hours={0: DayHours(0, 24 * 60)})
 
     candidates = build_candidates(parsed, settings, week.location_for)
     travel_minutes = build_travel_minutes(provider, week, candidates)
@@ -837,7 +836,7 @@ def test_school_only_student_is_unscheduled_when_home_fails_to_resolve():
     homes, place_texts = resolve_week(provider, [student], places)
     week = week_routing_from_resolutions(homes, place_texts)
     parsed = ParseResult(students=[student], issues=[])
-    settings = Settings(working_hours={0: (WorkingRange(0, 24 * 60),)})
+    settings = Settings(working_hours={0: DayHours(0, 24 * 60)})
 
     candidates = build_candidates(parsed, settings, week.location_for)
     travel_minutes = build_travel_minutes(provider, week, candidates)

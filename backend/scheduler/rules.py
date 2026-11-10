@@ -256,17 +256,33 @@ def _check_verified_locations(schedule: Schedule) -> list[Issue]:
 
 
 def _check_working_hours(schedule: Schedule, settings: Settings) -> list[Issue]:
-    """H6 Working hours: every lesson, including a chained lesson's first leg, lies entirely
-    inside the instructor's working hours for that day (SPEC §6.1, §5.1 `working_hours`). The
-    leg is already part of the lesson's own start/end, so no special-casing is needed here."""
+    """H6 Working hours (redefined 2026-11-10): every lesson, including a chained lesson's
+    first leg, must START inside `[earliest_start, latest_start]` for that day -- it may END
+    after `latest_start` (SPEC §6.1's deliberate asymmetry with H1, where the student's own
+    window bounds the END instead). The lesson's full interval must also never overlap one of
+    that day's explicit blocked ranges (e.g. a lunch break), independent of the start/end
+    bounds. The leg is already part of the lesson's own start/end, so no special-casing is
+    needed for it here."""
     issues: list[Issue] = []
     for lesson in schedule.lessons:
-        ranges = settings.ranges_for(lesson.day)
-        fits = any(r.start <= lesson.start and lesson.end <= r.end for r in ranges)
-        if not fits:
+        hours = settings.hours_for(lesson.day)
+        if hours is None:
             issues.append(Issue(
                 Severity.ERROR, "H6_OUTSIDE_HOURS", student_id=lesson.student_id,
-                detail=f"day {lesson.day}: lesson falls outside working hours",
+                detail=f"day {lesson.day}: not a working day",
+            ))
+            continue
+        if not (hours.earliest_start <= lesson.start <= hours.latest_start):
+            issues.append(Issue(
+                Severity.ERROR, "H6_OUTSIDE_HOURS", student_id=lesson.student_id,
+                detail=f"day {lesson.day}: start {lesson.start} outside "
+                       f"[{hours.earliest_start}, {hours.latest_start}]",
+            ))
+            continue
+        if any(b.start < lesson.end and lesson.start < b.end for b in hours.blocked):
+            issues.append(Issue(
+                Severity.ERROR, "H6_OUTSIDE_HOURS", student_id=lesson.student_id,
+                detail=f"day {lesson.day}: overlaps a blocked range",
             ))
     return issues
 

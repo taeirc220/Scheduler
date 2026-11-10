@@ -4,8 +4,10 @@ import {
   getWorkingHours,
   isError,
   setBlockedRanges,
+  setDayHours,
   setFriday,
   setWeekStart,
+  type DayHours,
   type WorkingHoursRange,
   type WorkingHoursSummary,
 } from '../api'
@@ -31,31 +33,81 @@ function toDayRanges(ranges: Record<string, WorkingHoursRange[]>): DayRanges {
 /** SPEC §2 step 5: the week-start date picker must always land on a Sunday -- a plain
  * `<input type="date">` has no day-of-week restriction, so any pick is snapped to its own
  * week's Sunday here instead of relying on the backend's rejection (that stays as a safety
- * net, not the primary UX). */
+ * net, not the primary UX).
+ *
+ * Stays entirely in local-calendar terms: `Date`'s `get*`/`set*` accessors and constructor-by-
+ * parts all operate on the browser's local timezone, matching what the date picker itself shows.
+ * Going through `toISOString()` (always UTC) would shift the date backward by a day for any
+ * timezone ahead of UTC at midnight (e.g. Israel, UTC+2/+3) -- the bug that made 01/11 silently
+ * submit 31/10 (a Saturday) and get rejected. */
 function snapToSunday(iso: string): string {
-  const picked = new Date(`${iso}T00:00:00`)
+  const [year, month, day] = iso.split('-').map(Number)
+  const picked = new Date(year, month - 1, day)
   picked.setDate(picked.getDate() - picked.getDay())
-  return picked.toISOString().slice(0, 10)
+  const y = picked.getFullYear()
+  const m = String(picked.getMonth() + 1).padStart(2, '0')
+  const d = String(picked.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
 }
 
-function RangesDisplay({ ranges }: { ranges: WorkingHoursRange[] }) {
-  if (ranges.length === 0) return <em>יום חופש</em>
+/** H6 (redefined 2026-11-10): a lesson must START inside [earliest_start, latest_start] for
+ * the day, but may END later -- so the effective display is "from X, last lesson starts by Y"
+ * plus any blocked ranges, not a single closed interval. */
+function DayHoursDisplay({ hours, blocked }: { hours: DayHours | null; blocked: WorkingHoursRange[] }) {
+  if (hours === null) return <em>יום חופש</em>
   return (
     <>
-      {ranges.map((r, i) => (
-        <span key={i}>
-          {i > 0 && ', '}
-          <TimeRange start={r.start} end={r.end} />
-        </span>
-      ))}
+      משעה {minutesToTimeInput(hours.earliest_start)}, שיעור אחרון מתחיל לא יאוחר מ-
+      {minutesToTimeInput(hours.latest_start)}
+      {blocked.length > 0 && (
+        <>
+          {' '}· חסום:{' '}
+          {blocked.map((r, i) => (
+            <span key={i}>
+              {i > 0 && ', '}
+              <TimeRange start={r.start} end={r.end} />
+            </span>
+          ))}
+        </>
+      )}
     </>
+  )
+}
+
+function DayHoursInputs({
+  hours, onChange,
+}: {
+  hours: DayHours
+  onChange: (hours: DayHours) => void
+}) {
+  return (
+    <span>
+      משעה{' '}
+      <input
+        type="time"
+        value={minutesToTimeInput(hours.earliest_start)}
+        onChange={(event) => onChange({
+          ...hours, earliest_start: timeInputToMinutes(event.target.value),
+        })}
+      />
+      {' '}שיעור אחרון לא יאוחר מ-{' '}
+      <input
+        type="time"
+        value={minutesToTimeInput(hours.latest_start)}
+        onChange={(event) => onChange({
+          ...hours, latest_start: timeInputToMinutes(event.target.value),
+        })}
+      />
+    </span>
   )
 }
 
 function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
   const [summary, setSummary] = useState<WorkingHoursSummary | null>(null)
   const [blocks, setBlocks] = useState<DayRanges | null>(null)
-  const [fridayHours, setFridayHours] = useState<WorkingHoursRange[]>([])
+  const [fridayHours, setFridayHoursState] = useState<DayHours>({
+    earliest_start: 8 * 60, latest_start: 16 * 60,
+  })
   const [loadError, setLoadError] = useState('')
   const [error, setError] = useState('')
   const [confirming, setConfirming] = useState(false)
@@ -69,7 +121,7 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
         }
         setSummary(result)
         setBlocks(toDayRanges(result.blocks))
-        setFridayHours(result.friday_hours)
+        if (result.friday_hours) setFridayHoursState(result.friday_hours)
       })
       .catch(() => setLoadError('תקלת תקשורת עם השרת'))
   }, [])
@@ -108,11 +160,10 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
     void saveBlocks({ ...blocks, [day]: ranges })
   }
 
-  async function saveFriday(enabled: boolean, hours: WorkingHoursRange[]) {
+  async function saveDayHours(day: number, hours: DayHours) {
     setError('')
-    setFridayHours(hours) // optimistic
     try {
-      const result = await setFriday(enabled, hours)
+      const result = await setDayHours(day, hours)
       if (isError(result)) {
         setError(result.error)
       } else {
@@ -123,20 +174,19 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
     }
   }
 
-  function updateFridayRange(index: number, field: 'start' | 'end', value: string) {
-    const minutes = timeInputToMinutes(value)
-    const hours = fridayHours.map((r, i) => (i === index ? { ...r, [field]: minutes } : r))
-    void saveFriday(true, hours)
-  }
-
-  function addFridayRange() {
-    const hours = [...fridayHours, { start: 8 * 60, end: 16 * 60 }]
-    void saveFriday(true, hours)
-  }
-
-  function removeFridayRange(index: number) {
-    const hours = fridayHours.filter((_, i) => i !== index)
-    void saveFriday(true, hours)
+  async function saveFriday(enabled: boolean, hours: DayHours) {
+    setError('')
+    setFridayHoursState(hours) // optimistic
+    try {
+      const result = await setFriday(enabled, hours)
+      if (isError(result)) {
+        setError(result.error)
+      } else {
+        setSummary(result)
+      }
+    } catch {
+      setError('תקלת תקשורת עם השרת')
+    }
   }
 
   async function handleWeekStartChange(value: string) {
@@ -178,8 +228,6 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
   }
   if (summary === null || blocks === null) return <p role="status">טוען שעות עבודה…</p>
 
-  const effective = toDayRanges(summary.working_hours)
-
   return (
     <section>
       <h2>שעות עבודה השבוע</h2>
@@ -194,18 +242,20 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
         </label>
       </p>
       <p>
-        שעות העבודה שלך בימים א׳-ה׳ הן {' '}
-        <TimeRange
-          start={summary.defaults['0']?.[0]?.start ?? 0}
-          end={summary.defaults['0']?.[0]?.end ?? 0}
-        />{' '}
-        כברירת מחדל. ביום שישי אין עבודה, אלא אם מופעל למטה. הזן כאן רק שעות חסומות לשבוע הזה —
-        הן מתאפסות בכל שבוע. יש לאשר את השעות לפני ביצוע השיבוץ.
+        לכל יום: משעה מסוימת ועד לשעת התחלה אחרונה לשיעור (שיעור יכול להסתיים מאוחר יותר).
+        ביום שישי אין עבודה, אלא אם מופעל למטה. שעות חסומות (כמו הפסקת צהריים) מתאפסות בכל שבוע.
+        יש לאשר את השעות לפני ביצוע השיבוץ.
       </p>
 
       {DAY_LABELS.slice(0, FRIDAY).map((label, day) => (
         <div key={day}>
           <strong>יום {label}</strong>
+          <p>
+            <DayHoursInputs
+              hours={summary.defaults[String(day)] ?? { earliest_start: 0, latest_start: 0 }}
+              onChange={(hours) => void saveDayHours(day, hours)}
+            />
+          </p>
           <ul>
             {blocks[day].map((range, index) => (
               <li key={index}>
@@ -243,25 +293,12 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
         </p>
         {summary.friday_enabled && (
           <>
-            <ul>
-              {fridayHours.map((range, index) => (
-                <li key={index}>
-                  <input
-                    type="time"
-                    value={minutesToTimeInput(range.start)}
-                    onChange={(event) => updateFridayRange(index, 'start', event.target.value)}
-                  />
-                  {' – '}
-                  <input
-                    type="time"
-                    value={minutesToTimeInput(range.end)}
-                    onChange={(event) => updateFridayRange(index, 'end', event.target.value)}
-                  />
-                  <button onClick={() => removeFridayRange(index)}>הסר</button>
-                </li>
-              ))}
-            </ul>
-            <button onClick={addFridayRange}>הוסף טווח שעות</button>
+            <p>
+              <DayHoursInputs
+                hours={fridayHours}
+                onChange={(hours) => void saveFriday(true, hours)}
+              />
+            </p>
             <ul>
               {blocks[FRIDAY].map((range, index) => (
                 <li key={index}>
@@ -286,13 +323,17 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
         )}
       </div>
 
-      <h3>שעות העבודה בפועل השבוע</h3>
+      <h3>שעות העבודה בפועל השבוע</h3>
       <ul>
-        {DAY_LABELS.map((label, day) => (
-          <li key={day}>
-            יום {label}: <RangesDisplay ranges={effective[day]} />
-          </li>
-        ))}
+        {DAY_LABELS.map((label, day) => {
+          const effective = summary.working_hours[String(day)] ?? null
+          return (
+            <li key={day}>
+              יום {label}:{' '}
+              <DayHoursDisplay hours={effective} blocked={effective?.blocked ?? []} />
+            </li>
+          )
+        })}
       </ul>
 
       {error && <p role="alert">{error}</p>}

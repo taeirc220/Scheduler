@@ -71,10 +71,10 @@ def _try_append(
     if start < candidate.earliest_start or end > candidate.latest_start + candidate.duration:
         return None
 
-    fits_hours = any(
-        r.start <= start and end <= r.end for r in settings.ranges_for(candidate.day)
-    )
-    if not fits_hours:
+    hours = settings.hours_for(candidate.day)
+    if hours is None or not (hours.earliest_start <= start <= hours.latest_start):
+        return None
+    if any(b.start < end and start < b.end for b in hours.blocked):
         return None
 
     return Lesson(

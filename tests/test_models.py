@@ -4,6 +4,7 @@ No rules are checked here (that's test_rules.py) — just that the types hold th
 """
 
 from scheduler.models import (
+    DayHours,
     Lesson,
     LessonType,
     Location,
@@ -17,7 +18,7 @@ from scheduler.models import (
 
 
 def _settings(**overrides):
-    base = {"working_hours": {0: (WorkingRange(8 * 60, 16 * 60),)}}
+    base = {"working_hours": {0: DayHours(8 * 60, 16 * 60)}}
     base.update(overrides)
     return Settings(**base)
 
@@ -46,10 +47,20 @@ def test_settings_minutes_for_uses_configured_values():
     assert s.minutes_for(LessonType.DOUBLE) == 90
 
 
-def test_settings_ranges_for_day_off_is_empty():
+def test_settings_hours_for_day_off_is_none():
     s = _settings()
-    assert s.ranges_for(0) == (WorkingRange(8 * 60, 16 * 60),)
-    assert s.ranges_for(1) == ()  # day missing from working_hours: a day off
+    assert s.hours_for(0) == DayHours(8 * 60, 16 * 60)
+    assert s.hours_for(1) is None  # day missing from working_hours: a day off
+
+
+def test_day_hours_defaults_to_no_blocked_ranges():
+    hours = DayHours(8 * 60, 16 * 60)
+    assert hours.blocked == ()
+
+
+def test_day_hours_can_carry_blocked_ranges():
+    hours = DayHours(8 * 60, 16 * 60, blocked=(WorkingRange(12 * 60, 13 * 60),))
+    assert hours.blocked == (WorkingRange(12 * 60, 13 * 60),)
 
 
 def test_settings_working_hours_is_required_not_defaulted():

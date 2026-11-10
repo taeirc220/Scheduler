@@ -13,10 +13,12 @@ from scheduler.models import ParseResult, SolveResult, WorkingRange
 from scheduler.places import PlaceEntry, load_places
 from scheduler.routing import HomeResolution, PlaceResolution, WeekRouting
 
-# SPEC §5.1: the instructor's default week, before this run's blocked ranges are subtracted.
-# Friday isn't in here -- it's off unless the Friday toggle is on (session.friday_enabled).
-DEFAULT_WORKING_HOURS: dict[int, tuple[WorkingRange, ...]] = {
-    day: (WorkingRange(7 * 60, 20 * 60),) for day in range(5)  # Sunday-Thursday
+# SPEC §5.1/H6 (redefined 2026-11-10): the instructor's default per-day earliest/latest *start*
+# (a `WorkingRange`'s start/end fields hold earliest_start/latest_start here, not a lesson's own
+# start/end), before this run's blocked ranges are applied. Friday isn't in here -- it's off
+# unless the Friday toggle is on (session.friday_enabled).
+DEFAULT_WORKING_HOURS: dict[int, WorkingRange] = {
+    day: WorkingRange(7 * 60, 19 * 60) for day in range(5)  # Sunday-Thursday
 }
 
 
@@ -51,11 +53,11 @@ class Session:
     # computed on demand (main.py's _effective_working_hours) -- never stored here directly.
     # Only the confirmation needs repeating each week (SPEC §2: "Solve stays blocked until he
     # confirms them").
-    default_working_hours: dict[int, tuple[WorkingRange, ...]] = field(
+    default_working_hours: dict[int, WorkingRange] = field(
         default_factory=lambda: dict(DEFAULT_WORKING_HOURS),
     )
     friday_enabled: bool = False
-    friday_hours: tuple[WorkingRange, ...] = ()
+    friday_hours: WorkingRange | None = None
     blocked_ranges: dict[int, tuple[WorkingRange, ...]] = field(default_factory=dict)
     working_hours_confirmed: bool = False
     # SPEC §2 step 5 / §10: this run's week-start date (must be a Sunday), used by the export's

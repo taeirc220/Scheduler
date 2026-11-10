@@ -10,6 +10,8 @@ re-times each day accordingly, maximising total lesson value then minimising alo
 chain overage. A reason code is produced for every student who ends up with zero lessons.
 """
 
+import logging
+import time
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -194,25 +196,32 @@ class _Node:
 
 def _allowed_domain(candidate: Candidate, settings: Settings) -> cp_model.Domain | None:
     """The candidate's own window intersected with the day's working hours (H1 + H6), restricted
-    to the time_step_minutes grid. `None` if no working-hours range accommodates it at all --
-    such a candidate is dropped from the model entirely (it can never be scheduled; it turns
-    into OUTSIDE_WORKING_HOURS).
+    to the time_step_minutes grid. `None` if working hours can't accommodate it at all -- such a
+    candidate is dropped from the model entirely (it can never be scheduled; it turns into
+    OUTSIDE_WORKING_HOURS).
 
-    A plain `[lo, hi]` interval isn't enough: `candidate.earliest_start` is grid-aligned, but a
-    working-hours boundary (instructor-entered, not grid-snapped) might not be, so intersecting
-    with it can shift the allowed range off the grid. Each sub-range is enumerated explicitly on
-    the grid instead -- cheap at this scale (at most a few hundred points per candidate)."""
+    H6 (redefined 2026-11-10) only bounds the lesson's START (`[earliest_start, latest_start]`
+    for that day) -- it may END later; a separate `blocked` list still excludes any start whose
+    full `[start, start+duration)` interval would overlap one of those gaps. A plain `[lo, hi]`
+    interval isn't enough on its own: `candidate.earliest_start` is grid-aligned, but a working-
+    hours boundary (instructor-entered, not grid-snapped) might not be, so intersecting with it
+    can shift the allowed range off the grid. Each grid point is checked explicitly instead --
+    cheap at this scale (at most a few hundred points per candidate)."""
     step = settings.time_step_minutes
-    values: list[int] = []
-    for working_range in settings.ranges_for(candidate.day):
-        lo = max(candidate.earliest_start, working_range.start)
-        hi = min(candidate.latest_start, working_range.end - candidate.duration)
-        if lo > hi:
-            continue
-        lo = _grid_earliest(lo, step)
-        if lo > hi:
-            continue
-        values.extend(range(lo, hi + 1, step))
+    hours = settings.hours_for(candidate.day)
+    if hours is None:
+        return None
+    lo = max(candidate.earliest_start, hours.earliest_start)
+    hi = min(candidate.latest_start, hours.latest_start)
+    if lo > hi:
+        return None
+    lo = _grid_earliest(lo, step)
+    if lo > hi:
+        return None
+    values = [
+        v for v in range(lo, hi + 1, step)
+        if not any(b.start < v + candidate.duration and v < b.end for b in hours.blocked)
+    ]
     if not values:
         return None
     return cp_model.Domain.FromValues(values)
@@ -771,10 +780,17 @@ def _solve_stage1(
     # back at module level would be circular -- deferred here instead.
     from scheduler.greedy import greedy_solve
 
+    _t0 = time.monotonic()
     standard_candidates = build_candidates(
         parsed, settings, location_for, lesson_types=(LessonType.STANDARD,),
     )
+    _t1 = time.monotonic()
     greedy_result = greedy_solve(parsed, settings, travel_minutes, location_for, locked_lessons)
+    _t2 = time.monotonic()
+    logging.info(
+        "stage 1 setup: %.1fs building %d candidates, %.1fs greedy baseline",
+        _t1 - _t0, len(standard_candidates), _t2 - _t1,
+    )
 
     def run_variant(greedy_lessons: tuple[Lesson, ...]) -> tuple[
         _TierRunResult, list[tuple[int, Candidate, int]], dict[tuple[int, int], object],
@@ -822,8 +838,15 @@ def _solve_stage1(
         return result, winning, chain_resolved, nodes, used_greedy_floor, \
             max_days_by_student, max_k, num_students
 
+    _t3 = time.monotonic()
     unhinted = run_variant(())
+    _t4 = time.monotonic()
     hinted = run_variant(greedy_result.schedule.lessons)
+    _t5 = time.monotonic()
+    logging.info(
+        "stage 1 best-of-two: %.1fs unhinted run (%d tiers), %.1fs hinted run (%d tiers)",
+        _t4 - _t3, unhinted[0].tiers_completed, _t5 - _t4, hinted[0].tiers_completed,
+    )
 
     def score(variant: tuple) -> tuple[int, int, float]:
         _result, winning, chain_resolved, _nodes, _floor, max_days_by_student, max_k, \
@@ -924,7 +947,8 @@ def _solve_stage2(
     dbl_drop: dict[int, Location | None] = {}
 
     for day, items in by_day.items():
-        for idx, cand, stage1_start in items:
+        hours = settings.hours_for(day)
+        for idx, cand, _stage1_start in items:
             if idx in locked_indices:
                 upgrade_vars[idx] = 0
                 start_var = model.NewIntVar(cand.earliest_start, cand.earliest_start, f"s_{idx}")
@@ -939,13 +963,13 @@ def _solve_stage2(
                 drop_loc = None
             dbl_drop[idx] = drop_loc
 
-            # H6: clip by whichever working-hours range stage 1 actually placed this lesson in
-            # (it already proved that range contains the candidate's own duration).
-            working_range = next(
-                wr for wr in settings.ranges_for(day) if wr.start <= stage1_start < wr.end
-            )
-            earliest = max(cand.earliest_start, working_range.start)
-            latest_base = min(cand.latest_start, working_range.end - cand.duration)
+            # H6 (redefined 2026-11-10): only the START is bounded by the day's working hours;
+            # an upgrade's extra `delta` minutes can run past `latest_start` freely -- it's the
+            # student's own window (H1, already proven by stage 1 for the un-upgraded duration,
+            # and re-proven for the upgraded one by H1's own clip below) that still bounds how
+            # far the END can go.
+            earliest = max(cand.earliest_start, hours.earliest_start)
+            latest_base = min(cand.latest_start, hours.latest_start)
 
             start_var = model.NewIntVar(0, 24 * 60, f"start_{idx}")
             model.AddModuloEquality(0, start_var, settings.time_step_minutes)
@@ -959,6 +983,15 @@ def _solve_stage2(
                 upgrade = model.NewBoolVar(f"upgrade_{idx}")
                 upgrade_vars[idx] = upgrade
                 model.Add(start_var <= latest_base - delta * upgrade)
+
+            # H6's blocked ranges still fully exclude the lesson's interval, independent of the
+            # start/end bounds above -- a disjunctive "before or after" constraint per block,
+            # since the lesson's own duration (and so its end) depends on the upgrade bool.
+            duration_expr = cand.duration + delta * upgrade_vars[idx]
+            for block_index, block in enumerate(hours.blocked):
+                avoids_block = model.NewBoolVar(f"avoid_{idx}_{block_index}")
+                model.Add(start_var + duration_expr <= block.start).OnlyEnforceIf(avoids_block)
+                model.Add(start_var >= block.end).OnlyEnforceIf(avoids_block.Not())
 
     value_terms, tier2_terms, tier3_terms = [], [], []
 
@@ -1062,6 +1095,7 @@ def solve(
     (using that tier's STANDARD-only schedule, before stage 2's upgrades) and once more after
     stage 2 completes -- so a caller running this as a background job can publish progress."""
     students_by_id = {s.id: s for s in parsed.students}
+    _solve_start = time.monotonic()
 
     def stage1_checkpoint(solver: cp_model.CpSolver, nodes: list[_Node], tier_index: int) -> None:
         if on_checkpoint is None:
@@ -1091,9 +1125,15 @@ def solve(
         # candidate at all.
         raise RuntimeError("stage 1 (fairness tier) found no schedule at all")
 
+    _stage1_done = time.monotonic()
     lessons, stage2_nonreproducible = _solve_stage2(
         winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
         students_by_id,
+    )
+    _stage2_done = time.monotonic()
+    logging.info(
+        "solve() total: %.1fs stage 1 (incl. setup), %.1fs stage 2, %.1fs overall",
+        _stage1_done - _solve_start, _stage2_done - _stage1_done, _stage2_done - _solve_start,
     )
 
     result = _build_result(

@@ -15,6 +15,7 @@ from ortools.sat.python import cp_model
 import scheduler.solver
 from scheduler.greedy import greedy_solve
 from scheduler.models import (
+    DayHours,
     Lesson,
     LessonType,
     Location,
@@ -53,7 +54,7 @@ def synthetic_travel_minutes(seed: int = 0):
 
 
 def _settings(**overrides):
-    base = {"working_hours": {day: (WorkingRange(0, 24 * 60),) for day in range(6)}}
+    base = {"working_hours": {day: DayHours(0, 24 * 60) for day in range(6)}}
     base.update(overrides)
     return Settings(**base)
 
@@ -341,7 +342,8 @@ def test_h4_locked_double_lesson_is_kept_exactly():
 def test_h6_candidate_outside_working_hours_is_never_scheduled():
     student = _student("S1", [Window(0, 480, 600, (HOME,))])
     locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
-    settings = _settings(working_hours={0: (WorkingRange(0, 480),)})  # day ends before it starts
+    # latest_start (100) is well before the student's window even opens (480) -- H6, not H1.
+    settings = _settings(working_hours={0: DayHours(0, 100)})
     result = solve(_parsed(student), settings, _fixed_travel(0), locations)
     assert result.schedule.lessons == ()
 
@@ -461,7 +463,7 @@ def test_full_fixture_solves_within_deterministic_time_budget():
         (s.id, place): _verified(place, f":{s.id}")
         for s in parsed.students for place in (HOME, MALL, SCHOOL)
     })
-    settings = _settings(working_hours={day: (WorkingRange(7 * 60, 21 * 60),) for day in range(6)})
+    settings = _settings(working_hours={day: DayHours(7 * 60, 21 * 60) for day in range(6)})
 
     result = solve(parsed, settings, synthetic_travel_minutes(), locations)
 
@@ -538,7 +540,7 @@ import json
 import sys
 sys.path.insert(0, {backend_dir!r})
 from scheduler.models import (
-    LessonType, Location, ParseResult, Place, Settings, Student, Window, WorkingRange,
+    DayHours, LessonType, Location, ParseResult, Place, Settings, Student, Window,
 )
 from scheduler.solver import solve
 
@@ -555,7 +557,7 @@ table = {{
 travel = lambda origin, destination: table.get((origin.key, destination.key))
 location_for = lambda student, place: locations.get((student.id, place))
 settings = Settings(
-    working_hours={{d: (WorkingRange(0, 24 * 60),) for d in range(6)}},
+    working_hours={{d: DayHours(0, 24 * 60) for d in range(6)}},
     solver_time_limit_seconds=0.05,
 )
 parsed = ParseResult(students=students, issues=[])
@@ -658,7 +660,7 @@ def test_location_unverified_reason():
 def test_outside_working_hours_reason():
     student = _student("S1", [Window(0, 480, 600, (HOME,))])
     locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
-    settings = _settings(working_hours={0: (WorkingRange(0, 100),)})  # day ends before it starts
+    settings = _settings(working_hours={0: DayHours(0, 100)})  # latest_start before the window
     result = solve(_parsed(student), settings, _fixed_travel(0), locations)
     assert _reasons(result) == [("S1", "OUTSIDE_WORKING_HOURS")]
 
@@ -990,8 +992,10 @@ def test_hard_week_no_longer_raises():
         (s.id, place): _verified(place, f":{s.id}")
         for s in parsed.students for place in (HOME, MALL, SCHOOL)
     })
-    working_hours = {d: (WorkingRange(480, 840), WorkingRange(960, 1200)) for d in range(5)}
-    working_hours[5] = (WorkingRange(480, 780),)
+    working_hours = {
+        d: DayHours(480, 1200, blocked=(WorkingRange(840, 960),)) for d in range(5)
+    }
+    working_hours[5] = DayHours(480, 780)
     settings = _settings(working_hours=working_hours)
 
     result = solve(parsed, settings, synthetic_travel_minutes(), locations)  # no raise

@@ -85,7 +85,9 @@ function App() {
       {summary !== null && step === 'solve' && (
         <SolveScreen onDone={() => setStep('review')} />
       )}
-      {summary !== null && step === 'review' && <ReviewScreen studentNames={studentNames} />}
+      {summary !== null && step === 'review' && (
+        <ReviewScreen studentNames={studentNames} students={requests?.students ?? []} />
+      )}
     </main>
   )
 }

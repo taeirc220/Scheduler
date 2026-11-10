@@ -8,6 +8,7 @@ output and not just with hand-shaped test data.
 from pathlib import Path
 
 from scheduler.models import (
+    DayHours,
     Issue,
     Lesson,
     LessonType,
@@ -29,7 +30,7 @@ MALL = Place.MALL
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_week_anonymized.xlsx"
 
 
-_OPEN_DAY = (WorkingRange(0, 24 * 60),)
+_OPEN_DAY = DayHours(0, 24 * 60)
 
 
 def _settings(**overrides):
@@ -516,31 +517,62 @@ def test_verified_locations_pass():
     assert "H5_UNVERIFIED" not in _codes(issues)
 
 
-# --- H6 working hours -------------------------------------------------------------------------
+# --- H6 working hours (redefined 2026-11-10: only the START is bounded; a lesson may END
+# after latest_start. Blocked ranges still fully exclude the lesson's interval.) ----------------
 
 
 def test_lesson_inside_working_hours_passes():
     student = _student("S1", [Window(0, 480, 600, (HOME,))])
     lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
-    settings = _settings(working_hours={0: (WorkingRange(480, 600),)})
+    settings = _settings(working_hours={0: DayHours(480, 600)})
     issues = validate(Schedule((lesson,)), _parsed(student), settings)
     assert "H6_OUTSIDE_HOURS" not in _codes(issues)
 
 
-def test_lesson_starting_before_working_hours_fails():
+def test_lesson_starting_before_earliest_start_fails():
     student = _student("S1", [Window(0, 480, 600, (HOME,))])
     lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
-    settings = _settings(working_hours={0: (WorkingRange(500, 600),)})
+    settings = _settings(working_hours={0: DayHours(500, 600)})
     issues = validate(Schedule((lesson,)), _parsed(student), settings)
     assert "H6_OUTSIDE_HOURS" in _codes(issues)
 
 
-def test_lesson_ending_after_working_hours_fails():
+def test_lesson_starting_exactly_at_latest_start_may_end_later():
+    """The deliberate H6/H1 asymmetry: the instructor's day is bounded by the lesson's START,
+    not its end -- a lesson starting right at latest_start and ending well after it is legal."""
     student = _student("S1", [Window(0, 480, 600, (HOME,))])
-    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
-    settings = _settings(working_hours={0: (WorkingRange(480, 520),)})
+    lesson = _lesson("S1", 0, 520, 580, LessonType.STANDARD, HOME, HOME)
+    settings = _settings(working_hours={0: DayHours(480, 520)})  # latest_start == lesson.start
+    issues = validate(Schedule((lesson,)), _parsed(student), settings)
+    assert "H6_OUTSIDE_HOURS" not in _codes(issues)
+
+
+def test_lesson_starting_after_latest_start_fails():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    lesson = _lesson("S1", 0, 521, 581, LessonType.STANDARD, HOME, HOME)
+    settings = _settings(working_hours={0: DayHours(480, 520)})
     issues = validate(Schedule((lesson,)), _parsed(student), settings)
     assert "H6_OUTSIDE_HOURS" in _codes(issues)
+
+
+def test_lesson_overlapping_a_blocked_range_fails():
+    student = _student("S1", [Window(0, 480, 700, (HOME,))])
+    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    settings = _settings(
+        working_hours={0: DayHours(480, 700, blocked=(WorkingRange(500, 560),))},
+    )
+    issues = validate(Schedule((lesson,)), _parsed(student), settings)
+    assert "H6_OUTSIDE_HOURS" in _codes(issues)
+
+
+def test_lesson_avoiding_a_blocked_range_passes():
+    student = _student("S1", [Window(0, 480, 700, (HOME,))])
+    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    settings = _settings(
+        working_hours={0: DayHours(480, 700, blocked=(WorkingRange(560, 600),))},
+    )
+    issues = validate(Schedule((lesson,)), _parsed(student), settings)
+    assert "H6_OUTSIDE_HOURS" not in _codes(issues)
 
 
 def test_day_with_no_working_hours_is_a_day_off():
@@ -551,16 +583,17 @@ def test_day_with_no_working_hours_is_a_day_off():
     assert "H6_OUTSIDE_HOURS" in _codes(issues)
 
 
-def test_chained_leg_crossing_the_working_hours_boundary_fails():
-    # The chain leg is part of lesson j's own time, so a day ending right at the previous
-    # lesson's end leaves no room for the chained lesson that follows it.
-    student = _student("S1", [Window(0, 480, 800, (HOME,))])
-    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+def test_chained_legs_own_start_still_bounded_by_earliest_start():
+    # The chain leg is part of lesson j's own time, so lesson j's START (not its end) is what
+    # H6 checks -- a chained lesson starting before earliest_start still fails, even though it
+    # starts exactly when the previous lesson ends.
+    student = _student("S1", [Window(0, 460, 800, (HOME,))])
+    other = _student("S2", [Window(0, 460, 800, (HOME,))])
     lessons = (
-        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
-        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True),
+        _lesson("S1", 0, 460, 520, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 520, 580, LessonType.STANDARD, HOME, HOME, chained=True),
     )
-    settings = _settings(working_hours={0: (WorkingRange(480, 560),)})  # day ends mid-chain
+    settings = _settings(working_hours={0: DayHours(480, 600)})  # earliest_start == 480
     issues = validate(
         Schedule(lessons), _parsed(student, other), settings, travel_minutes=_fixed_travel(0),
     )

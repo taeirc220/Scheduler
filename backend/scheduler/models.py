@@ -103,18 +103,35 @@ class Student:
 
 @dataclass(frozen=True)
 class WorkingRange:
-    """One working-hours range on one day (SPEC §5.1 `working_hours`)."""
+    """One time range on one day -- today only used for a *blocked* range (SPEC §5.1
+    `working_hours`'s `blocked`), a gap (e.g. a lunch break) a lesson's full interval must never
+    overlap, regardless of where its start/end otherwise fall."""
 
     start: int
     end: int
 
 
 @dataclass(frozen=True)
+class DayHours:
+    """One day's working hours (SPEC §5.1/§6.1 H6, redefined 2026-11-10). Every lesson,
+    including a chained lesson's first leg, must START inside `[earliest_start, latest_start]`
+    -- it may END after `latest_start`; only the START is bounded this way (the deliberate
+    asymmetry with H1, where the student's own window bounds the lesson's END instead -- a
+    student's day isn't open-ended just because the instructor's is). `blocked` ranges are
+    separate, explicit gaps (e.g. a lunch break) the lesson's full interval must never overlap,
+    independent of the start/end bounds above."""
+
+    earliest_start: int
+    latest_start: int
+    blocked: tuple[WorkingRange, ...] = ()
+
+
+@dataclass(frozen=True)
 class Settings:
     """Per-run settings (SPEC §5.1). `working_hours` is a required input, not a default (§2):
-    a day missing from it, or mapped to an empty tuple, is a day off."""
+    a day missing from it is a day off."""
 
-    working_hours: dict[int, tuple[WorkingRange, ...]]
+    working_hours: dict[int, DayHours]
     standard_minutes: int = 60
     double_minutes: int = 80
     time_step_minutes: int = 5
@@ -127,8 +144,8 @@ class Settings:
     def minutes_for(self, lesson_type: LessonType) -> int:
         return self.standard_minutes if lesson_type == LessonType.STANDARD else self.double_minutes
 
-    def ranges_for(self, day: int) -> tuple[WorkingRange, ...]:
-        return self.working_hours.get(day, ())
+    def hours_for(self, day: int) -> DayHours | None:
+        return self.working_hours.get(day)
 
 
 @dataclass(frozen=True)
