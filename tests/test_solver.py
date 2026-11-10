@@ -18,6 +18,7 @@ from scheduler.models import (
     DayHours,
     Lesson,
     LessonType,
+    LessonTypeMode,
     Location,
     ParseResult,
     Place,
@@ -59,8 +60,11 @@ def _settings(**overrides):
     return Settings(**base)
 
 
-def _student(student_id, windows):
-    return Student(id=student_id, name="t", row=2, windows=tuple(windows))
+def _student(student_id, windows, lesson_type_mode=LessonTypeMode.AUTO):
+    return Student(
+        id=student_id, name="t", row=2, windows=tuple(windows),
+        lesson_type_mode=lesson_type_mode,
+    )
 
 
 def _parsed(*students):
@@ -683,6 +687,48 @@ def test_fully_scheduled_student_has_no_unscheduled_entry():
     locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
     result = solve(_parsed(student), _settings(), _fixed_travel(0), locations)
     assert result.unscheduled == ()
+
+
+# --- per-student lesson type (SPEC §5.1/§6.3, added 2026-11-10) --------------------------------
+
+
+def test_standard_only_student_is_never_upgraded_even_when_double_would_fit():
+    # 120-minute window, nothing else competing -- value-maximising stage 2 would normally
+    # upgrade this on its own (strictly more value, nothing to lose).
+    student = _student(
+        "S1", [Window(0, 480, 600, (HOME,))], lesson_type_mode=LessonTypeMode.STANDARD_ONLY,
+    )
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL),
+    })
+    result = solve(_parsed(student), _settings(), _fixed_travel(0), locations)
+    assert len(result.schedule.lessons) == 1
+    assert result.schedule.lessons[0].lesson_type == LessonType.STANDARD
+
+
+def test_double_only_student_is_scheduled_as_double_directly_by_stage1():
+    student = _student(
+        "S1", [Window(0, 480, 600, (HOME,))], lesson_type_mode=LessonTypeMode.DOUBLE_ONLY,
+    )
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL),
+    })
+    result = solve(_parsed(student), _settings(), _fixed_travel(0), locations)
+    assert len(result.schedule.lessons) == 1
+    assert result.schedule.lessons[0].lesson_type == LessonType.DOUBLE
+
+
+def test_double_only_student_with_no_fitting_double_slot_is_unscheduled_not_downgraded():
+    # 70-minute window: long enough for STANDARD (60) but not DOUBLE (80).
+    student = _student(
+        "S1", [Window(0, 480, 550, (HOME,))], lesson_type_mode=LessonTypeMode.DOUBLE_ONLY,
+    )
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL),
+    })
+    result = solve(_parsed(student), _settings(), _fixed_travel(0), locations)
+    assert result.schedule.lessons == ()
+    assert _reasons(result) == [("S1", "WINDOW_TOO_SHORT")]
 
 
 # --- partial re-solve, beating the greedy baseline, final wrap-up -------------------------------

@@ -173,6 +173,49 @@ def test_a_new_upload_clears_window_toggles():
     assert all(w["enabled"] for w in first["windows"])
 
 
+# --- Per-student lesson type (SPEC §5.1/§6.3, added 2026-11-10) -----------------------------
+
+
+def test_requests_default_to_auto_lesson_type():
+    _upload_fixture()
+    body = client.get("/api/requests").json()
+    assert all(s["lesson_type_mode"] == "AUTO" for s in body["students"])
+
+
+def test_set_lesson_type_mode_round_trips():
+    _upload_fixture()
+    response = client.post("/api/requests/S001/lesson-type", json={"mode": "DOUBLE_ONLY"})
+    assert response.json()["lesson_type_mode"] == "DOUBLE_ONLY"
+    assert (
+        client.get("/api/requests").json()["students"][0]["lesson_type_mode"] == "DOUBLE_ONLY"
+    )
+
+    back_to_auto = client.post("/api/requests/S001/lesson-type", json={"mode": "AUTO"})
+    assert back_to_auto.json()["lesson_type_mode"] == "AUTO"
+
+
+def test_set_lesson_type_mode_unknown_student_is_404():
+    _upload_fixture()
+    response = client.post("/api/requests/NOPE/lesson-type", json={"mode": "STANDARD_ONLY"})
+    assert response.status_code == 404
+
+
+def test_set_lesson_type_mode_rejects_an_unknown_mode():
+    _upload_fixture()
+    response = client.post("/api/requests/S001/lesson-type", json={"mode": "BOTH_PLEASE"})
+    assert response.status_code == 422
+
+
+def test_a_new_upload_clears_lesson_type_modes():
+    _upload_fixture()
+    client.post("/api/requests/S001/lesson-type", json={"mode": "STANDARD_ONLY"})
+
+    _upload_fixture()  # fresh "next week" upload
+
+    body = client.get("/api/requests").json()
+    assert body["students"][0]["lesson_type_mode"] == "AUTO"
+
+
 def test_working_hours_start_with_sun_thu_defaults_no_blocks_and_unconfirmed():
     session.reset()
     body = client.get("/api/working-hours").json()

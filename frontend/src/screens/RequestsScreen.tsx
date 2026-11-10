@@ -1,8 +1,22 @@
 import { useState } from 'react'
-import { isError, toggleWindow, type RequestsList, type RequestWindow, type StudentRequest } from '../api'
+import {
+  isError,
+  setLessonTypeMode,
+  toggleWindow,
+  type LessonTypeMode,
+  type RequestsList,
+  type RequestWindow,
+  type StudentRequest,
+} from '../api'
 import { DAY_LABELS, PLACE_LABELS } from '../labels'
 import StudentName from '../StudentName'
 import TimeRange from '../TimeRange'
+
+const LESSON_TYPE_MODE_LABELS: Record<LessonTypeMode, string> = {
+  AUTO: 'אוטומטי',
+  STANDARD_ONLY: 'רק שיעור וחצי',
+  DOUBLE_ONLY: 'רק שיעור כפול',
+}
 
 interface RequestsScreenProps {
   requests: RequestsList
@@ -80,6 +94,46 @@ function WindowToggleList({
   )
 }
 
+function LessonTypeModeSelect({
+  student,
+  onChange,
+}: {
+  student: StudentRequest
+  onChange: (updated: StudentRequest) => void
+}) {
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function handleChange(mode: LessonTypeMode) {
+    setBusy(true)
+    setError('')
+    const result = await setLessonTypeMode(student.id, mode)
+    if (isError(result)) {
+      setError(result.error)
+    } else {
+      onChange(result)
+    }
+    setBusy(false)
+  }
+
+  return (
+    <span>
+      <select
+        value={student.lesson_type_mode}
+        disabled={busy}
+        onChange={(event) => void handleChange(event.target.value as LessonTypeMode)}
+      >
+        {Object.entries(LESSON_TYPE_MODE_LABELS).map(([mode, label]) => (
+          <option key={mode} value={mode}>
+            {label}
+          </option>
+        ))}
+      </select>
+      {error && <span role="alert">{error}</span>}
+    </span>
+  )
+}
+
 function StudentRow({
   student,
   onChange,
@@ -105,11 +159,14 @@ function StudentRow({
         <td>
           <AvailabilitySummary windows={student.windows} />
         </td>
+        <td>
+          <LessonTypeModeSelect student={student} onChange={onChange} />
+        </td>
       </tr>
       {expanded && (
         <tr>
           <td></td>
-          <td colSpan={3}>
+          <td colSpan={4}>
             <WindowToggleList student={student} onChange={onChange} />
           </td>
         </tr>
@@ -143,6 +200,7 @@ function RequestsScreen({ requests, onChange, onContinue }: RequestsScreenProps)
             <th>תלמיד</th>
             <th>בקשה מיוחדת</th>
             <th>זמינות</th>
+            <th>סוג שיעור</th>
           </tr>
         </thead>
         <tbody>

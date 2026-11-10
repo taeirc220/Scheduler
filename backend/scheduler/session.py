@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
-from scheduler.models import ParseResult, SolveResult, WorkingRange
+from scheduler.models import LessonTypeMode, ParseResult, SolveResult, WorkingRange
 from scheduler.places import PlaceEntry, load_places
 from scheduler.routing import HomeResolution, PlaceResolution, WeekRouting
 
@@ -44,8 +44,12 @@ class Session:
     validation_acknowledged: bool = False
     # Per-window on/off toggles (SPEC §2), keyed by student_id -- a student with no entry here
     # has every window enabled, so this only needs to hold what's been turned off. The solver
-    # decides lesson count and type itself (§6.3); there is no per-student request to store.
+    # decides lesson count and type itself (§6.3); there is no per-student request count.
     disabled_windows: set[tuple[str, int]] = field(default_factory=set)  # (student_id, index)
+    # Per-student lesson-type override (SPEC §5.1/§6.3, added 2026-11-10) -- a student with no
+    # entry here is AUTO (the solver decides freely). Set on the Requests screen; not persisted
+    # between weeks, unlike working_hours/places (reset on every upload).
+    lesson_type_modes: dict[str, LessonTypeMode] = field(default_factory=dict)
     # Working hours (SPEC §5.1): a default week (Sun-Thu) and the Friday toggle/hours are the
     # instructor's own settings, not the upload's -- they survive a fresh upload ("pre-filled
     # from last use"). Blocked ranges are this run's input and start empty each week (session
@@ -99,6 +103,7 @@ class Session:
         self.parsed = None
         self.validation_acknowledged = False
         self.disabled_windows = set()
+        self.lesson_type_modes = {}
         self.blocked_ranges = {}
         self.working_hours_confirmed = False
         self.week_start = None

@@ -102,7 +102,7 @@ The export has **no calendar dates**, only weekdays. The instructor picks the we
 | `travel_time_scale` | 1.0 | Multiplies every drive time from the routing provider (before rounding up to whole minutes). Shown in the review screen beside the transfer times, so the instructor always sees what was assumed. Calibrated against his real driving with `scripts/transfer_times.py`, which prints each student's 3 shortest transfers on the fixture; `transfer_target_minutes`/`transfer_max_minutes` are calibrated the same way |
 | `solver_time_limit_seconds` | 60 | Solver budget, shared between stage 1 (§6.2) and stage 2 |
 
-There is no per-student request count or type any more (§6.3): the instructor enters no lesson preferences at all, beyond the per-window on/off toggle (§2).
+There is no per-student request count any more (§6.3): the instructor enters no lesson count preferences at all, beyond the per-window on/off toggle (§2) and the optional per-student lesson-type override (§6.3, added 2026-11-10).
 | `working_hours` | derived | **Redefined 2026-11-10.** Per day: an **earliest start** and a **latest start** for a lesson (defaults 07:00/19:00, Sunday-Thursday, a setting carried over week to week and editable per day), plus this run's **blocked ranges** (day + time range, entered per run and starting empty each week) that a lesson's full interval must never overlap, independent of the earliest/latest-start bounds. A lesson may **end** after `latest_start` — only its **start** is bounded by it (the deliberate asymmetry with H1, §6.1: the student's own window still bounds the lesson's end). Friday has no default — it's off unless the per-run Friday toggle is on, in which case the instructor enters Friday's earliest/latest start (pre-filled from the last time it was used), also with its own blocked ranges. A day missing from the result is a day off. The instructor confirms the per-day hours, blocks, and Friday (if used) before Solve (§2); any change to any of them requires reconfirming. Enforced by H6 (§6.1) |
 
 ### 5.2 Places list (persistent, non-personal)
@@ -155,7 +155,9 @@ Note: a `DOUBLE` lesson ending at the mall (`drop_i` = mall) chains naturally in
 
 ### 6.3 Lesson count and type (decided by the solver)
 
-The instructor sets no per-student lesson count or type. The solver gives every student up to one lesson per distinct day they offer any availability (H3), and picks `STANDARD` or `DOUBLE` per lesson (stage 2, §6.2) under the existing A1/A2 pickup/drop rules -- both are always structurally legal from any pickup place, so the choice is purely about value and fit, never legality. The per-window on/off toggle (§2) is unaffected: a disabled window still produces no candidates of either type.
+The instructor sets no per-student lesson count. The solver gives every student up to one lesson per distinct day they offer any availability (H3), and picks `STANDARD` or `DOUBLE` per lesson (stage 2, §6.2) under the existing A1/A2 pickup/drop rules -- both are always structurally legal from any pickup place, so the choice is purely about value and fit, never legality. The per-window on/off toggle (§2) is unaffected: a disabled window still produces no candidates of either type.
+
+**Per-student lesson type override (added 2026-11-10, SPEC §5.1).** On the Requests screen, each student gets an optional setting -- `אוטומטי` (`AUTO`, default), `רק שיעור וחצי` (`STANDARD_ONLY`), or `רק שיעור כפול` (`DOUBLE_ONLY`) -- not remembered between weeks. `STANDARD_ONLY`: stage 2 never upgrades that student, even when upgrading would otherwise strictly increase value. `DOUBLE_ONLY`: stage 1 builds that student's candidates as 80-minute `DOUBLE` directly (only for such students, so candidate growth stays small) instead of upgrading later; if no `DOUBLE` candidate fits, the student is unscheduled with the ordinary §7 reason (never silently downgraded to `STANDARD`).
 
 ### 6.4 Confirmed not needed
 

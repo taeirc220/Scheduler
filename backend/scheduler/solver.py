@@ -22,6 +22,7 @@ from ortools.sat.python import cp_model
 from scheduler.models import (
     Lesson,
     LessonType,
+    LessonTypeMode,
     Location,
     Option,
     ParseResult,
@@ -64,6 +65,21 @@ def _grid_earliest(start: int, time_step_minutes: int) -> int:
     return start if remainder == 0 else start + (time_step_minutes - remainder)
 
 
+def _lesson_types_for_student(
+    student: Student, requested: tuple[LessonType, ...],
+) -> tuple[LessonType, ...]:
+    """SPEC §5.1/§6.3's per-student `lesson_type_mode` overrides whatever a caller asked for,
+    not just narrows it: `DOUBLE_ONLY` means stage 1's own `(STANDARD,)` request becomes
+    `(DOUBLE,)` for this student (80-minute candidates built directly, not upgraded later), and
+    `STANDARD_ONLY` means a caller asking for both types never gets DOUBLE for this student at
+    all -- so stage 2 never even sees a DOUBLE drop-off location to consider upgrading into."""
+    if student.lesson_type_mode == LessonTypeMode.STANDARD_ONLY:
+        return (LessonType.STANDARD,)
+    if student.lesson_type_mode == LessonTypeMode.DOUBLE_ONLY:
+        return (LessonType.DOUBLE,)
+    return requested
+
+
 def build_candidates(
     parsed: ParseResult,
     settings: Settings,
@@ -72,13 +88,15 @@ def build_candidates(
 ) -> list[Candidate]:
     """Every legal, verified, long-enough candidate of the given type(s), for every student
     (SPEC §6.1 A1/A2, H1, H5, §6.3: the instructor no longer requests specific lessons -- every
-    student is always considered). Stage 1 calls this with `lesson_types=(STANDARD,)` only;
-    the default (both types) is for callers that need every location a lesson could ever use
-    (e.g. the routing matrix), not just what stage 1's own model schedules."""
+    student is always considered, subject to their own `lesson_type_mode`). Stage 1 calls this
+    with `lesson_types=(STANDARD,)` only; the default (both types) is for callers that need
+    every location a lesson could ever use (e.g. the routing matrix), not just what stage 1's
+    own model schedules."""
     candidates: list[Candidate] = []
     for student in parsed.students:
+        types_for_student = _lesson_types_for_student(student, lesson_types)
         for option in student.options:
-            for lesson_type in lesson_types:
+            for lesson_type in types_for_student:
                 result = _classify_option(option, lesson_type, settings, location_for, student)
                 if isinstance(result, Candidate):
                     candidates.append(result)
@@ -159,7 +177,9 @@ def _unscheduled_reason_for_student(
     results = [
         _classify_option(option, lesson_type, settings, location_for, student)
         for option in student.options
-        for lesson_type in (LessonType.STANDARD, LessonType.DOUBLE)
+        for lesson_type in _lesson_types_for_student(
+            student, (LessonType.STANDARD, LessonType.DOUBLE),
+        )
     ]
     if not results or all(r == _NO_LEGAL_PLACE for r in results):
         return "NO_AVAILABILITY", ""
@@ -957,7 +977,16 @@ def _solve_stage2(
                 continue
 
             student = students_by_id[cand.student_id]
-            dbl_place = drop_place_for(LessonType.DOUBLE, cand.pickup.place)
+            # E (SPEC §5.1/§6.3): a candidate that's already DOUBLE (a DOUBLE_ONLY student,
+            # given straight to stage 1) can't be "upgraded" further -- and a STANDARD_ONLY
+            # student must never be upgraded even though their STANDARD candidate otherwise
+            # looks upgradable. Either way, no dbl_drop/upgrade var is built at all.
+            can_upgrade = (
+                cand.lesson_type == LessonType.STANDARD
+                and student.lesson_type_mode != LessonTypeMode.STANDARD_ONLY
+            )
+            dbl_place = drop_place_for(LessonType.DOUBLE, cand.pickup.place) if can_upgrade \
+                else None
             drop_loc = location_for(student, dbl_place) if dbl_place else None
             if drop_loc is not None and not drop_loc.verified:
                 drop_loc = None

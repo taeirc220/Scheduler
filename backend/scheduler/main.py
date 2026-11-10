@@ -18,6 +18,7 @@ from scheduler.models import (
     Issue,
     Lesson,
     LessonType,
+    LessonTypeMode,
     ParseResult,
     Place,
     Schedule,
@@ -218,6 +219,9 @@ def _student_requests_dict(student) -> dict:
         "id": student.id,
         "name": student.name,
         "special_requests": student.special_requests,
+        "lesson_type_mode": session.lesson_type_modes.get(
+            student.id, LessonTypeMode.AUTO,
+        ).value,
         "windows": [
             {
                 "index": index, "day": w.day, "start": w.start, "end": w.end,
@@ -257,6 +261,22 @@ def toggle_window(student_id: str, index: int, body: SetWindowEnabled) -> dict:
         session.disabled_windows.discard(key)
     else:
         session.disabled_windows.add(key)
+    return _student_requests_dict(student)
+
+
+class SetLessonTypeMode(BaseModel):
+    mode: LessonTypeMode
+
+
+@app.post("/api/requests/{student_id}/lesson-type")
+def set_lesson_type_mode(student_id: str, body: SetLessonTypeMode) -> dict:
+    """SPEC §5.1/§6.3: an optional per-student override of which lesson type the solver may
+    give them -- AUTO (default), STANDARD_ONLY, or DOUBLE_ONLY. Not remembered between weeks."""
+    student = _find_student(student_id)
+    if body.mode == LessonTypeMode.AUTO:
+        session.lesson_type_modes.pop(student_id, None)
+    else:
+        session.lesson_type_modes[student_id] = body.mode
     return _student_requests_dict(student)
 
 
@@ -425,11 +445,17 @@ def set_week_start(body: SetWeekStart) -> dict:
 
 def _effective_parsed() -> ParseResult:
     """This week's parsed students with any instructor-disabled window removed (SPEC §2) --
-    a disabled window never reaches candidate generation, same as if never offered."""
+    a disabled window never reaches candidate generation, same as if never offered -- and each
+    student's `lesson_type_mode` (SPEC §5.1/§6.3) applied from the session."""
     students = [
-        replace(s, windows=tuple(
-            w for index, w in enumerate(s.windows) if (s.id, index) not in session.disabled_windows
-        ))
+        replace(
+            s,
+            windows=tuple(
+                w for index, w in enumerate(s.windows)
+                if (s.id, index) not in session.disabled_windows
+            ),
+            lesson_type_mode=session.lesson_type_modes.get(s.id, LessonTypeMode.AUTO),
+        )
         for s in session.parsed.students
     ]
     return ParseResult(students=students, issues=session.parsed.issues)

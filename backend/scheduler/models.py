@@ -25,6 +25,20 @@ class LessonType(StrEnum):
     DOUBLE = "DOUBLE"
 
 
+class LessonTypeMode(StrEnum):
+    """SPEC §5.1/§6.3 (added 2026-11-10): an optional per-student override of which lesson
+    type the solver may give them -- set on the Requests screen, not remembered between weeks.
+    `AUTO` (default) is today's behaviour: the solver picks freely. `STANDARD_ONLY` means stage
+    2 never upgrades that student. `DOUBLE_ONLY` means stage 1 builds that student's candidates
+    as 80-minute DOUBLE directly (instead of STANDARD), so stage 2 has nothing further to
+    upgrade; if no DOUBLE candidate fits, the student is unscheduled, never silently downgraded
+    to STANDARD."""
+
+    AUTO = "AUTO"
+    STANDARD_ONLY = "STANDARD_ONLY"
+    DOUBLE_ONLY = "DOUBLE_ONLY"
+
+
 _STANDARD_DROP = {Place.HOME: Place.HOME, Place.MALL: Place.MALL, Place.SCHOOL: Place.HOME}
 _DOUBLE_DROP = {Place.HOME: Place.MALL, Place.MALL: Place.HOME, Place.SCHOOL: Place.MALL}
 
@@ -95,6 +109,7 @@ class Student:
     phone: str | None = None
     home_address: str | None = None
     school_text: str | None = None
+    lesson_type_mode: LessonTypeMode = LessonTypeMode.AUTO
 
     @property
     def options(self) -> tuple[Option, ...]:

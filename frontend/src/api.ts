@@ -204,11 +204,13 @@ export interface RequestWindow {
   enabled: boolean
 }
 
+export type LessonTypeMode = 'AUTO' | 'STANDARD_ONLY' | 'DOUBLE_ONLY'
+
 export interface StudentRequest {
   id: string
   name: string
   special_requests: string | null
-  lesson_types: string[]
+  lesson_type_mode: LessonTypeMode
   windows: RequestWindow[]
 }
 
@@ -220,14 +222,14 @@ export function getRequests(): Promise<ApiResult<RequestsList>> {
   return fetch('/api/requests').then(asJson<ApiResult<RequestsList>>)
 }
 
-export function setRequests(
+export function setLessonTypeMode(
   studentId: string,
-  lessonTypes: string[],
+  mode: LessonTypeMode,
 ): Promise<ApiResult<StudentRequest>> {
-  return fetch(`/api/requests/${studentId}`, {
+  return fetch(`/api/requests/${studentId}/lesson-type`, {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify({ lesson_types: lessonTypes }),
+    body: JSON.stringify({ mode }),
   }).then(asJsonOrError<StudentRequest>)
 }
 
