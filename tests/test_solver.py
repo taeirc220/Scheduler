@@ -16,6 +16,7 @@ import scheduler.solver
 from scheduler.greedy import greedy_solve
 from scheduler.models import (
     DayHours,
+    DrivingTest,
     Lesson,
     LessonType,
     LessonTypeMode,
@@ -1058,3 +1059,191 @@ def test_hard_week_no_longer_raises():
 
     assert len(result.schedule.lessons) > 0
     assert result.tiers_completed >= 1
+
+
+# --- driving tests (SPEC §6.x, added 2026-11-11) --------------------------------------------
+
+
+def test_two_student_test_excludes_both_from_the_schedule_and_flags_has_test():
+    student1 = _student("S1", [Window(2, 0, 24 * 60, (MALL,))])
+    student2 = _student("S2", [Window(2, 0, 24 * 60, (MALL,))])
+    locations = _locations({
+        ("S1", MALL): _verified(MALL), ("S2", MALL): _verified(MALL),
+    })
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1", "S2"))
+
+    result = solve(
+        _parsed(student1, student2), _settings(), _fixed_travel(0), locations,
+        driving_tests=(test,),
+    )
+
+    assert result.schedule.lessons == ()
+    assert {u.student_id for u in result.unscheduled} == {"S1", "S2"}
+    assert all(u.reason == "HAS_TEST" for u in result.unscheduled)
+    assert not any(lesson.lesson_type == LessonType.TEST for lesson in result.schedule.lessons)
+
+
+def test_one_student_test_excludes_that_student_only():
+    tested = _student("S1", [Window(2, 0, 24 * 60, (MALL,))])
+    other = _student("S2", [Window(2, 0, 24 * 60, (HOME,))])
+    locations = _locations({
+        ("S1", MALL): _verified(MALL), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+
+    result = solve(
+        _parsed(tested, other), _settings(), _fixed_travel(0), locations,
+        driving_tests=(test,),
+    )
+
+    assert [lesson.student_id for lesson in result.schedule.lessons] == ["S2"]
+    assert [u.student_id for u in result.unscheduled] == ["S1"]
+    assert result.unscheduled[0].reason == "HAS_TEST"
+
+
+def test_a_lesson_on_an_earlier_day_than_the_test_is_still_scheduled():
+    student = _student("S1", [
+        Window(0, 480, 540, (HOME,)),  # an earlier day: unaffected
+        Window(2, 0, 24 * 60, (MALL,)),  # the test day itself
+        Window(3, 480, 540, (HOME,)),  # a later day: excluded by the test
+    ])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL),
+    })
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+
+    result = solve(
+        _parsed(student), _settings(), _fixed_travel(0), locations, driving_tests=(test,),
+    )
+
+    days = {lesson.day for lesson in result.schedule.lessons}
+    assert days == {0}  # day 0's lesson survives; day 3's candidate was never even built
+    assert result.unscheduled == ()  # S1 got a lesson (day 0), so no HAS_TEST entry either
+
+
+def test_a_regular_lesson_connects_to_the_test_block_unchained_with_zero_drive():
+    # A tight-fitting window: the lesson can only be scheduled if the gap before the test's
+    # block is treated as exactly 0 (no slack at all) -- proves the unchained connection works,
+    # not just that chaining is disabled.
+    settings = _settings()
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S2",))
+    block_start = test.block_start(settings)
+    before = _student("S1", [Window(2, block_start - 60, block_start, (MALL,))])
+    tested = _student("S2", [Window(2, 0, 24 * 60, (MALL,))])
+    locations = _locations({
+        ("S1", MALL): _verified(MALL), ("S2", MALL): _verified(MALL),
+    })
+
+    result = solve(
+        _parsed(before, tested), settings, _fixed_travel(0), locations, driving_tests=(test,),
+    )
+
+    lessons = [lesson for lesson in result.schedule.lessons if lesson.student_id == "S1"]
+    assert len(lessons) == 1
+    assert lessons[0].end == block_start
+    assert lessons[0].chained is False
+
+
+def test_a_regular_lesson_connects_from_the_test_block_unchained_with_zero_drive():
+    settings = _settings()
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S2",))
+    block_end = test.block_end(settings)
+    tested = _student("S2", [Window(2, 0, 24 * 60, (MALL,))])
+    after = _student("S1", [Window(2, block_end, block_end + 60, (MALL,))])
+    locations = _locations({
+        ("S1", MALL): _verified(MALL), ("S2", MALL): _verified(MALL),
+    })
+
+    result = solve(
+        _parsed(after, tested), settings, _fixed_travel(0), locations, driving_tests=(test,),
+    )
+
+    lessons = [lesson for lesson in result.schedule.lessons if lesson.student_id == "S1"]
+    assert len(lessons) == 1
+    assert lessons[0].start == block_end
+    assert lessons[0].chained is False
+
+
+def test_a_test_node_never_offers_a_chained_arc_even_when_chaining_would_otherwise_be_legal():
+    """Direct check on `_build_stage1_model`'s own `pair_chain`: a pair touching the test node
+    must record a literal `False` (the "only the gap is legal" branch), never a BoolVar (the
+    "solver picks freely" branch) -- even with a generous transfer_max_minutes and 0 drive time,
+    which would normally make chaining legal too."""
+    settings = _settings(transfer_max_minutes=999)
+    test = DrivingTest(day=0, test_start=600, student_ids=("S2",))
+    mall = _verified(MALL)
+    other = _student("S1", [Window(0, 0, 24 * 60, (MALL,))])
+    candidates = scheduler.solver.build_candidates(
+        _parsed(other), settings, _locations({("S1", MALL): mall}),
+        lesson_types=(LessonType.STANDARD,),
+    )
+    test_lesson = scheduler.solver._test_lesson(test, settings, mall)
+
+    (
+        _model, nodes, _tier_fairness, _tier2, _tier3, _tier4, _tier_tiebreak, pair_chain,
+        _greedy_floor_value, _greedy_winning, _greedy_chain_resolved, _max_days_by_student,
+        _max_k, _num_students,
+    ) = scheduler.solver._build_stage1_model(
+        candidates, settings, _fixed_travel(0), (test_lesson,),
+    )
+    test_idx = next(
+        i for i, n in enumerate(nodes) if n.candidate.lesson_type == LessonType.TEST
+    )
+    touching = {pair: value for pair, value in pair_chain.items() if test_idx in pair}
+    assert touching  # the test node did get at least one arc built against it
+    assert all(value is False for value in touching.values())
+
+
+def test_test_node_is_excluded_from_fairness_and_h3_grouping():
+    settings = _settings()
+    test = DrivingTest(day=0, test_start=600, student_ids=("S1", "S2"))
+    mall = _verified(MALL)
+    candidates = scheduler.solver.build_candidates(
+        _parsed(_student("S1", []), _student("S2", [])), settings, _locations({}),
+    )
+    test_lesson = scheduler.solver._test_lesson(test, settings, mall)
+
+    _model, _nodes, _tf, *_rest, max_days_by_student, max_k, num_students = (
+        scheduler.solver._build_stage1_model(
+            candidates, settings, _fixed_travel(0), (test_lesson,),
+        )
+    )
+    assert num_students == 0  # the sentinel is the only node; it must not count as "a student"
+    assert max_days_by_student == {}
+    assert max_k == 0
+
+
+def test_a_test_lesson_is_never_upgraded_or_given_positive_value_in_stage_two():
+    # Regression: stage 2's VALUE lookup must not KeyError on LessonType.TEST, and must not
+    # treat it as worth upgrading or counting toward "maximise total lesson value".
+    assert scheduler.solver.VALUE[LessonType.TEST] == 0
+
+
+def test_driving_test_raises_clearly_when_the_mall_is_unresolved():
+    student = _student("S1", [Window(0, 0, 24 * 60, (MALL,))])
+    locations = _locations({})  # MALL never resolves for anyone
+    test = DrivingTest(day=0, test_start=600, student_ids=("S1",))
+
+    with pytest.raises(RuntimeError, match="mall"):
+        solve(_parsed(student), _settings(), _fixed_travel(0), locations, driving_tests=(test,))
+
+
+def test_parsed_without_test_followups_drops_only_the_test_day_and_later():
+    student = _student("S1", [
+        Window(0, 480, 540, (HOME,)), Window(2, 0, 60, (MALL,)), Window(3, 480, 540, (HOME,)),
+    ])
+    other = _student("S2", [Window(3, 480, 540, (HOME,))])
+    test = DrivingTest(day=2, test_start=600, student_ids=("S1",))
+
+    filtered = scheduler.solver._parsed_without_test_followups(_parsed(student, other), (test,))
+
+    s1 = next(s for s in filtered.students if s.id == "S1")
+    assert [w.day for w in s1.windows] == [0]
+    s2 = next(s for s in filtered.students if s.id == "S2")
+    assert [w.day for w in s2.windows] == [3]  # untouched: not a test participant
+
+
+def test_parsed_without_test_followups_is_a_no_op_with_no_tests():
+    student = _student("S1", [Window(0, 480, 540, (HOME,))])
+    parsed = _parsed(student)
+    assert scheduler.solver._parsed_without_test_followups(parsed, ()) is parsed

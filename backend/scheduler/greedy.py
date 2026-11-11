@@ -49,7 +49,8 @@ def _try_append(
         chain_start = last.end
         leg = drive_minutes(candidate.pickup, last.drop, travel_minutes, settings)
         can_chain = (
-            leg is not None
+            last.lesson_type != LessonType.TEST  # SPEC §6.x: never chain into a driving test
+            and leg is not None
             and leg <= settings.transfer_max_minutes
             and candidate.earliest_start <= chain_start <= candidate.latest_start
             and _grid_aligned(chain_start, settings.time_step_minutes)

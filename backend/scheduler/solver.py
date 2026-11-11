@@ -20,6 +20,8 @@ from dataclasses import replace as dataclass_replace
 from ortools.sat.python import cp_model
 
 from scheduler.models import (
+    HAS_TEST_REASON,
+    DrivingTest,
     Lesson,
     LessonType,
     LessonTypeMode,
@@ -40,8 +42,10 @@ LocationFor = Callable[[Student, Place], Location | None]
 
 # SPEC §6.3: STANDARD = 1.5 billing units, DOUBLE = 2 (one unit is 40 minutes, SPEC §3),
 # scaled x2 for integer CP-SAT coefficients -- maximising this is the same as maximising total
-# teaching minutes.
-VALUE = {LessonType.STANDARD: 3, LessonType.DOUBLE: 4}
+# teaching minutes. TEST (SPEC §6.x) is 0: a driving-test block is never a billable lesson, so
+# it must never pull stage 2's "maximise value" objective toward keeping it (it's locked, and
+# so always scheduled, regardless).
+VALUE = {LessonType.STANDARD: 3, LessonType.DOUBLE: 4, LessonType.TEST: 0}
 
 
 @dataclass(frozen=True)
@@ -266,6 +270,57 @@ def _chain_leg(
     return drive_minutes(second.pickup, first.drop, travel_minutes, settings)
 
 
+def _test_sentinel_id(test: DrivingTest) -> str:
+    """A student_id that can never collide with a real one (SPEC §6.x): one driving test's
+    synthetic circuit node is shared by its 1-2 real students, so it must use an ID belonging
+    to neither -- deterministic from the test's own day/start/students, not random, so the
+    same input always builds the same model."""
+    return f"__test__{test.day}_{test.test_start}_{'_'.join(test.student_ids)}"
+
+
+def _test_lesson(test: DrivingTest, settings: Settings, mall: Location) -> Lesson:
+    """A driving test's block, as a locked, mall-anchored `Lesson` (SPEC §6.x) -- fed into the
+    same `locked_lessons` machinery H4 already uses, so it becomes one always-scheduled circuit
+    node other lessons can chain into/out of (mall pickup/drop, 0 drive when they match) without
+    any new solver machinery. `LessonType.TEST` keeps it out of stage 2's upgrades and H3/
+    fairness (see `_build_stage1_model`), and `chain_ok` is forced off on both sides in the arc-
+    building loop below, so "connects at 0 drive" only ever happens via the unchained gap, never
+    by actually chaining a student into the test."""
+    return Lesson(
+        student_id=_test_sentinel_id(test), day=test.day, start=test.block_start(settings),
+        end=test.block_end(settings), lesson_type=LessonType.TEST, pickup=mall, drop=mall,
+        chained=False, locked=True,
+    )
+
+
+def _parsed_without_test_followups(
+    parsed: ParseResult, driving_tests: tuple[DrivingTest, ...],
+) -> ParseResult:
+    """SPEC §6.x: a test student gets no regular lesson on the test day itself or any later day
+    that week (earlier days are unaffected) -- enforced here, before stage 1 ever builds a
+    candidate, by dropping those windows outright, rather than as a solver constraint."""
+    if not driving_tests:
+        return parsed
+    earliest_test_day: dict[str, int] = {}
+    for test in driving_tests:
+        for student_id in test.student_ids:
+            earliest_test_day[student_id] = min(
+                earliest_test_day.get(student_id, test.day), test.day,
+            )
+    if not earliest_test_day:
+        return parsed
+    students = [
+        student if student.id not in earliest_test_day else dataclass_replace(
+            student,
+            windows=tuple(
+                w for w in student.windows if w.day < earliest_test_day[student.id]
+            ),
+        )
+        for student in parsed.students
+    ]
+    return dataclass_replace(parsed, students=students)
+
+
 def _locked_candidate(locked: Lesson) -> Candidate:
     """A locked lesson, as a pinned single-point candidate (H4): its own exact place/type/time,
     not recomputed from the student's current options -- a previously valid, locked lesson is
@@ -476,6 +531,14 @@ def _build_stage1_model(
                 gap = _unchained_gap(ci, cj, settings, travel_minutes)
                 leg = _chain_leg(ci, cj, settings, travel_minutes)
                 chain_ok = leg is not None and leg <= settings.transfer_max_minutes
+                if ci.lesson_type == LessonType.TEST or cj.lesson_type == LessonType.TEST:
+                    # SPEC §6.x: a driving test is never chained on either side -- chaining
+                    # means the previous student rides along until dropped, which would put an
+                    # unrelated student in the car during the test student(s)' pre-test lessons
+                    # and the test itself. A lesson ending (or the next one starting) at the
+                    # mall still connects with 0 drive -- just via the unchained gap, which is
+                    # already 0 when the locations match, not via chaining.
+                    chain_ok = False
 
                 adjacent = model.NewBoolVar(f"arc_d{day}_{local_i}_{local_j}")
                 arcs.append((local_i, local_j, adjacent))
@@ -553,9 +616,13 @@ def _build_stage1_model(
             node.chained_incoming = chained_var
 
     # H3: at most one lesson a day. No other cap (SPEC §6.3: the solver decides the count).
+    # A driving-test block (SPEC §6.x) is excluded from both: it's a fixed event under a
+    # sentinel student_id, never a real student's own lesson, and never counts toward fairness.
     by_student_day: dict[tuple[str, int], list[int]] = defaultdict(list)
     by_student: dict[str, list[int]] = defaultdict(list)
     for idx, node in enumerate(nodes):
+        if node.candidate.lesson_type == LessonType.TEST:
+            continue
         by_student_day[(node.candidate.student_id, node.candidate.day)].append(idx)
         by_student[node.candidate.student_id].append(idx)
     for indices in by_student_day.values():
@@ -1220,14 +1287,34 @@ def solve(
     location_for: LocationFor,
     locked_lessons: tuple[Lesson, ...] = (),
     on_checkpoint: Callable[[SolveResult], None] | None = None,
+    driving_tests: tuple[DrivingTest, ...] = (),
 ) -> SolveResult:
     """The production solver (SPEC §7): stage 1 (STANDARD-only circuit, fairness then
     alone-driving/chain-overage/idle/tie-break, lexicographically) followed by stage 2 (DOUBLE
     upgrade and re-timing, SPEC §6.3). `locked_lessons` (H4) are held exactly through both
     stages. `on_checkpoint`, if given, is called with the result-so-far after each stage 1 tier
     (using that tier's STANDARD-only schedule, before stage 2's upgrades) and once more after
-    stage 2 completes -- so a caller running this as a background job can publish progress."""
+    stage 2 completes -- so a caller running this as a background job can publish progress.
+
+    `driving_tests` (SPEC §6.x): each becomes one extra locked, mall-anchored circuit node
+    (`_test_lesson`) alongside `locked_lessons`, and its student(s) lose their candidates for
+    the test day and every later day that week (`_parsed_without_test_followups`) before stage
+    1 ever runs -- both students in a 2-student test share that one node, and never appear in
+    the final schedule as a `Lesson` themselves (filtered out below); the caller still has the
+    original `DrivingTest` objects (day/time/students) for display, which is all the detail a
+    driving test needs."""
+    parsed = _parsed_without_test_followups(parsed, driving_tests)
     students_by_id = {s.id: s for s in parsed.students}
+
+    test_lessons: list[Lesson] = []
+    for test in driving_tests:
+        first_student = students_by_id.get(test.student_ids[0])
+        mall = location_for(first_student, Place.MALL) if first_student else None
+        if mall is None:
+            raise RuntimeError("driving test: mall location unresolved")
+        test_lessons.append(_test_lesson(test, settings, mall))
+    all_locked = locked_lessons + tuple(test_lessons)
+
     _solve_start = time.monotonic()
 
     def stage1_checkpoint(solver: cp_model.CpSolver, nodes: list[_Node], tier_index: int) -> None:
@@ -1241,15 +1328,16 @@ def solve(
                     lesson_type=n.candidate.lesson_type, pickup=n.candidate.pickup,
                     drop=n.candidate.drop, locked=n.locked,
                 )
-                for n in nodes if solver.Value(n.scheduled)
+                for n in nodes
+                if solver.Value(n.scheduled) and n.candidate.lesson_type != LessonType.TEST
             ],
             parsed, settings, location_for, nodes,
-            tier_index + 1, 0.0, False,
+            tier_index + 1, 0.0, False, driving_tests=driving_tests,
         )
         on_checkpoint(provisional)
 
     stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = _solve_stage1(
-        parsed, settings, travel_minutes, location_for, locked_lessons,
+        parsed, settings, travel_minutes, location_for, all_locked,
         on_tier_done=stage1_checkpoint,
     )
     if stage1_result.tiers_completed == 0 and not winning:
@@ -1263,6 +1351,7 @@ def solve(
         winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
         students_by_id,
     )
+    lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
     _stage2_done = time.monotonic()
     logging.info(
         "solve() total: %.1fs stage 1 (incl. setup), %.1fs stage 2, %.1fs overall",
@@ -1274,7 +1363,7 @@ def solve(
         stage1_result.tiers_completed, stage1_result.deterministic_time_used,
         stage1_result.possibly_nonreproducible or stage2_nonreproducible or used_greedy_floor,
         status="OPTIMAL" if stage1_result.all_optimal and not used_greedy_floor else "FEASIBLE",
-        objective_gap=stage1_result.worst_gap,
+        objective_gap=stage1_result.worst_gap, driving_tests=driving_tests,
     )
     if on_checkpoint is not None:
         on_checkpoint(result)
@@ -1292,15 +1381,23 @@ def _build_result(
     possibly_nonreproducible: bool,
     status: str = "FEASIBLE",
     objective_gap: float = 0.0,
+    driving_tests: tuple[DrivingTest, ...] = (),
 ) -> SolveResult:
     """The schedule and unscheduled report (SPEC §7: a student is unscheduled only if they end
-    up with zero lessons, across either type)."""
+    up with zero lessons, across either type). SPEC §6.x: a driving-test student with zero
+    *regular* lessons this week is never given an ordinary unscheduled reason -- "no lesson
+    because of a test" isn't a scheduling failure, so it gets its own `HAS_TEST` reason instead,
+    for the caller to render as "טסט השבוע" rather than a failure message."""
     scheduled_student_ids = {lesson.student_id for lesson in lessons}
     node_student_ids = {n.candidate.student_id for n in stage1_nodes}
+    test_student_ids = {sid for test in driving_tests for sid in test.student_ids}
 
     unscheduled: list[Unscheduled] = []
     for student in sorted(parsed.students, key=lambda s: s.id):
         if student.id in scheduled_student_ids:
+            continue
+        if student.id in test_student_ids:
+            unscheduled.append(Unscheduled(student.id, HAS_TEST_REASON, ""))
             continue
         has_model_candidate = student.id in node_student_ids
         reason, detail = _unscheduled_reason_for_student(

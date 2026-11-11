@@ -288,6 +288,11 @@ UNSCHEDULED_REASONS = (
     "NO_FREE_SLOT",
 )
 
+# Not part of the structural cascade above: a driving-test student with zero regular lessons
+# this week (SPEC §6.x) short-circuits straight to this reason instead, since it isn't a
+# scheduling failure at all -- the caller renders it as "טסט השבוע", not a failure message.
+HAS_TEST_REASON = "HAS_TEST"
+
 
 @dataclass(frozen=True)
 class Unscheduled:
