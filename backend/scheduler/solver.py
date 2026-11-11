@@ -14,8 +14,8 @@ import logging
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from dataclasses import replace as dataclass_replace
 
 from ortools.sat.python import cp_model
 
@@ -203,11 +203,15 @@ def _unscheduled_reason_for_student(
 
 @dataclass
 class _Node:
-    """One candidate as wired into the CP-SAT model."""
+    """One candidate as wired into the CP-SAT model. `scheduled`/`start` are `None` for a node
+    built outside any model (SPEC §6.2's parallel "best of two," 2026-11-11: `_solve_stage1`'s
+    own return value only needs `.candidate`/`.locked`, which downstream callers -- stage 2's
+    H4 lookups, `_build_result`'s unscheduled-reason pass -- are the only things that ever read
+    off it; the live IntVars themselves never leave the OS process that built that model)."""
 
     candidate: Candidate
-    scheduled: cp_model.IntVar  # a BoolVar, or its negation -- both usable as literals/in sums
-    start: cp_model.IntVar
+    scheduled: cp_model.IntVar | None  # a BoolVar, or its negation -- usable as a literal/in sums
+    start: cp_model.IntVar | None
     locked: bool = False
     # 1 if this candidate's active incoming arc (if any) is chained, else 0. Set once the day's
     # arcs are built; None for a candidate whose day has no other candidates, where it's always 0.
@@ -323,6 +327,37 @@ def _schedule_from_greedy(
     return winning, chain_resolved
 
 
+def _stage1_candidate_order(
+    candidates: list[Candidate], settings: Settings, locked_lessons: tuple[Lesson, ...],
+) -> list[tuple[Candidate, bool, cp_model.Domain]]:
+    """Every (candidate, is_locked, allowed start-time domain) stage 1 would ever give a node
+    to, in a fixed order -- shared by `_build_stage1_model` (which wires these into a live
+    CP-SAT model) and `_solve_stage1` (which, since SPEC §6.2's "best of two" now runs each
+    variant's own model in a separate OS process, needs this same plain candidate/locked data
+    on the parent side too -- e.g. for stage 2's H4 lock lookups -- without building a model of
+    its own)."""
+    locked_by_key = {(lk.student_id, lk.day): lk for lk in locked_lessons}
+    # A regular candidate sharing a (student, day) with a lock is dropped -- the locked
+    # candidate below stands in for that slot instead, so the two never both get a node (which
+    # would let H3's "<=1/day" cap make the model infeasible against a lock it doesn't know
+    # about).
+    unlocked_candidates = [
+        c for c in candidates if (c.student_id, c.day) not in locked_by_key
+    ]
+    all_candidates = unlocked_candidates + [_locked_candidate(lk) for lk in locked_lessons]
+    result: list[tuple[Candidate, bool, cp_model.Domain]] = []
+    for candidate in all_candidates:
+        is_locked = (candidate.student_id, candidate.day) in locked_by_key
+        domain = (
+            cp_model.Domain.FromValues([candidate.earliest_start]) if is_locked
+            else _allowed_domain(candidate, settings)
+        )
+        if domain is None:
+            continue
+        result.append((candidate, is_locked, domain))
+    return result
+
+
 def _build_stage1_model(
     candidates: list[Candidate],
     settings: Settings,
@@ -353,27 +388,10 @@ def _build_stage1_model(
     model = cp_model.CpModel()
     nodes: list[_Node] = []
     by_day: dict[int, list[int]] = defaultdict(list)
-    locked_by_key = {
-        (lk.student_id, lk.day): lk for lk in locked_lessons
-    }
 
-    # A regular candidate sharing a (student, day) with a lock is dropped -- the locked
-    # candidate below stands in for that slot instead, so the two never both get a node (which
-    # would let H3's "<=1/day" cap make the model infeasible against a lock it doesn't know
-    # about).
-    unlocked_candidates = [
-        c for c in candidates if (c.student_id, c.day) not in locked_by_key
-    ]
-    all_candidates = unlocked_candidates + [_locked_candidate(lk) for lk in locked_lessons]
-    for candidate in all_candidates:
-        is_locked = (candidate.student_id, candidate.day) in locked_by_key
-        domain = (
-            cp_model.Domain.FromValues([candidate.earliest_start]) if is_locked
-            else _allowed_domain(candidate, settings)
-        )
-        if domain is None:
-            continue
-        idx = len(nodes)
+    for idx, (candidate, is_locked, domain) in enumerate(
+        _stage1_candidate_order(candidates, settings, locked_lessons),
+    ):
         start_var = model.NewIntVarFromDomain(domain, f"start_{idx}")
         not_scheduled = model.NewBoolVar(f"skip_{idx}")
         scheduled = not_scheduled.Not()
@@ -641,6 +659,11 @@ def _build_stage1_model(
     )
 
 
+_PARALLEL_STAGE1 = True  # test-only escape hatch (SPEC §6.2, 2026-11-11): flip to False via
+                         # monkeypatch to run both "best of two" variants sequentially in this
+                         # process instead of two spawned ones, e.g. to let a test force CP-SAT
+                         # itself to fail in a controlled way. Never a real runtime setting.
+
 _MIN_TIER_BUDGET = 1.0  # deterministic-time floor per tier, so a nearly-exhausted budget can't
                         # starve a later tier down to zero and risk UNKNOWN (SPEC §7's own
                         # time limit is a whole-solve budget, not a per-tier one)
@@ -777,25 +800,173 @@ def _run_tiers(
     )
 
 
+@dataclass
+class _Stage1VariantResult:
+    """One stage-1 variant's result, as plain, picklable data only -- the CP-SAT model and
+    solver objects stay inside whichever OS process ran that variant (SPEC §6.2, "best of two
+    in parallel", 2026-11-11) and never cross back to the parent."""
+
+    tiers_completed: int
+    deterministic_time_used: float
+    possibly_nonreproducible: bool
+    all_optimal: bool
+    worst_gap: float
+    winning: list[tuple[int, Candidate, int]]
+    chain_resolved: dict[tuple[int, int], bool]
+    used_greedy_floor: bool
+    max_days_by_student: dict[str, int]
+    max_k: int
+    num_students: int
+
+
+def _snapshot_drive_times(
+    candidates: list[Candidate], travel_minutes: TravelMinutes,
+) -> dict[tuple[str, str], float | None]:
+    """Every (drop, pickup) pair stage 1's own per-day arcs could ever query, resolved once
+    through the real `travel_minutes` (itself often an arbitrary closure over already-fetched
+    data, SPEC §9 -- not picklable in general) into a plain dict, so each parallel OS process
+    can rebuild a trivial dict-lookup `travel_minutes` of its own instead. Only same-day pairs
+    are captured, mirroring `routing.candidate_location_pairs`' own H2 adjacency restriction."""
+    by_day: dict[int, list[Candidate]] = defaultdict(list)
+    for candidate in candidates:
+        by_day[candidate.day].append(candidate)
+    drive_times: dict[tuple[str, str], float | None] = {}
+    for day_candidates in by_day.values():
+        for a in day_candidates:
+            for b in day_candidates:
+                if a is b:
+                    continue
+                key = (a.drop.key, b.pickup.key)
+                if key not in drive_times:
+                    drive_times[key] = travel_minutes(a.drop, b.pickup)
+    return drive_times
+
+
+def _run_stage1_variant(
+    candidates: list[Candidate],
+    settings: Settings,
+    drive_times: dict[tuple[str, str], float | None],
+    locked_lessons: tuple[Lesson, ...],
+    greedy_lessons: tuple[Lesson, ...],
+) -> _Stage1VariantResult:
+    """Runs one stage-1 variant (unhinted if `greedy_lessons` is empty, else greedy-hinted) to
+    completion, designed to run inside its own OS process: every argument and the return value
+    are plain, picklable data, since Windows' only multiprocessing start method ('spawn')
+    pickles everything crossing the boundary -- an arbitrary `travel_minutes` closure generally
+    can't, so it's reconstructed here from the plain `drive_times` snapshot instead."""
+    def travel_minutes(origin: Location, destination: Location) -> float | None:
+        return drive_times.get((origin.key, destination.key))
+
+    model, nodes, tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain, \
+        greedy_floor_value, greedy_winning, greedy_chain_resolved, max_days_by_student, \
+        max_k, num_students = _build_stage1_model(
+            candidates, settings, travel_minutes, locked_lessons, greedy_lessons,
+        )
+
+    total_budget = settings.solver_time_limit_seconds
+    tiers = (
+        (tier_fairness, False, total_budget * _FAIRNESS_BUDGET_SHARE),
+        (tier2, True, None), (tier3, True, None), (tier4, True, None),
+        (tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
+    )
+    result = _run_tiers(model, nodes, tiers, total_budget)
+
+    winning: list[tuple[int, Candidate, int]] = []
+    chain_resolved: dict[tuple[int, int], bool] = {}
+    achieved_fairness: int | None = None
+    if result.last_good_solver is not None:
+        solver = result.last_good_solver
+        achieved_fairness = solver.Value(tier_fairness)
+        for idx, node in enumerate(nodes):
+            if solver.Value(node.scheduled):
+                winning.append((idx, node.candidate, solver.Value(node.start)))
+        for (i, j), value in pair_chain.items():
+            if solver.Value(nodes[i].scheduled) and solver.Value(nodes[j].scheduled):
+                chain_resolved[(i, j)] = value if isinstance(value, bool) else bool(
+                    solver.Value(value)
+                )
+
+    # Safety net (only meaningful for the greedy-hinted variant): the hard floor should make
+    # this unreachable, but if it still ends up worse than greedy for any reason (including
+    # finding no schedule at all), use greedy's own schedule verbatim.
+    used_greedy_floor = bool(greedy_lessons) and (
+        achieved_fairness is None or achieved_fairness < greedy_floor_value
+    )
+    if used_greedy_floor:
+        winning, chain_resolved = greedy_winning, greedy_chain_resolved
+
+    return _Stage1VariantResult(
+        tiers_completed=result.tiers_completed,
+        deterministic_time_used=result.deterministic_time_used,
+        possibly_nonreproducible=result.possibly_nonreproducible,
+        all_optimal=result.all_optimal, worst_gap=result.worst_gap,
+        winning=winning, chain_resolved=chain_resolved, used_greedy_floor=used_greedy_floor,
+        max_days_by_student=max_days_by_student, max_k=max_k, num_students=num_students,
+    )
+
+
+def _score_stage1_variant(
+    variant: _Stage1VariantResult, travel_minutes: TravelMinutes, settings: Settings,
+) -> tuple[int, int, float]:
+    """Fairness, then lesson count, then less alone-driving (SPEC §6.2) -- recomputed directly
+    from each variant's own `winning`/`chain_resolved`, not read off either variant's own solver
+    internals, so the two are compared on exactly the same terms."""
+    by_day: dict[int, list[tuple[int, Candidate, int]]] = defaultdict(list)
+    for idx, cand, start in variant.winning:
+        by_day[cand.day].append((idx, cand, start))
+    for items in by_day.values():
+        items.sort(key=lambda item: item[2])
+    counts: dict[str, int] = defaultdict(int)
+    alone_minutes = 0.0
+    for items in by_day.values():
+        for pos, (idx, cand, _start) in enumerate(items):
+            counts[cand.student_id] += 1
+            if pos == 0:
+                continue
+            prev_idx, prev_cand, _ = items[pos - 1]
+            if variant.chain_resolved.get((prev_idx, idx), False):
+                continue
+            drive = drive_minutes(prev_cand.drop, cand.pickup, travel_minutes, settings)
+            if drive is not None:
+                alone_minutes += drive
+    fairness = sum(
+        (variant.num_students + 1) ** (variant.max_k - k)
+        for sid in variant.max_days_by_student
+        for k in range(1, min(counts.get(sid, 0), variant.max_days_by_student[sid]) + 1)
+    )
+    return (fairness, len(variant.winning), -alone_minutes)
+
+
 def _solve_stage1(
     parsed: ParseResult,
     settings: Settings,
     travel_minutes: TravelMinutes,
     location_for: LocationFor,
     locked_lessons: tuple[Lesson, ...],
-    on_tier_done: Callable[[cp_model.CpSolver, list[_Node], int], None] | None = None,
 ) -> tuple[
     _TierRunResult, list[tuple[int, Candidate, int]], dict[tuple[int, int], object], list[_Node],
     bool,
 ]:
     """SPEC §6.2's fragility fix, "best of two": the unhinted model (CP-SAT's own unaided
     search -- what ran before this fix) and the greedy-hinted model (hard floor + hint, SPEC
-    §6.2's first fragility fix) are each run in full, and whichever actually scores better on
-    the fairness tier wins (ties: more lessons, then less alone-driving) -- never averaged or
+    §6.2's first fragility fix) are each run to completion, and whichever actually scores better
+    on the fairness tier wins (ties: more lessons, then less alone-driving) -- never averaged or
     split-budgeted, since either variant alone was measured to be the *worse* choice on some
     real input (unhinted collapsed on the real week's repaired-home scenario; hinted stuck well
-    below the unhinted baseline on the fixture). Both run with the *same* full
-    `solver_time_limit_seconds` budget, so this roughly doubles stage 1's wall time."""
+    below the unhinted baseline on the fixture).
+
+    Run in two separate OS processes, genuinely in parallel (SPEC §6.2, 2026-11-11): isolated
+    re-measurement on the fixture found wall-clock-vs-deterministic-time blowup just as bad (in
+    fact worse: ~25-49x per variant) with nothing else running as under the earlier, contended
+    measurement -- so sequential "best of two" was paying that unpredictable multiplier twice,
+    one after the other, no matter what else was or wasn't running. Running both at once can't
+    fix an individual variant's own bad multiplier, but it stops the two from simply adding up:
+    total wall time becomes roughly the *slower* of the two, not their sum. Each process is
+    still single-worker and deterministic on its own -- parallelism is only across the two
+    variants, never within one. Trade-off: unlike the old sequential version, no per-tier
+    progress checkpoint can fire *during* either variant's own search (a checkpoint can't cross
+    a process boundary mid-run) -- `solve()` compensates with one checkpoint right after this
+    function returns, instead of up to ten during it."""
     # Local import: greedy.py imports from this module (build_candidates etc.), so importing it
     # back at module level would be circular -- deferred here instead.
     from scheduler.greedy import greedy_solve
@@ -807,108 +978,67 @@ def _solve_stage1(
     _t1 = time.monotonic()
     greedy_result = greedy_solve(parsed, settings, travel_minutes, location_for, locked_lessons)
     _t2 = time.monotonic()
-    logging.info(
-        "stage 1 setup: %.1fs building %d candidates, %.1fs greedy baseline",
-        _t1 - _t0, len(standard_candidates), _t2 - _t1,
-    )
-
-    def run_variant(greedy_lessons: tuple[Lesson, ...]) -> tuple[
-        _TierRunResult, list[tuple[int, Candidate, int]], dict[tuple[int, int], object],
-        list[_Node], bool, int, int, int,
-    ]:
-        model, nodes, tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain, \
-            greedy_floor_value, greedy_winning, greedy_chain_resolved, max_days_by_student, \
-            max_k, num_students = _build_stage1_model(
-                standard_candidates, settings, travel_minutes, locked_lessons, greedy_lessons,
-            )
-
-        total_budget = settings.solver_time_limit_seconds
-        tiers = (
-            (tier_fairness, False, total_budget * _FAIRNESS_BUDGET_SHARE),
-            (tier2, True, None), (tier3, True, None), (tier4, True, None),
-            (tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
-        )
-        wrapped = (lambda solver, idx: on_tier_done(solver, nodes, idx)) if on_tier_done else None
-        result = _run_tiers(model, nodes, tiers, total_budget, wrapped)
-
-        winning: list[tuple[int, Candidate, int]] = []
-        chain_resolved: dict[tuple[int, int], bool] = {}
-        achieved_fairness: int | None = None
-        if result.last_good_solver is not None:
-            solver = result.last_good_solver
-            achieved_fairness = solver.Value(tier_fairness)
-            for idx, node in enumerate(nodes):
-                if solver.Value(node.scheduled):
-                    winning.append((idx, node.candidate, solver.Value(node.start)))
-            for (i, j), value in pair_chain.items():
-                if solver.Value(nodes[i].scheduled) and solver.Value(nodes[j].scheduled):
-                    chain_resolved[(i, j)] = value if isinstance(value, bool) else bool(
-                        solver.Value(value)
-                    )
-
-        # Safety net (only meaningful for the greedy-hinted variant): the hard floor should make
-        # this unreachable, but if it still ends up worse than greedy for any reason (including
-        # finding no schedule at all), use greedy's own schedule verbatim.
-        used_greedy_floor = bool(greedy_lessons) and (
-            achieved_fairness is None or achieved_fairness < greedy_floor_value
-        )
-        if used_greedy_floor:
-            winning, chain_resolved = greedy_winning, greedy_chain_resolved
-
-        return result, winning, chain_resolved, nodes, used_greedy_floor, \
-            max_days_by_student, max_k, num_students
-
+    drive_times = _snapshot_drive_times(standard_candidates, travel_minutes)
     _t3 = time.monotonic()
-    unhinted = run_variant(())
-    _t4 = time.monotonic()
-    hinted = run_variant(greedy_result.schedule.lessons)
-    _t5 = time.monotonic()
     logging.info(
-        "stage 1 best-of-two: %.1fs unhinted run (%d tiers), %.1fs hinted run (%d tiers)",
-        _t4 - _t3, unhinted[0].tiers_completed, _t5 - _t4, hinted[0].tiers_completed,
+        "stage 1 setup: %.1fs building %d candidates, %.1fs greedy baseline, "
+        "%.1fs drive-time snapshot (%d pairs)",
+        _t1 - _t0, len(standard_candidates), _t2 - _t1, _t3 - _t2, len(drive_times),
     )
 
-    def score(variant: tuple) -> tuple[int, int, float]:
-        _result, winning, chain_resolved, _nodes, _floor, max_days_by_student, max_k, \
-            num_students = variant
-        by_day: dict[int, list[tuple[int, Candidate, int]]] = defaultdict(list)
-        for idx, cand, start in winning:
-            by_day[cand.day].append((idx, cand, start))
-        for items in by_day.values():
-            items.sort(key=lambda item: item[2])
-        counts: dict[str, int] = defaultdict(int)
-        alone_minutes = 0.0
-        for items in by_day.values():
-            for pos, (idx, cand, _start) in enumerate(items):
-                counts[cand.student_id] += 1
-                if pos == 0:
-                    continue
-                prev_idx, prev_cand, _ = items[pos - 1]
-                if chain_resolved.get((prev_idx, idx), False):
-                    continue
-                drive = drive_minutes(prev_cand.drop, cand.pickup, travel_minutes, settings)
-                if drive is not None:
-                    alone_minutes += drive
-        fairness = sum(
-            (num_students + 1) ** (max_k - k)
-            for sid in max_days_by_student
-            for k in range(1, min(counts.get(sid, 0), max_days_by_student[sid]) + 1)
+    if _PARALLEL_STAGE1:
+        with ProcessPoolExecutor(max_workers=2) as pool:
+            unhinted_future = pool.submit(
+                _run_stage1_variant, standard_candidates, settings, drive_times,
+                locked_lessons, (),
+            )
+            hinted_future = pool.submit(
+                _run_stage1_variant, standard_candidates, settings, drive_times,
+                locked_lessons, greedy_result.schedule.lessons,
+            )
+            unhinted = unhinted_future.result()
+            hinted = hinted_future.result()
+    else:
+        # Test-only escape hatch (module global, flipped via monkeypatch): a test that forces
+        # CP-SAT itself to fail in a specific, controlled way (e.g. monkeypatching
+        # cp_model.CpSolver.Solve) needs both variants to run in *this* process -- a patch made
+        # here never reaches a spawned child, which re-imports a fresh, unpatched `cp_model` of
+        # its own. Production always leaves this on; never a real configuration knob.
+        unhinted = _run_stage1_variant(
+            standard_candidates, settings, drive_times, locked_lessons, (),
         )
-        return (fairness, len(winning), -alone_minutes)
+        hinted = _run_stage1_variant(
+            standard_candidates, settings, drive_times, locked_lessons,
+            greedy_result.schedule.lessons,
+        )
+    _t4 = time.monotonic()
+    logging.info(
+        "stage 1 best-of-two (parallel): %.1fs wall for both, %d+%d tiers (unhinted+hinted)",
+        _t4 - _t3, unhinted.tiers_completed, hinted.tiers_completed,
+    )
 
-    chosen = hinted if score(hinted) > score(unhinted) else unhinted
-    result, winning, chain_resolved, nodes, used_greedy_floor, *_ = chosen
+    chosen = hinted if (
+        _score_stage1_variant(hinted, travel_minutes, settings)
+        > _score_stage1_variant(unhinted, travel_minutes, settings)
+    ) else unhinted
+
+    nodes = [
+        _Node(candidate=candidate, scheduled=None, start=None, locked=is_locked)
+        for candidate, is_locked, _domain in _stage1_candidate_order(
+            standard_candidates, settings, locked_lessons,
+        )
+    ]
 
     # Report the total work across both variants, not just the winner's -- that's the real cost
     # of this fix, and the caller (solve()'s `deterministic_time_used`) should reflect it.
-    result = dataclass_replace(
-        result,
-        deterministic_time_used=(
-            unhinted[0].deterministic_time_used + hinted[0].deterministic_time_used
-        ),
+    result = _TierRunResult(
+        tiers_completed=chosen.tiers_completed, tiers_total=5,
+        deterministic_time_used=unhinted.deterministic_time_used + hinted.deterministic_time_used,
+        possibly_nonreproducible=chosen.possibly_nonreproducible,
+        all_optimal=chosen.all_optimal, worst_gap=chosen.worst_gap, last_good_solver=None,
     )
 
-    return result, winning, chain_resolved, nodes, used_greedy_floor
+    return result, chosen.winning, chosen.chain_resolved, nodes, chosen.used_greedy_floor
 
 
 def _lessons_from_stage1(
@@ -1120,39 +1250,31 @@ def solve(
     """The production solver (SPEC §7): stage 1 (STANDARD-only circuit, fairness then
     alone-driving/chain-overage/idle/tie-break, lexicographically) followed by stage 2 (DOUBLE
     upgrade and re-timing, SPEC §6.3). `locked_lessons` (H4) are held exactly through both
-    stages. `on_checkpoint`, if given, is called with the result-so-far after each stage 1 tier
-    (using that tier's STANDARD-only schedule, before stage 2's upgrades) and once more after
-    stage 2 completes -- so a caller running this as a background job can publish progress."""
+    stages. `on_checkpoint`, if given, is called once with stage 1's own result (before stage
+    2's upgrades) and once more after stage 2 completes -- so a caller running this as a
+    background job can publish progress. Coarser than before 2026-11-11: stage 1's two "best of
+    two" variants (SPEC §6.2) now run in two separate OS processes, genuinely in parallel, so
+    neither can report progress mid-run the way a single in-process search could."""
     students_by_id = {s.id: s for s in parsed.students}
     _solve_start = time.monotonic()
 
-    def stage1_checkpoint(solver: cp_model.CpSolver, nodes: list[_Node], tier_index: int) -> None:
-        if on_checkpoint is None:
-            return
-        provisional = _build_result(
-            [
-                Lesson(
-                    student_id=n.candidate.student_id, day=n.candidate.day,
-                    start=solver.Value(n.start), end=solver.Value(n.start) + n.candidate.duration,
-                    lesson_type=n.candidate.lesson_type, pickup=n.candidate.pickup,
-                    drop=n.candidate.drop, locked=n.locked,
-                )
-                for n in nodes if solver.Value(n.scheduled)
-            ],
-            parsed, settings, location_for, nodes,
-            tier_index + 1, 0.0, False,
-        )
-        on_checkpoint(provisional)
-
     stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = _solve_stage1(
         parsed, settings, travel_minutes, location_for, locked_lessons,
-        on_tier_done=stage1_checkpoint,
     )
     if stage1_result.tiers_completed == 0 and not winning:
         # Unlike stage 2, there is no earlier result to fall back to here -- and this means
         # even the greedy floor found nothing, i.e. truly no student has any schedulable
         # candidate at all.
         raise RuntimeError("stage 1 (fairness tier) found no schedule at all")
+
+    if on_checkpoint is not None:
+        locked_indices = {idx for idx, node in enumerate(stage1_nodes) if node.locked}
+        on_checkpoint(_build_result(
+            _lessons_from_stage1(winning, chain_resolved, locked_indices),
+            parsed, settings, location_for, stage1_nodes,
+            stage1_result.tiers_completed, stage1_result.deterministic_time_used,
+            stage1_result.possibly_nonreproducible or used_greedy_floor,
+        ))
 
     _stage1_done = time.monotonic()
     lessons, stage2_nonreproducible = _solve_stage2(

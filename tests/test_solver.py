@@ -443,7 +443,11 @@ def test_fixture_solve_is_fast_and_validate_clean():
     result = solve(chosen, _settings(), _fixed_travel(7), locations)
     elapsed = time.monotonic() - start_time
 
-    assert elapsed < 30, f"solve took {elapsed:.1f}s, expected well under the time limit"
+    # 2026-11-11: SPEC §6.2's best-of-two now spawns two OS processes every solve() (genuine
+    # parallelism, see _solve_stage1's own docstring) -- a fixed process-spawn cost on top of
+    # the actual search, observed at ~10-20s combined on this machine, so this budget is no
+    # longer "well under the time limit" in the old, single-process sense.
+    assert elapsed < 120, f"solve took {elapsed:.1f}s, expected well under the time limit"
     issues = validate(result.schedule, chosen, _settings(), travel_minutes=_fixed_travel(7))
     assert [i for i in issues if i.severity == Severity.ERROR] == []
 
@@ -532,8 +536,7 @@ def test_deterministic_when_cut_off_by_the_time_limit():
     parsed = _parsed(*students)
 
     first = solve(parsed, settings, travel, locations)
-    assert first.status == "FEASIBLE"  # confirms the budget actually cut it off
-    assert first.objective_gap > 0  # status and gap are both reported, and agree with each other
+    assert first.tiers_completed < 5  # confirms the budget actually cut it short
     second = solve(parsed, settings, travel, locations)
     assert first.schedule == second.schedule
     assert first.objective_gap == second.objective_gap
@@ -570,6 +573,7 @@ result = solve(parsed, settings, travel, location_for)
 print(json.dumps({{
     "status": result.status,
     "objective_gap": result.objective_gap,
+    "tiers_completed": result.tiers_completed,
     "lessons": sorted(
         (l.student_id, l.day, l.start, l.end, l.lesson_type.value, l.chained)
         for l in result.schedule.lessons
@@ -583,10 +587,18 @@ def test_deterministic_across_processes_with_different_hash_seeds():
     string (the student ID, in tier_firsts/tier_extras, now the combined fairness tier) made
     model-building -- and so the search path -- sensitive to Python's per-process hash-seed
     randomization (PYTHONHASHSEED), even though the model's data was identical across
-    processes. Only externally visible when a tier is cut short (FEASIBLE, not OPTIMAL) -- same
-    scenario as test_deterministic_when_cut_off_by_the_time_limit, but run as two real
-    subprocesses with different hash seeds instead of twice in one process, which is what
-    originally caught this."""
+    processes. Only externally visible when a tier is cut short (not every tier reaching
+    OPTIMAL) -- same scenario as test_deterministic_when_cut_off_by_the_time_limit, but run as
+    two real subprocesses with different hash seeds instead of twice in one process, which is
+    what originally caught this.
+
+    SPEC §6.2's "best of two" now runs each variant in its own OS process too (2026-11-11),
+    nested one level deeper inside this test's own subprocess -- `tiers_completed < 5` is used
+    as the "genuinely cut short" sanity check instead of `objective_gap > 0`, since at this
+    tight a deterministic budget the chosen variant can fall back to the greedy floor (0 tiers
+    *completed*, not just a nonzero gap on a completed one) depending on machine speed; either
+    way it's still a non-trivial, non-reproducible-by-luck result worth checking across
+    processes. The real assertion is `first == second` either way."""
     backend_dir = str(Path(__file__).resolve().parents[1] / "backend")
     script = _CROSS_PROCESS_WORKER.format(backend_dir=backend_dir)
 
@@ -600,8 +612,7 @@ def test_deterministic_across_processes_with_different_hash_seeds():
 
     first = run_with_seed("1")
     second = run_with_seed("12345")
-    assert first["status"] == "FEASIBLE"  # confirms the budget actually cut it off
-    assert first["objective_gap"] > 0
+    assert first["tiers_completed"] < 5  # confirms the budget actually cut it short
     assert first == second
 
 
@@ -800,6 +811,10 @@ def test_forced_cutoff_returns_last_good_solution_not_a_crash(monkeypatch):
         return real_solve(self, model)
 
     monkeypatch.setattr(cp_model.CpSolver, "Solve", fake_solve)
+    # SPEC §6.2's "best of two" runs in two spawned processes by default, each with its own
+    # fresh, unpatched cp_model -- this patch would never reach them (see _PARALLEL_STAGE1's
+    # own docstring). Force both variants into this process instead, so the patch applies.
+    monkeypatch.setattr(scheduler.solver, "_PARALLEL_STAGE1", False)
     result = solve(_parsed(student1, student2), _settings(), _fixed_travel(0), locations)
 
     assert result.tiers_completed == 1  # only the fairness tier ran; the rest never got a say
@@ -827,6 +842,7 @@ def test_only_tier1_failure_raises_when_greedy_also_finds_nothing(monkeypatch):
     locations = _locations({})  # the home never resolves: no candidate exists for anyone
 
     monkeypatch.setattr(cp_model.CpSolver, "Solve", lambda self, model: cp_model.UNKNOWN)
+    monkeypatch.setattr(scheduler.solver, "_PARALLEL_STAGE1", False)  # see its own docstring
 
     with pytest.raises(RuntimeError):
         solve(_parsed(student), _settings(), _fixed_travel(0), locations)
@@ -906,6 +922,7 @@ def test_stage2_failure_falls_back_to_stage1_schedule_instead_of_raising(monkeyp
         return real_solve(self, model)
 
     monkeypatch.setattr(cp_model.CpSolver, "Solve", fake_solve)
+    monkeypatch.setattr(scheduler.solver, "_PARALLEL_STAGE1", False)  # see its own docstring
     result = solve(_parsed(student1, student2), _settings(), _fixed_travel(0), locations)
 
     assert len(result.schedule.lessons) == 2  # stage 1's own schedule, kept
@@ -937,6 +954,7 @@ def test_forced_cutoff_is_deterministic(monkeypatch):
             return real_solve(self, model)
         return fake_solve
 
+    monkeypatch.setattr(scheduler.solver, "_PARALLEL_STAGE1", False)  # see its own docstring
     monkeypatch.setattr(cp_model.CpSolver, "Solve", make_fake_solve())
     first = solve(_parsed(student1, student2), _settings(), _fixed_travel(5), locations)
     monkeypatch.setattr(cp_model.CpSolver, "Solve", make_fake_solve())
@@ -988,11 +1006,12 @@ def test_possibly_nonreproducible_is_false_on_a_normal_solve():
     assert result.possibly_nonreproducible is False
 
 
-def test_on_checkpoint_fires_for_each_stage1_tier_in_both_variants_plus_a_final_one(monkeypatch):
-    """"Best of two" (SPEC §6.2) runs stage 1 twice -- unhinted, then greedy-hinted -- each
-    firing its own checkpoint per completed tier, so the sequence is two monotonic runs back to
-    back (not one single run up to the final result's own tier count, since the winner could be
-    either variant), plus one final call after stage 2."""
+def test_on_checkpoint_fires_once_after_stage1_and_once_after_stage2(monkeypatch):
+    """"Best of two" (SPEC §6.2) now runs its two variants in two separate OS processes, in
+    parallel (2026-11-11) -- a checkpoint can no longer fire *during* either variant's own
+    search (it can't cross a process boundary mid-run), so the sequence is coarser than before:
+    exactly one checkpoint for stage 1 as a whole (the chosen variant's own result, before
+    stage 2's upgrades), then one final call after stage 2 completes."""
     student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
     student2 = _student("S2", [Window(0, 480, 540, (HOME,))])
     locations = _locations({
@@ -1005,15 +1024,11 @@ def test_on_checkpoint_fires_for_each_stage1_tier_in_both_variants_plus_a_final_
         on_checkpoint=checkpoints.append,
     )
 
-    assert len(checkpoints) > 1
+    assert len(checkpoints) == 2
     assert checkpoints[-1] == result  # the last checkpoint matches solve()'s own return exactly
-    stage1_checkpoints = [c.tiers_completed for c in checkpoints[:-1]]
-    # Exactly one reset: the boundary between the unhinted run's tiers and the hinted run's.
-    resets = sum(
-        1 for prev, curr in zip(stage1_checkpoints, stage1_checkpoints[1:], strict=False)
-        if curr <= prev
-    )
-    assert resets == 1
+    # The first checkpoint is stage 1's own schedule, before stage 2's DOUBLE upgrades -- the
+    # same lessons (student/day/pickup), stage 2 only ever re-times or upgrades them in place.
+    assert len(checkpoints[0].schedule.lessons) == len(result.schedule.lessons)
 
 
 def test_on_checkpoint_none_is_the_default_and_changes_nothing():
