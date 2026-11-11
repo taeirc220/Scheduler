@@ -19,20 +19,24 @@ class Severity(StrEnum):
 
 
 class LessonType(StrEnum):
-    """SPEC §3.1. Durations are settings, not constants; see `Settings.minutes_for`."""
+    """SPEC §3.1. Durations are settings, not constants; see `Settings.minutes_for`. `TEST`
+    (SPEC §6.x, added 2026-11-11) marks a driving-test block's synthetic circuit node -- never
+    a real, billable lesson, never upgraded/re-timed by stage 2, never counted in H3's per-
+    student-day cap or the fairness tier."""
 
     STANDARD = "STANDARD"
     DOUBLE = "DOUBLE"
+    TEST = "TEST"
 
 
 class LessonTypeMode(StrEnum):
     """SPEC §5.1/§6.3 (added 2026-11-10): an optional per-student override of which lesson
-    type the solver may give them -- set on the Requests screen, not remembered between weeks.
-    `AUTO` (default) is today's behaviour: the solver picks freely. `STANDARD_ONLY` means stage
-    2 never upgrades that student. `DOUBLE_ONLY` means stage 1 builds that student's candidates
-    as 80-minute DOUBLE directly (instead of STANDARD), so stage 2 has nothing further to
-    upgrade; if no DOUBLE candidate fits, the student is unscheduled, never silently downgraded
-    to STANDARD."""
+    type the solver may give them -- set on the Requests screen, remembered across weeks by
+    student ID (2026-11-11). `AUTO` (default) is today's behaviour: the solver picks freely.
+    `STANDARD_ONLY` means stage 2 never upgrades that student. `DOUBLE_ONLY` means stage 1
+    builds that student's candidates as 80-minute DOUBLE directly (instead of STANDARD), so
+    stage 2 has nothing further to upgrade; if no DOUBLE candidate fits, the student is
+    unscheduled, never silently downgraded to STANDARD."""
 
     AUTO = "AUTO"
     STANDARD_ONLY = "STANDARD_ONLY"
@@ -155,6 +159,11 @@ class Settings:
     pickup_buffer_minutes: int = 0
     travel_time_scale: float = 1.0
     solver_time_limit_seconds: int = 60
+    # Driving tests (SPEC §6.x, added 2026-11-11): per-student lesson time before the test,
+    # the test's own duration, and the drive back to the mall afterward.
+    test_lesson_minutes: int = 40
+    test_duration_minutes: int = 45
+    test_return_minutes: int = 5
 
     def minutes_for(self, lesson_type: LessonType) -> int:
         return self.standard_minutes if lesson_type == LessonType.STANDARD else self.double_minutes
@@ -196,6 +205,32 @@ class Lesson:
 @dataclass(frozen=True)
 class Schedule:
     lessons: tuple[Lesson, ...]
+
+
+@dataclass(frozen=True)
+class DrivingTest:
+    """One driving test (SPEC §6.x, added 2026-11-11): entered by the instructor before Solve,
+    for 1 or 2 students who share one physical block. The instructor picks both students up
+    together at the mall and both stay in the car for the whole block (pre-test lessons, back
+    to back, then the test itself), even though only one of them is actually being taught or
+    examined at any given moment -- so for a 2-student test, the block's start/end are the
+    *same* for both students, not two separate half-length blocks. `student_ids` is 1 or 2
+    student IDs; the instructor's own licensing-office-fixed schedule, so the block itself may
+    fall outside working hours or either student's own windows (flagged with a warning, SPEC
+    §6.x -- never an error)."""
+
+    day: int
+    test_start: int
+    student_ids: tuple[str, ...]
+
+    def block_start(self, settings: "Settings") -> int:
+        return self.test_start - settings.test_lesson_minutes * len(self.student_ids)
+
+    def test_end(self, settings: "Settings") -> int:
+        return self.test_start + settings.test_duration_minutes
+
+    def block_end(self, settings: "Settings") -> int:
+        return self.test_end(settings) + settings.test_return_minutes
 
 
 @dataclass(frozen=True)

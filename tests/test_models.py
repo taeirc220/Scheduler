@@ -5,6 +5,7 @@ No rules are checked here (that's test_rules.py) — just that the types hold th
 
 from scheduler.models import (
     DayHours,
+    DrivingTest,
     Lesson,
     LessonType,
     Location,
@@ -33,6 +34,9 @@ def test_settings_defaults_match_spec_5_1():
     assert s.pickup_buffer_minutes == 0
     assert s.travel_time_scale == 1.0
     assert s.solver_time_limit_seconds == 60
+    assert s.test_lesson_minutes == 40
+    assert s.test_duration_minutes == 45
+    assert s.test_return_minutes == 5
 
 
 def test_settings_minutes_for_lesson_type():
@@ -103,6 +107,40 @@ def test_schedule_holds_lessons_tuple():
     lesson = Lesson("S001", 0, 480, 540, LessonType.STANDARD, pickup, pickup)
     schedule = Schedule(lessons=(lesson,))
     assert schedule.lessons == (lesson,)
+
+
+# --- DrivingTest (SPEC §6.x, added 2026-11-11) ----------------------------------------------
+#
+# The instructor's own worked example: a 14:00 test -> pickup at the mall 12:40 (2 students) or
+# 13:20 (1 student), lessons back to back, test 14:00-14:45, drop at the mall 14:50.
+
+
+def test_two_student_test_block_matches_the_instructors_worked_example():
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S001", "S002"))
+    settings = _settings()
+
+    assert test.block_start(settings) == 12 * 60 + 40
+    assert test.test_end(settings) == 14 * 60 + 45
+    assert test.block_end(settings) == 14 * 60 + 50
+
+
+def test_one_student_test_block_matches_the_instructors_worked_example():
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S001",))
+    settings = _settings()
+
+    assert test.block_start(settings) == 13 * 60 + 20
+    assert test.block_end(settings) == 14 * 60 + 50
+
+
+def test_driving_test_block_durations_come_from_settings_not_constants():
+    test = DrivingTest(day=0, test_start=600, student_ids=("S001",))
+    settings = _settings(
+        test_lesson_minutes=30, test_duration_minutes=50, test_return_minutes=10,
+    )
+
+    assert test.block_start(settings) == 600 - 30
+    assert test.test_end(settings) == 600 + 50
+    assert test.block_end(settings) == 600 + 50 + 10
 
 
 def test_unscheduled_holds_student_and_reason():
