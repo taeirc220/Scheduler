@@ -795,7 +795,9 @@ def test_forced_cutoff_returns_last_good_solution_not_a_crash(monkeypatch):
 
     def fake_solve(self, model):
         calls["n"] += 1
-        if calls["n"] == 2:  # force stage 1's 2nd tier (alone-driving) to fail
+        # Call 1: unhinted fairness tier. Call 2: hinted fairness tier. Call 3: the winner's
+        # alone-driving tier (SPEC §6.2's restructure runs tiers 2-4 once, on the winner only).
+        if calls["n"] == 3:  # force the winner's alone-driving tier to fail
             return cp_model.UNKNOWN
         return real_solve(self, model)
 
@@ -901,7 +903,10 @@ def test_stage2_failure_falls_back_to_stage1_schedule_instead_of_raising(monkeyp
 
     def fake_solve(self, model):
         calls["n"] += 1
-        if calls["n"] > 5:  # stage 1 has 5 tiers; every later call is stage 2's
+        # Stage 1 now makes 6 calls total: each variant's fairness tier (2), then the winner's
+        # alone-driving/chain-overage/idle/tie-break tiers (4, SPEC §6.2's restructure). Every
+        # later call is stage 2's.
+        if calls["n"] > 6:
             return cp_model.UNKNOWN
         return real_solve(self, model)
 
@@ -932,7 +937,9 @@ def test_forced_cutoff_is_deterministic(monkeypatch):
 
         def fake_solve(self, model):
             calls["n"] += 1
-            if calls["n"] == 3:  # force stage 1's 3rd tier (chain overage) to fail
+            # Call 1: unhinted fairness tier. Call 2: hinted fairness tier. Call 3: the
+            # winner's alone-driving tier. Call 4: the winner's chain-overage tier.
+            if calls["n"] == 4:  # force the winner's chain-overage tier to fail
                 return cp_model.UNKNOWN
             return real_solve(self, model)
         return fake_solve
@@ -988,11 +995,12 @@ def test_possibly_nonreproducible_is_false_on_a_normal_solve():
     assert result.possibly_nonreproducible is False
 
 
-def test_on_checkpoint_fires_for_each_stage1_tier_in_both_variants_plus_a_final_one(monkeypatch):
-    """"Best of two" (SPEC §6.2) runs stage 1 twice -- unhinted, then greedy-hinted -- each
-    firing its own checkpoint per completed tier, so the sequence is two monotonic runs back to
-    back (not one single run up to the final result's own tier count, since the winner could be
-    either variant), plus one final call after stage 2."""
+def test_on_checkpoint_fires_only_after_the_fairness_split_plus_a_final_one(monkeypatch):
+    """"Best of two" (SPEC §6.2's restructure) runs only the fairness tier for each variant --
+    unhinted, then greedy-hinted -- before picking a winner, so no checkpoint can fire yet (it
+    wouldn't yet be clear whose schedule to report). Once the winner is chosen, its remaining
+    tiers (alone-driving, chain overage, idle, tie-break) run once, each firing its own
+    checkpoint, strictly increasing from there -- plus one final call after stage 2."""
     student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
     student2 = _student("S2", [Window(0, 480, 540, (HOME,))])
     locations = _locations({
@@ -1005,15 +1013,17 @@ def test_on_checkpoint_fires_for_each_stage1_tier_in_both_variants_plus_a_final_
         on_checkpoint=checkpoints.append,
     )
 
-    assert len(checkpoints) > 1
     assert checkpoints[-1] == result  # the last checkpoint matches solve()'s own return exactly
     stage1_checkpoints = [c.tiers_completed for c in checkpoints[:-1]]
-    # Exactly one reset: the boundary between the unhinted run's tiers and the hinted run's.
-    resets = sum(
-        1 for prev, curr in zip(stage1_checkpoints, stage1_checkpoints[1:], strict=False)
-        if curr <= prev
+    # No resets: unlike before the restructure, checkpoints only ever fire for the single
+    # winner's own continuation run, which is one monotonic sequence.
+    assert all(
+        curr > prev
+        for prev, curr in zip(stage1_checkpoints, stage1_checkpoints[1:], strict=False)
     )
-    assert resets == 1
+    if stage1_checkpoints:
+        assert stage1_checkpoints[0] >= 2  # tier 1 (fairness) already happened without a
+                                            # checkpoint; the first one reports tier 2 or later
 
 
 def test_on_checkpoint_none_is_the_default_and_changes_nothing():

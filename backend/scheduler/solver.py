@@ -651,10 +651,16 @@ _TIEBREAK_MAX_BUDGET = 3.0  # the final tie-break tier only breaks ties among al
                             # own optimum, so it never needs more than a few seconds even when a
                             # lot of budget is still unused
 
-_FAIRNESS_BUDGET_SHARE = 0.6  # the fairness tier may use at most this share of stage 1's total
-                              # budget. There's nothing before it, so this also guarantees
-                              # alone-driving (the next tier) at least 1 - 0.6 = 40% -- above
-                              # the instructor's 25% floor -- without needing its own cap.
+_FAIRNESS_VARIANT_BUDGET_SHARE = 0.6  # each stage-1 variant's fairness-only run may use at
+                              # most this share of stage 1's total budget (SPEC §6.2's
+                              # restructure, 2026-11-11) -- the same per-variant share as
+                              # before the restructure, since a smaller share (tried: 0.3)
+                              # measurably cost zero-lesson students on the real data, which
+                              # matters more than wall time. The two variants combined can
+                              # therefore use up to 2 * 0.6 = 1.2x the total budget just on
+                              # fairness before the winner's own remaining tiers run at all --
+                              # accepted deliberately; `_MIN_TIER_BUDGET` still floors whatever
+                              # is left for them even if both variants use their full share.
 
 _WALL_CLOCK_SAFETY_MULTIPLIER = 10.0  # layer 2 of SPEC §11's time budget: a secondary,
                                       # wall-clock cap set alongside the deterministic one, at
@@ -713,16 +719,21 @@ class _TierRunResult:
 
 def _run_tiers(
     model: cp_model.CpModel,
-    nodes: list[_Node],
     tiers: tuple[tuple[cp_model.LinearExpr, bool, float | None], ...],
     total_budget: float,
     on_tier_done: Callable[[cp_model.CpSolver, int], None] | None = None,
 ) -> _TierRunResult:
     """Lexicographic tier staging shared by stage 1 and stage 2: solve a tier, pin it to be at
-    least as good as what it achieved, hint the next tier with this tier's solution, repeat.
-    `tiers` is `(objective, minimize, cap)`; `cap`, if given, additionally bounds that tier's
-    own budget share. If a tier is cut short without even reaching FEASIBLE, the last tier that
-    *did* succeed is kept (`tiers_completed` says how many ran, 0 if even the first tier found
+    least as good as what it achieved, hint the next tier with this tier's *complete* solution
+    (every variable the model has -- not just each node's scheduled/start -- via the solver's
+    own response proto, SPEC §6.2, 2026-11-11 bugfix), repeat. A partial hint (just
+    scheduled/start) leaves every AddCircuit arc literal, chained/idle/overage helper variable,
+    and fairness y[s,k] bool unhinted, so CP-SAT has to re-derive the whole combinatorial
+    structure of an already-known-feasible point from scratch on the next tier -- measured: this
+    was why a later tier could fail to reach even FEASIBLE within a generous budget. `tiers` is
+    `(objective, minimize, cap)`; `cap`, if given, additionally bounds that tier's own budget
+    share. If a tier is cut short without even reaching FEASIBLE, the last tier that *did*
+    succeed is kept (`tiers_completed` says how many ran, 0 if even the first tier found
     nothing) -- never raises itself: whether "0 tiers completed" is fatal or has a fallback is
     the caller's call, not this shared loop's (stage 1 has none; stage 2 falls back to stage
     1's own schedule)."""
@@ -761,9 +772,12 @@ def _run_tiers(
             on_tier_done(solver, tier_index)
 
         model.ClearHints()
-        for node in nodes:
-            model.AddHint(node.scheduled, solver.Value(node.scheduled))
-            model.AddHint(node.start, solver.Value(node.start))
+        full_solution = solver.ResponseProto().solution
+        if full_solution:  # empty when the response carries no solution at all (shouldn't
+                            # happen here, since status is already known to be OPTIMAL/FEASIBLE)
+            hint = model.Proto().solution_hint
+            hint.vars.extend(range(len(full_solution)))
+            hint.values.extend(full_solution)
         if minimize:
             model.Add(objective <= solver.Value(objective))
         else:
@@ -775,6 +789,46 @@ def _run_tiers(
         possibly_nonreproducible=possibly_nonreproducible,
         all_optimal=all_optimal, worst_gap=worst_gap, last_good_solver=last_good_solver,
     )
+
+
+@dataclass
+class _Stage1FairnessResult:
+    """One variant's fairness-tier-only run (SPEC §6.2's restructure, 2026-11-11): tiers 2-4 and
+    the tie-break no longer run per variant -- only the fairness tier does, so the loser's share
+    of stage 1's budget is never spent on tiers whose result gets thrown away. `model`/`nodes`/
+    `pair_chain` are the winner's own, continued (not rebuilt) by the single post-selection run
+    of the remaining tiers."""
+
+    result: _TierRunResult
+    winning: list[tuple[int, Candidate, int]]
+    chain_resolved: dict[tuple[int, int], bool]
+    model: cp_model.CpModel
+    nodes: list[_Node]
+    pair_chain: dict[tuple[int, int], object]
+    used_greedy_floor: bool
+    max_days_by_student: dict[str, int]
+    max_k: int
+    num_students: int
+    tier2: cp_model.LinearExpr
+    tier3: cp_model.LinearExpr
+    tier4: cp_model.LinearExpr
+    tier_tiebreak: cp_model.LinearExpr
+
+
+def _extract_schedule(
+    solver: cp_model.CpSolver, nodes: list[_Node], pair_chain: dict[tuple[int, int], object],
+) -> tuple[list[tuple[int, Candidate, int]], dict[tuple[int, int], bool]]:
+    winning: list[tuple[int, Candidate, int]] = []
+    for idx, node in enumerate(nodes):
+        if solver.Value(node.scheduled):
+            winning.append((idx, node.candidate, solver.Value(node.start)))
+    chain_resolved: dict[tuple[int, int], bool] = {}
+    for (i, j), value in pair_chain.items():
+        if solver.Value(nodes[i].scheduled) and solver.Value(nodes[j].scheduled):
+            chain_resolved[(i, j)] = value if isinstance(value, bool) else bool(
+                solver.Value(value)
+            )
+    return winning, chain_resolved
 
 
 def _solve_stage1(
@@ -790,12 +844,17 @@ def _solve_stage1(
 ]:
     """SPEC §6.2's fragility fix, "best of two": the unhinted model (CP-SAT's own unaided
     search -- what ran before this fix) and the greedy-hinted model (hard floor + hint, SPEC
-    §6.2's first fragility fix) are each run in full, and whichever actually scores better on
-    the fairness tier wins (ties: more lessons, then less alone-driving) -- never averaged or
-    split-budgeted, since either variant alone was measured to be the *worse* choice on some
-    real input (unhinted collapsed on the real week's repaired-home scenario; hinted stuck well
-    below the unhinted baseline on the fixture). Both run with the *same* full
-    `solver_time_limit_seconds` budget, so this roughly doubles stage 1's wall time."""
+    §6.2's first fragility fix) each run *only the fairness tier*, and whichever scores better on
+    it (ties: more lessons, then less alone-driving, all read straight off that tier's own
+    solution) wins -- never averaged or split-budgeted, since either variant alone was measured
+    to be the *worse* choice on some real input (unhinted collapsed on the real week's
+    repaired-home scenario; hinted stuck well below the unhinted baseline on the fixture). The
+    remaining tiers (alone-driving, chain overage, idle, tie-break) then run once, on the
+    winner's own model only, with the rest of stage 1's budget: previously every variant ran all
+    five tiers, so the loser's tiers 2-4 were pure waste that starved the winner's own tiers 2-4
+    of budget (measured: neither variant ever got past tier 1 within a 60s-per-variant budget).
+    `on_tier_done` only fires for tiers after the fairness split, since a mid-fairness-tier
+    checkpoint can't yet say which variant will win."""
     # Local import: greedy.py imports from this module (build_candidates etc.), so importing it
     # back at module level would be circular -- deferred here instead.
     from scheduler.greedy import greedy_solve
@@ -812,39 +871,24 @@ def _solve_stage1(
         _t1 - _t0, len(standard_candidates), _t2 - _t1,
     )
 
-    def run_variant(greedy_lessons: tuple[Lesson, ...]) -> tuple[
-        _TierRunResult, list[tuple[int, Candidate, int]], dict[tuple[int, int], object],
-        list[_Node], bool, int, int, int,
-    ]:
+    def run_fairness_tier(greedy_lessons: tuple[Lesson, ...]) -> _Stage1FairnessResult:
         model, nodes, tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain, \
             greedy_floor_value, greedy_winning, greedy_chain_resolved, max_days_by_student, \
             max_k, num_students = _build_stage1_model(
                 standard_candidates, settings, travel_minutes, locked_lessons, greedy_lessons,
             )
 
-        total_budget = settings.solver_time_limit_seconds
-        tiers = (
-            (tier_fairness, False, total_budget * _FAIRNESS_BUDGET_SHARE),
-            (tier2, True, None), (tier3, True, None), (tier4, True, None),
-            (tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
-        )
-        wrapped = (lambda solver, idx: on_tier_done(solver, nodes, idx)) if on_tier_done else None
-        result = _run_tiers(model, nodes, tiers, total_budget, wrapped)
+        fairness_budget = settings.solver_time_limit_seconds * _FAIRNESS_VARIANT_BUDGET_SHARE
+        result = _run_tiers(model, ((tier_fairness, False, None),), fairness_budget)
 
         winning: list[tuple[int, Candidate, int]] = []
         chain_resolved: dict[tuple[int, int], bool] = {}
         achieved_fairness: int | None = None
         if result.last_good_solver is not None:
-            solver = result.last_good_solver
-            achieved_fairness = solver.Value(tier_fairness)
-            for idx, node in enumerate(nodes):
-                if solver.Value(node.scheduled):
-                    winning.append((idx, node.candidate, solver.Value(node.start)))
-            for (i, j), value in pair_chain.items():
-                if solver.Value(nodes[i].scheduled) and solver.Value(nodes[j].scheduled):
-                    chain_resolved[(i, j)] = value if isinstance(value, bool) else bool(
-                        solver.Value(value)
-                    )
+            achieved_fairness = result.last_good_solver.Value(tier_fairness)
+            winning, chain_resolved = _extract_schedule(
+                result.last_good_solver, nodes, pair_chain,
+            )
 
         # Safety net (only meaningful for the greedy-hinted variant): the hard floor should make
         # this unreachable, but if it still ends up worse than greedy for any reason (including
@@ -855,24 +899,26 @@ def _solve_stage1(
         if used_greedy_floor:
             winning, chain_resolved = greedy_winning, greedy_chain_resolved
 
-        return result, winning, chain_resolved, nodes, used_greedy_floor, \
-            max_days_by_student, max_k, num_students
+        return _Stage1FairnessResult(
+            result=result, winning=winning, chain_resolved=chain_resolved, model=model,
+            nodes=nodes, pair_chain=pair_chain, used_greedy_floor=used_greedy_floor,
+            max_days_by_student=max_days_by_student, max_k=max_k, num_students=num_students,
+            tier2=tier2, tier3=tier3, tier4=tier4, tier_tiebreak=tier_tiebreak,
+        )
 
     _t3 = time.monotonic()
-    unhinted = run_variant(())
+    unhinted = run_fairness_tier(())
     _t4 = time.monotonic()
-    hinted = run_variant(greedy_result.schedule.lessons)
+    hinted = run_fairness_tier(greedy_result.schedule.lessons)
     _t5 = time.monotonic()
     logging.info(
-        "stage 1 best-of-two: %.1fs unhinted run (%d tiers), %.1fs hinted run (%d tiers)",
-        _t4 - _t3, unhinted[0].tiers_completed, _t5 - _t4, hinted[0].tiers_completed,
+        "stage 1 fairness tier: %.1fs unhinted (%d tiers), %.1fs hinted (%d tiers)",
+        _t4 - _t3, unhinted.result.tiers_completed, _t5 - _t4, hinted.result.tiers_completed,
     )
 
-    def score(variant: tuple) -> tuple[int, int, float]:
-        _result, winning, chain_resolved, _nodes, _floor, max_days_by_student, max_k, \
-            num_students = variant
+    def score(variant: _Stage1FairnessResult) -> tuple[int, int, float]:
         by_day: dict[int, list[tuple[int, Candidate, int]]] = defaultdict(list)
-        for idx, cand, start in winning:
+        for idx, cand, start in variant.winning:
             by_day[cand.day].append((idx, cand, start))
         for items in by_day.values():
             items.sort(key=lambda item: item[2])
@@ -884,31 +930,89 @@ def _solve_stage1(
                 if pos == 0:
                     continue
                 prev_idx, prev_cand, _ = items[pos - 1]
-                if chain_resolved.get((prev_idx, idx), False):
+                if variant.chain_resolved.get((prev_idx, idx), False):
                     continue
                 drive = drive_minutes(prev_cand.drop, cand.pickup, travel_minutes, settings)
                 if drive is not None:
                     alone_minutes += drive
         fairness = sum(
-            (num_students + 1) ** (max_k - k)
-            for sid in max_days_by_student
-            for k in range(1, min(counts.get(sid, 0), max_days_by_student[sid]) + 1)
+            (variant.num_students + 1) ** (variant.max_k - k)
+            for sid in variant.max_days_by_student
+            for k in range(1, min(counts.get(sid, 0), variant.max_days_by_student[sid]) + 1)
         )
-        return (fairness, len(winning), -alone_minutes)
+        return (fairness, len(variant.winning), -alone_minutes)
 
     chosen = hinted if score(hinted) > score(unhinted) else unhinted
-    result, winning, chain_resolved, nodes, used_greedy_floor, *_ = chosen
 
-    # Report the total work across both variants, not just the winner's -- that's the real cost
-    # of this fix, and the caller (solve()'s `deterministic_time_used`) should reflect it.
-    result = dataclass_replace(
-        result,
+    _t6 = time.monotonic()
+    if chosen.used_greedy_floor or chosen.result.tiers_completed == 0:
+        # Either greedy's own schedule stands as-is (no CP-SAT fairness solution to continue
+        # from), or the fairness tier itself found nothing at all -- either way, there is no
+        # winner's model worth spending the rest of the budget on.
+        final_result = chosen.result
+        winning, chain_resolved, nodes = chosen.winning, chosen.chain_resolved, chosen.nodes
+    else:
+        remaining_budget = max(
+            _MIN_TIER_BUDGET,
+            settings.solver_time_limit_seconds - (
+                unhinted.result.deterministic_time_used + hinted.result.deterministic_time_used
+            ),
+        )
+        # rest's own tier index is 0-based within (tier2, tier3, tier4, tiebreak); the fairness
+        # tier already took slot 0 in the overall 5-tier numbering, so shift by one.
+        wrapped = (
+            (lambda solver, idx: on_tier_done(solver, chosen.nodes, idx + 1)) if on_tier_done
+            else None
+        )
+        rest = _run_tiers(
+            chosen.model,
+            (
+                (chosen.tier2, True, None), (chosen.tier3, True, None),
+                (chosen.tier4, True, None),
+                (chosen.tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
+            ),
+            remaining_budget, wrapped,
+        )
+        if rest.tiers_completed > 0:
+            winning, chain_resolved = _extract_schedule(
+                rest.last_good_solver, chosen.nodes, chosen.pair_chain,
+            )
+        else:
+            # The fairness tier's own solution stands -- the same "keep the last good tier"
+            # rule `_run_tiers` itself uses when a later tier fails to even reach FEASIBLE.
+            winning, chain_resolved = chosen.winning, chosen.chain_resolved
+        nodes = chosen.nodes
+        final_result = _TierRunResult(
+            tiers_completed=1 + rest.tiers_completed,
+            tiers_total=1 + rest.tiers_total,
+            deterministic_time_used=rest.deterministic_time_used,  # combined with both
+                                                                    # variants' below
+            possibly_nonreproducible=(
+                chosen.result.possibly_nonreproducible or rest.possibly_nonreproducible
+            ),
+            all_optimal=chosen.result.all_optimal and rest.all_optimal,
+            worst_gap=max(chosen.result.worst_gap, rest.worst_gap),
+            last_good_solver=rest.last_good_solver if rest.tiers_completed > 0 else None,
+        )
+    _t7 = time.monotonic()
+    logging.info(
+        "stage 1 remaining tiers (winner only): %.1fs, %d tiers",
+        _t7 - _t6, max(0, final_result.tiers_completed - 1),
+    )
+
+    # Report the total work across both fairness runs plus the winner's continuation -- that's
+    # the real cost of this fix, and the caller (solve()'s `deterministic_time_used`) should
+    # reflect it.
+    skipped_rest = chosen.used_greedy_floor or chosen.result.tiers_completed == 0
+    final_result = dataclass_replace(
+        final_result,
         deterministic_time_used=(
-            unhinted[0].deterministic_time_used + hinted[0].deterministic_time_used
+            unhinted.result.deterministic_time_used + hinted.result.deterministic_time_used
+            + (0.0 if skipped_rest else final_result.deterministic_time_used)
         ),
     )
 
-    return result, winning, chain_resolved, nodes, used_greedy_floor
+    return final_result, winning, chain_resolved, nodes, chosen.used_greedy_floor
 
 
 def _lessons_from_stage1(
@@ -1086,7 +1190,7 @@ def _solve_stage2(
     # finding nothing should not happen -- but if it ever does (a solver quirk, not a model
     # that's actually infeasible), fail safe to stage 1's schedule verbatim rather than losing
     # the whole solve to it (the job must never vanish a user's run without a usable result).
-    result = _run_tiers(model, [], tiers, settings.solver_time_limit_seconds)
+    result = _run_tiers(model, tiers, settings.solver_time_limit_seconds)
     if result.last_good_solver is None:
         return _lessons_from_stage1(winning, chain_resolved, locked_indices), True
     solver = result.last_good_solver
