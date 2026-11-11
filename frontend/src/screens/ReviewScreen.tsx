@@ -141,6 +141,7 @@ function LessonRow({
         </select>
         <input
           type="time"
+          dir="ltr"
           value={moveStart}
           onChange={(event) => setMoveStart(event.target.value)}
         />
@@ -230,7 +231,7 @@ function AddLessonForm({
           </option>
         ))}
       </select>
-      <input type="time" value={start} onChange={(event) => setStart(event.target.value)} />
+      <input type="time" dir="ltr" value={start} onChange={(event) => setStart(event.target.value)} />
       <select value={pickup} onChange={(event) => setPickup(event.target.value)}>
         {PLACES.map((p) => (
           <option key={p} value={p}>

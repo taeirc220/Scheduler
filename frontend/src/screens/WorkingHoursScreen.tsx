@@ -74,31 +74,157 @@ function DayHoursDisplay({ hours, blocked }: { hours: DayHours | null; blocked: 
   )
 }
 
+/** Keeps a local draft while the instructor edits, and only calls `save` on blur (SPEC §2:
+ * a per-keystroke save against a value bound straight to the reloaded server state made the
+ * field reset mid-typing -- the browser's native time input only reports a complete "HH:MM"
+ * once every segment is filled, so every incomplete keystroke used to send a NaN that the
+ * backend rejected, snapping the field back to its old value). An incomplete `event.target.value`
+ * (`""`) is ignored outright, never turned into NaN. A locally-invalid combination (latest
+ * before earliest) is caught before even calling `save`, so the typed value is never discarded
+ * for it either. */
 function DayHoursInputs({
-  hours, onChange,
+  hours, save,
 }: {
   hours: DayHours
-  onChange: (hours: DayHours) => void
+  save: (hours: DayHours) => Promise<string | null>
 }) {
+  const [draft, setDraft] = useState(hours)
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  async function commit() {
+    if (draft.latest_start < draft.earliest_start) {
+      setError('שעת ההתחלה האחרונה צריכה להיות אחרי שעת ההתחלה הראשונה')
+      return
+    }
+    setError('')
+    setSaving(true)
+    const message = await save(draft)
+    setSaving(false)
+    if (message) setError(message)
+  }
+
   return (
     <span>
       משעה{' '}
       <input
         type="time"
-        value={minutesToTimeInput(hours.earliest_start)}
-        onChange={(event) => onChange({
-          ...hours, earliest_start: timeInputToMinutes(event.target.value),
-        })}
+        dir="ltr"
+        disabled={saving}
+        value={minutesToTimeInput(draft.earliest_start)}
+        onChange={(event) => {
+          if (!event.target.value) return // incomplete while typing -- not NaN, not a reset
+          const value = event.target.value
+          setDraft((prev) => ({ ...prev, earliest_start: timeInputToMinutes(value) }))
+        }}
+        onBlur={() => void commit()}
       />
       {' '}שיעור אחרון לא יאוחר מ-{' '}
       <input
         type="time"
-        value={minutesToTimeInput(hours.latest_start)}
-        onChange={(event) => onChange({
-          ...hours, latest_start: timeInputToMinutes(event.target.value),
-        })}
+        dir="ltr"
+        disabled={saving}
+        value={minutesToTimeInput(draft.latest_start)}
+        onChange={(event) => {
+          if (!event.target.value) return
+          const value = event.target.value
+          setDraft((prev) => ({ ...prev, latest_start: timeInputToMinutes(value) }))
+        }}
+        onBlur={() => void commit()}
       />
+      {error && <span role="alert"> {error}</span>}
     </span>
+  )
+}
+
+/** Same local-draft-until-blur pattern as `DayHoursInputs`, for one blocked range. */
+function BlockedRangeInputs({
+  range, onSave, onRemove,
+}: {
+  range: WorkingHoursRange
+  onSave: (range: WorkingHoursRange) => Promise<string | null>
+  onRemove: () => void
+}) {
+  const [draft, setDraft] = useState(range)
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  async function commit() {
+    if (draft.end <= draft.start) {
+      setError('שעת הסיום צריכה להיות אחרי שעת ההתחלה')
+      return
+    }
+    setError('')
+    setSaving(true)
+    const message = await onSave(draft)
+    setSaving(false)
+    if (message) setError(message)
+  }
+
+  return (
+    <li>
+      שעות חסומות:{' '}
+      <input
+        type="time"
+        dir="ltr"
+        disabled={saving}
+        value={minutesToTimeInput(draft.start)}
+        onChange={(event) => {
+          if (!event.target.value) return
+          const value = event.target.value
+          setDraft((prev) => ({ ...prev, start: timeInputToMinutes(value) }))
+        }}
+        onBlur={() => void commit()}
+      />
+      {' – '}
+      <input
+        type="time"
+        dir="ltr"
+        disabled={saving}
+        value={minutesToTimeInput(draft.end)}
+        onChange={(event) => {
+          if (!event.target.value) return
+          const value = event.target.value
+          setDraft((prev) => ({ ...prev, end: timeInputToMinutes(value) }))
+        }}
+        onBlur={() => void commit()}
+      />
+      <button onClick={onRemove}>הסר</button>
+      {error && <span role="alert"> {error}</span>}
+    </li>
+  )
+}
+
+/** The week-start date: a native date picker only ever reports a complete ISO date (or ""),
+ * so there's no NaN-on-partial-input risk here the way there is for time -- but the field still
+ * keeps its own draft and its own inline error, for the same "never overwrite what the
+ * instructor just picked with reloaded state" reason. */
+function WeekStartInput({
+  weekStart, onChange,
+}: {
+  weekStart: string
+  onChange: (value: string) => Promise<string | null>
+}) {
+  const [draft, setDraft] = useState(weekStart)
+  const [error, setError] = useState('')
+
+  return (
+    <label>
+      תחילת השבוע (יום ראשון):{' '}
+      <input
+        type="date"
+        dir="ltr"
+        value={draft}
+        onChange={(event) => {
+          const value = event.target.value
+          setDraft(value)
+          if (!value) return
+          setError('')
+          void onChange(value).then((message) => setError(message ?? ''))
+        }}
+      />
+      {error && <span role="alert"> {error}</span>}
+    </label>
   )
 }
 
@@ -126,59 +252,69 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
       .catch(() => setLoadError('תקלת תקשורת עם השרת'))
   }, [])
 
-  async function saveBlocks(updated: DayRanges) {
-    setError('')
-    setBlocks(updated) // optimistic -- this is the instructor's own input
+  async function saveBlocks(updated: DayRanges): Promise<string | null> {
     try {
       const result = await setBlockedRanges(updated)
-      if (isError(result)) {
-        setError(result.error)
-      } else {
-        setSummary(result)
-      }
+      if (isError(result)) return result.error
+      setBlocks(updated)
+      setSummary(result)
+      return null
     } catch {
-      setError('תקלת תקשורת עם השרת')
+      return 'תקלת תקשורת עם השרת'
     }
-  }
-
-  function updateBlock(day: number, index: number, field: 'start' | 'end', value: string) {
-    if (blocks === null) return
-    const minutes = timeInputToMinutes(value)
-    const ranges = blocks[day].map((r, i) => (i === index ? { ...r, [field]: minutes } : r))
-    void saveBlocks({ ...blocks, [day]: ranges })
   }
 
   function addBlock(day: number) {
     if (blocks === null) return
     const ranges = [...blocks[day], { start: 12 * 60, end: 13 * 60 }]
-    void saveBlocks({ ...blocks, [day]: ranges })
+    void saveBlocks({ ...blocks, [day]: ranges }).then((message) => {
+      if (message) setError(message)
+    })
   }
 
   function removeBlock(day: number, index: number) {
     if (blocks === null) return
     const ranges = blocks[day].filter((_, i) => i !== index)
-    void saveBlocks({ ...blocks, [day]: ranges })
+    void saveBlocks({ ...blocks, [day]: ranges }).then((message) => {
+      if (message) setError(message)
+    })
   }
 
-  async function saveDayHours(day: number, hours: DayHours) {
-    setError('')
+  async function saveBlockRange(
+    day: number, index: number, range: WorkingHoursRange,
+  ): Promise<string | null> {
+    if (blocks === null) return null
+    const ranges = blocks[day].map((r, i) => (i === index ? range : r))
+    return saveBlocks({ ...blocks, [day]: ranges })
+  }
+
+  async function saveDayHours(day: number, hours: DayHours): Promise<string | null> {
     try {
       const result = await setDayHours(day, hours)
-      if (isError(result)) {
-        setError(result.error)
-      } else {
-        setSummary(result)
-      }
+      if (isError(result)) return result.error
+      setSummary(result)
+      return null
     } catch {
-      setError('תקלת תקשורת עם השרת')
+      return 'תקלת תקשורת עם השרת'
     }
   }
 
-  async function saveFriday(enabled: boolean, hours: DayHours) {
-    setError('')
-    setFridayHoursState(hours) // optimistic
+  async function saveFridayHours(hours: DayHours): Promise<string | null> {
     try {
-      const result = await setFriday(enabled, hours)
+      const result = await setFriday(true, hours)
+      if (isError(result)) return result.error
+      setFridayHoursState(hours)
+      setSummary(result)
+      return null
+    } catch {
+      return 'תקלת תקשורת עם השרת'
+    }
+  }
+
+  async function handleFridayToggle(enabled: boolean) {
+    setError('')
+    try {
+      const result = await setFriday(enabled, fridayHours)
       if (isError(result)) {
         setError(result.error)
       } else {
@@ -189,19 +325,15 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
     }
   }
 
-  async function handleWeekStartChange(value: string) {
-    if (!value) return
-    setError('')
+  async function handleWeekStartChange(value: string): Promise<string | null> {
     const snapped = snapToSunday(value)
     try {
       const result = await setWeekStart(snapped)
-      if (isError(result)) {
-        setError(result.error)
-      } else {
-        setSummary(result)
-      }
+      if (isError(result)) return result.error
+      setSummary(result)
+      return null
     } catch {
-      setError('תקלת תקשורת עם השרת')
+      return 'תקלת תקשורת עם השרת'
     }
   }
 
@@ -232,14 +364,7 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
     <section>
       <h2>שעות עבודה השבוע</h2>
       <p>
-        <label>
-          תחילת השבוע (יום ראשון):{' '}
-          <input
-            type="date"
-            value={summary.week_start}
-            onChange={(event) => void handleWeekStartChange(event.target.value)}
-          />
-        </label>
+        <WeekStartInput weekStart={summary.week_start} onChange={handleWeekStartChange} />
       </p>
       <p>
         לכל יום: משעה מסוימת ועד לשעת התחלה אחרונה לשיעור (שיעור יכול להסתיים מאוחר יותר).
@@ -253,26 +378,17 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
           <p>
             <DayHoursInputs
               hours={summary.defaults[String(day)] ?? { earliest_start: 0, latest_start: 0 }}
-              onChange={(hours) => void saveDayHours(day, hours)}
+              save={(hours) => saveDayHours(day, hours)}
             />
           </p>
           <ul>
             {blocks[day].map((range, index) => (
-              <li key={index}>
-                שעות חסומות:{' '}
-                <input
-                  type="time"
-                  value={minutesToTimeInput(range.start)}
-                  onChange={(event) => updateBlock(day, index, 'start', event.target.value)}
-                />
-                {' – '}
-                <input
-                  type="time"
-                  value={minutesToTimeInput(range.end)}
-                  onChange={(event) => updateBlock(day, index, 'end', event.target.value)}
-                />
-                <button onClick={() => removeBlock(day, index)}>הסר</button>
-              </li>
+              <BlockedRangeInputs
+                key={index}
+                range={range}
+                onSave={(updated) => saveBlockRange(day, index, updated)}
+                onRemove={() => removeBlock(day, index)}
+              />
             ))}
           </ul>
           <button onClick={() => addBlock(day)}>הוסף שעות חסומות</button>
@@ -286,7 +402,7 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
             <input
               type="checkbox"
               checked={summary.friday_enabled}
-              onChange={(event) => void saveFriday(event.target.checked, fridayHours)}
+              onChange={(event) => void handleFridayToggle(event.target.checked)}
             />
             {' '}עבודה ביום שישי
           </label>
@@ -294,28 +410,16 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
         {summary.friday_enabled && (
           <>
             <p>
-              <DayHoursInputs
-                hours={fridayHours}
-                onChange={(hours) => void saveFriday(true, hours)}
-              />
+              <DayHoursInputs hours={fridayHours} save={saveFridayHours} />
             </p>
             <ul>
               {blocks[FRIDAY].map((range, index) => (
-                <li key={index}>
-                  שעות חסומות:{' '}
-                  <input
-                    type="time"
-                    value={minutesToTimeInput(range.start)}
-                    onChange={(event) => updateBlock(FRIDAY, index, 'start', event.target.value)}
-                  />
-                  {' – '}
-                  <input
-                    type="time"
-                    value={minutesToTimeInput(range.end)}
-                    onChange={(event) => updateBlock(FRIDAY, index, 'end', event.target.value)}
-                  />
-                  <button onClick={() => removeBlock(FRIDAY, index)}>הסר</button>
-                </li>
+                <BlockedRangeInputs
+                  key={index}
+                  range={range}
+                  onSave={(updated) => saveBlockRange(FRIDAY, index, updated)}
+                  onRemove={() => removeBlock(FRIDAY, index)}
+                />
               ))}
             </ul>
             <button onClick={() => addBlock(FRIDAY)}>הוסף שעות חסומות</button>
