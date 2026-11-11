@@ -9,6 +9,7 @@ from pathlib import Path
 
 from scheduler.models import (
     DayHours,
+    DrivingTest,
     Issue,
     Lesson,
     LessonType,
@@ -601,6 +602,127 @@ def test_chained_legs_own_start_still_bounded_by_earliest_start():
 
 
 def test_valid_schedule_has_no_issues():
+    student = _student("S1", [Window(0, 480, 540, (HOME,))])
+    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    assert issues == []
+
+
+# --- driving tests (SPEC §6.x, added 2026-11-11) --------------------------------------------
+
+
+def test_a_schedule_with_a_driving_test_and_no_other_issues_is_clean():
+    settings = _settings()
+    student1 = _student("S1", [Window(2, 12 * 60 + 40, 14 * 60 + 50, (MALL,))])
+    student2 = _student("S2", [Window(2, 12 * 60 + 40, 14 * 60 + 50, (MALL,))])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1", "S2"))
+    issues = validate(
+        Schedule(()), _parsed(student1, student2), settings, driving_tests=(test,),
+    )
+    assert issues == []
+
+
+def test_two_tests_on_the_same_day_with_overlapping_blocks_is_an_error():
+    settings = _settings()
+    test1 = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))  # block 13:20-14:50
+    test2 = DrivingTest(day=2, test_start=14 * 60 + 30, student_ids=("S2",))  # 13:50-15:20
+    issues = validate(Schedule(()), _parsed(), settings, driving_tests=(test1, test2))
+    assert "TEST_OVERLAP" in _codes(issues)
+    assert [i for i in issues if i.code == "TEST_OVERLAP"][0].severity == Severity.ERROR
+
+
+def test_two_tests_on_the_same_day_back_to_back_do_not_overlap():
+    settings = _settings()
+    test1 = DrivingTest(day=2, test_start=13 * 60, student_ids=("S1",))  # block 12:20-13:50
+    test2 = DrivingTest(day=2, test_start=14 * 60 + 40, student_ids=("S2",))  # block 14:00-15:30
+    issues = validate(Schedule(()), _parsed(), settings, driving_tests=(test1, test2))
+    assert "TEST_OVERLAP" not in _codes(issues)
+
+
+def test_two_tests_on_different_days_never_overlap_even_at_the_same_clock_time():
+    settings = _settings()
+    test1 = DrivingTest(day=1, test_start=14 * 60, student_ids=("S1",))
+    test2 = DrivingTest(day=2, test_start=14 * 60, student_ids=("S2",))
+    issues = validate(Schedule(()), _parsed(), settings, driving_tests=(test1, test2))
+    assert "TEST_OVERLAP" not in _codes(issues)
+
+
+def test_test_outside_working_hours_is_a_warning_not_an_error():
+    # A day with no working hours configured at all (e.g. Friday, off by default).
+    settings = _settings(working_hours={day: _OPEN_DAY for day in range(5)})  # no day 5
+    test = DrivingTest(day=5, test_start=14 * 60, student_ids=("S1",))
+    student = _student("S1", [Window(5, 0, 24 * 60, (MALL,))])
+    issues = validate(Schedule(()), _parsed(student), settings, driving_tests=(test,))
+    matching = [i for i in issues if i.code == "TEST_OUTSIDE_WORKING_HOURS"]
+    assert len(matching) == 1
+    assert matching[0].severity == Severity.WARNING
+
+
+def test_test_inside_working_hours_has_no_warning():
+    settings = _settings()  # every day wide open
+    student = _student("S1", [Window(2, 0, 24 * 60, (MALL,))])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+    issues = validate(Schedule(()), _parsed(student), settings, driving_tests=(test,))
+    assert "TEST_OUTSIDE_WORKING_HOURS" not in _codes(issues)
+
+
+def test_test_overlapping_a_blocked_range_is_a_warning():
+    blocked_day = DayHours(0, 24 * 60, blocked=(WorkingRange(13 * 60, 15 * 60),))
+    settings = _settings(working_hours={
+        0: _OPEN_DAY, 1: _OPEN_DAY, 2: blocked_day, 3: _OPEN_DAY, 4: _OPEN_DAY, 5: _OPEN_DAY,
+    })
+    student = _student("S1", [Window(2, 0, 24 * 60, (MALL,))])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))  # block 13:20-14:50
+    issues = validate(Schedule(()), _parsed(student), settings, driving_tests=(test,))
+    assert "TEST_OUTSIDE_WORKING_HOURS" in _codes(issues)
+
+
+def test_test_outside_a_students_own_window_is_a_warning():
+    settings = _settings()
+    # The student's only window doesn't cover the mall at the test's block time at all.
+    student = _student("S1", [Window(2, 0, 60, (MALL,))])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+    issues = validate(Schedule(()), _parsed(student), settings, driving_tests=(test,))
+    matching = [i for i in issues if i.code == "TEST_OUTSIDE_STUDENT_WINDOW"]
+    assert len(matching) == 1
+    assert matching[0].severity == Severity.WARNING
+    assert matching[0].student_id == "S1"
+
+
+def test_test_inside_a_students_own_window_has_no_warning():
+    settings = _settings()
+    student = _student("S1", [Window(2, 12 * 60, 15 * 60, (MALL,))])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+    issues = validate(Schedule(()), _parsed(student), settings, driving_tests=(test,))
+    assert "TEST_OUTSIDE_STUDENT_WINDOW" not in _codes(issues)
+
+
+def test_a_students_window_in_a_different_place_than_the_mall_does_not_count():
+    settings = _settings()
+    student = _student("S1", [Window(2, 0, 24 * 60, (HOME,))])  # covers the time, wrong place
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+    issues = validate(Schedule(()), _parsed(student), settings, driving_tests=(test,))
+    assert "TEST_OUTSIDE_STUDENT_WINDOW" in _codes(issues)
+
+
+def test_a_two_student_test_checks_both_students_windows_independently():
+    settings = _settings()
+    fits = _student("S1", [Window(2, 12 * 60, 15 * 60, (MALL,))])
+    does_not_fit = _student("S2", [Window(2, 0, 60, (MALL,))])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1", "S2"))
+    issues = validate(Schedule(()), _parsed(fits, does_not_fit), settings, driving_tests=(test,))
+    matching = [i for i in issues if i.code == "TEST_OUTSIDE_STUDENT_WINDOW"]
+    assert [i.student_id for i in matching] == ["S2"]
+
+
+def test_a_test_for_a_student_not_in_parsed_is_skipped_not_a_crash():
+    settings = _settings()
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("GHOST",))
+    issues = validate(Schedule(()), _parsed(), settings, driving_tests=(test,))
+    assert "TEST_OUTSIDE_STUDENT_WINDOW" not in _codes(issues)
+
+
+def test_no_driving_tests_is_the_default_and_adds_no_issues():
     student = _student("S1", [Window(0, 480, 540, (HOME,))])
     lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
     issues = validate(Schedule((lesson,)), _parsed(student), _settings())

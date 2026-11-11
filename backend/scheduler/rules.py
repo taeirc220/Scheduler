@@ -6,8 +6,10 @@ tests all call it. No rule is implemented anywhere else.
 Checks, in the order `validate()` runs them: lesson shape (duration and drop place match the
 lesson's type), H1 (window fit), H2 (one car: overlap, chained consistency and leg length,
 unchained gap), H3 (per student), H4 (locked lessons), H5 (verified location), H6 (working
-hours). `travel_minutes` is required for H2's drive-time checks; a caller that doesn't supply it
-gets every other rule checked, with those skipped.
+hours), driving tests (SPEC §6.x: overlapping tests are an error; a test block outside working
+hours or a student's own window is only a warning -- the licensing office's schedule is fixed,
+not something the instructor controls). `travel_minutes` is required for H2's drive-time checks;
+a caller that doesn't supply it gets every other rule checked, with those skipped.
 """
 
 import math
@@ -15,10 +17,12 @@ from collections import defaultdict
 from collections.abc import Callable
 
 from scheduler.models import (
+    DrivingTest,
     Issue,
     Lesson,
     Location,
     ParseResult,
+    Place,
     Schedule,
     Settings,
     Severity,
@@ -287,12 +291,73 @@ def _check_working_hours(schedule: Schedule, settings: Settings) -> list[Issue]:
     return issues
 
 
+def _check_test_overlap(
+    driving_tests: tuple[DrivingTest, ...], settings: Settings,
+) -> list[Issue]:
+    """SPEC §6.x: two driving tests whose blocks overlap (on the same day) is an error -- the
+    instructor has one car, so this can never actually happen in real life, unlike a test's
+    block falling outside working hours or a student's own window (which is just how the
+    licensing office's schedule sometimes lands, SPEC §6.x -- a warning there, not an error)."""
+    issues: list[Issue] = []
+    by_day: dict[int, list[DrivingTest]] = defaultdict(list)
+    for test in driving_tests:
+        by_day[test.day].append(test)
+    for day, tests in by_day.items():
+        for i, a in enumerate(tests):
+            a_start, a_end = a.block_start(settings), a.block_end(settings)
+            for b in tests[i + 1:]:
+                b_start, b_end = b.block_start(settings), b.block_end(settings)
+                if a_start < b_end and b_start < a_end:
+                    issues.append(Issue(
+                        Severity.ERROR, "TEST_OVERLAP",
+                        detail=f"day {day}: two tests' blocks overlap",
+                    ))
+    return issues
+
+
+def _check_test_bounds(
+    driving_tests: tuple[DrivingTest, ...], parsed: ParseResult, settings: Settings,
+) -> list[Issue]:
+    """SPEC §6.x: a driving test is fixed by the licensing office, so it's allowed to fall
+    outside working hours or either student's own windows -- but it's still worth a warning,
+    the same way H6/H1 would flag it for a regular lesson."""
+    issues: list[Issue] = []
+    for test in driving_tests:
+        start, end = test.block_start(settings), test.block_end(settings)
+        hours = settings.hours_for(test.day)
+        outside_hours = hours is None or not (hours.earliest_start <= start <= hours.latest_start)
+        if hours is not None and not outside_hours:
+            outside_hours = any(b.start < end and start < b.end for b in hours.blocked)
+        if outside_hours:
+            issues.append(Issue(
+                Severity.WARNING, "TEST_OUTSIDE_WORKING_HOURS",
+                detail=f"day {test.day}: block {start}-{end} outside working hours",
+            ))
+        for student_id in test.student_ids:
+            student = _student_by_id(parsed, student_id)
+            if student is None:
+                continue
+            fits = any(
+                w.day == test.day and Place.MALL in w.places
+                and w.start <= start and end <= w.end
+                for w in student.windows
+            )
+            if not fits:
+                issues.append(Issue(
+                    Severity.WARNING, "TEST_OUTSIDE_STUDENT_WINDOW", student_id=student_id,
+                    detail=f"day {test.day}: block {start}-{end} outside the student's own "
+                           "window",
+                ))
+    return issues
+
+
 def validate(
     schedule: Schedule,
     parsed: ParseResult,
     settings: Settings,
     travel_minutes: TravelMinutes | None = None,
     locked_lessons: tuple[Lesson, ...] | None = None,
+    driving_tests: tuple[DrivingTest, ...] = (),
 ) -> list[Issue]:
     """Check every hard constraint (SPEC §6.1). Returns one `Issue` per violation; an empty list
     means the schedule is valid. `travel_minutes` is required for the H2 transfer checks; without
@@ -324,6 +389,8 @@ def validate(
     issues.extend(_check_locked_lessons(schedule, locked_lessons))
     issues.extend(_check_verified_locations(schedule))
     issues.extend(_check_working_hours(schedule, settings))
+    issues.extend(_check_test_overlap(driving_tests, settings))
+    issues.extend(_check_test_bounds(driving_tests, parsed, settings))
 
     # Deterministic order (CLAUDE.md): same input and settings always give the same issue list,
     # regardless of dict/set iteration order inside the individual checks above.
