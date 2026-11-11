@@ -9,7 +9,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from scheduler.geo import GeoError, GeoProvider, GeoResult
-from scheduler.geo_quality import classify_home, in_area, normalize
+from scheduler.geo_quality import classify_home, in_area, normalize, split_address
 from scheduler.models import Location, Place, Student
 from scheduler.places import PlaceEntry
 from scheduler.rules import TravelMinutes
@@ -296,6 +296,14 @@ class HomeResolution:
             return None
         return Location(Place.HOME, key=f"home:{self.student_id}", verified=status != "flagged")
 
+    @property
+    def only_city_level_candidates(self) -> bool:
+        """True when Google found something, but every candidate is city-level (locality) --
+        the repair UI shows a specific Hebrew message for this, not the generic "needs
+        checking" one, since no amount of picking among these would ever give a real address
+        (SPEC §8)."""
+        return bool(self.candidates) and all(c.layer == "locality" for c in self.candidates)
+
 
 @dataclass
 class PlaceResolution:
@@ -324,7 +332,18 @@ def geocode_home(
 ) -> HomeResolution:
     """One fresh geocode attempt for `student`'s home, or for `address` instead (an edit+retry,
     SPEC §8) -- always a new `HomeResolution`, with the repair state reset: an edited address is
-    a new lookup, not a correction of the old one."""
+    a new lookup, not a correction of the old one.
+
+    If an *edited* address comes back with zero results and has no city of its own (no comma),
+    it's retried once with the student's original city (split out of the export's own
+    `home_address`, SPEC §4) appended -- a bare street/number, entered without repeating the
+    city, is the one case this can cheaply and safely improve: the geocoder has no location-bias
+    parameter for the service area the way the Places search does, so biasing the query text
+    itself with a known-good city is the available lever. The original address's own city is
+    tried over a hardcoded default so a student genuinely outside Ramat Gan/Givatayim isn't
+    silently pulled into them. Classification always runs against whichever text actually
+    produced the results, so a successful retry's city is correctly matched, not compared
+    against the shorter text that failed."""
     text = address if address is not None else student.home_address
     if not text:
         return HomeResolution(student_id=student.id, outcome="NO_ADDRESS")
@@ -332,6 +351,18 @@ def geocode_home(
         results = provider.geocode(text)
     except GeoError:
         return HomeResolution(student_id=student.id, outcome="ERROR")
+    if not results and address is not None:
+        _, typed_city = split_address(text)
+        if typed_city is None:
+            _, original_city = split_address(student.home_address or "")
+            if original_city:
+                retry_text = f"{text}, {original_city}"
+                try:
+                    retry_results = provider.geocode(retry_text)
+                except GeoError:
+                    retry_results = []
+                if retry_results:
+                    text, results = retry_text, retry_results
     verdict = classify_home(text, results)
     return HomeResolution(
         student_id=student.id, outcome=verdict.outcome, candidates=tuple(results[:3]),

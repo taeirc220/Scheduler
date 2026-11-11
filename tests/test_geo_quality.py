@@ -7,7 +7,9 @@ from scheduler.geo_quality import (
     classify_home,
     classify_school,
     google_maps_link,
+    is_pickable_result,
     normalize,
+    precision_label,
     split_address,
 )
 
@@ -30,6 +32,41 @@ def test_split_address_into_street_and_city():
     assert split_address("ביאליק 42, רמת גן") == ("ביאליק 42", "רמת גן")
     assert split_address("  הרא\"ה 78 ,  רמת גן ") == ("הרא\"ה 78", "רמת גן")
     assert split_address("ללא עיר 5") == ("ללא עיר 5", None)
+
+
+def test_split_address_keeps_trailing_text_after_a_second_comma_in_the_city():
+    # A real bug: splitting on the *last* comma turned "ביאליק 42, רמת גן, ישראל" (a correct
+    # address copy-pasted from Maps/Waze, trailing country name and all) into street="ביאליק
+    # 42, רמת גן" / city="ישראל" -- the real city was silently thrown away, so an otherwise
+    # perfect result failed WRONG_CITY. The first comma must be the split point.
+    assert split_address("ביאליק 42, רמת גן, ישראל") == ("ביאליק 42", "רמת גן, ישראל")
+
+
+@pytest.mark.parametrize(("layer", "pickable"), [
+    ("address", True),
+    ("street", False),
+    ("locality", False),
+    ("venue", False),
+    ("other", False),
+    (None, False),
+])
+def test_is_pickable_result_only_true_for_address_level(layer, pickable):
+    # SPEC §8/§9: a city- or street-level "candidate" would silently place the student at a
+    # city-/street-centroid and corrupt every drive time -- only address/premise level may be
+    # offered as something the instructor can just click to accept.
+    assert is_pickable_result(GeoResult(lat=32.08, lng=34.81, layer=layer)) is pickable
+
+
+@pytest.mark.parametrize(("layer", "label"), [
+    ("address", "כתובת מדויקת"),
+    ("street", "רחוב בלבד (בלי מספר בית)"),
+    ("locality", "רמת עיר בלבד"),
+    ("venue", "מקום (לא כתובת)"),
+    (None, "לא ידוע"),
+    ("unknown-layer", "לא ידוע"),
+])
+def test_precision_label_is_plain_hebrew_per_layer(layer, label):
+    assert precision_label(GeoResult(lat=32.08, lng=34.81, layer=layer)) == label
 
 
 def test_normalize_unifies_quote_marks_case_and_spacing():
@@ -60,6 +97,12 @@ def test_no_results():
     verdict = home([])
     assert verdict.outcome == "NO_RESULT"
     assert verdict.street_and_city_correct is False
+
+
+def test_a_correct_address_with_a_trailing_country_suffix_is_still_ok():
+    # Regression for the split_address bug above: this used to fail WRONG_CITY.
+    verdict = home([result()], address="ביאליק 42, רמת גן, ישראל")
+    assert (verdict.outcome, verdict.reasons) == ("OK", [])
 
 
 def test_outside_area_is_wrong_even_if_labels_match():

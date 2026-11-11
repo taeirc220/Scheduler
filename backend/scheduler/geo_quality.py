@@ -54,15 +54,46 @@ def normalize(text: str) -> str:
 
 
 def split_address(text: str) -> tuple[str, str | None]:
-    """'רחוב מספר, עיר' -> ('רחוב מספר', 'עיר'); the city is None without a comma."""
-    street, _, city = text.rpartition(",")
-    if not street:
+    """'רחוב מספר, עיר' -> ('רחוב מספר', 'עיר'); the city is None without a comma. Splits on
+    the *first* comma, not the last: a trailing ', ישראל' or similar (common when an address is
+    copy-pasted from Maps/Waze) used to become the whole "city" via `rpartition`, so a correct
+    address's real city (the segment right after the street) was discarded and the actual
+    comparison failed against "ישראל" -- a correct, well-formed address was then rejected as
+    WRONG_CITY. Keeping everything after the first comma means that trailing text just rides
+    along in the city string instead of replacing it; `_match`'s substring check still finds the
+    real city inside it."""
+    street, _, rest = text.partition(",")
+    if not rest:
         return text.strip(), None
-    return street.strip(), city.strip() or None
+    return street.strip(), rest.strip() or None
 
 
 def google_maps_link(lat: float, lng: float) -> str:
     return f"https://www.google.com/maps/search/?api=1&query={lat},{lng}"
+
+
+def is_pickable_result(result: GeoResult) -> bool:
+    """SPEC §8/§9: only a street-address/premise-level result pins a home down to an actual
+    building. Anything coarser -- a bare city/locality, a street with no house number, a venue
+    -- would silently place the student at a city- or street-centroid and corrupt every drive
+    time built from it, so it must never be offered as something the instructor can just click
+    to accept as-is."""
+    return result.layer == "address"
+
+
+_PRECISION_LABELS = {
+    "address": "כתובת מדויקת",
+    "street": "רחוב בלבד (בלי מספר בית)",
+    "venue": "מקום (לא כתובת)",
+    "locality": "רמת עיר בלבד",
+    "other": "לא ידוע",
+}
+
+
+def precision_label(result: GeoResult) -> str:
+    """Plain-Hebrew precision for the repair UI (SPEC §8), so the instructor can tell a precise
+    hit from a coarse one before picking -- not just an opaque internal `layer` string."""
+    return _PRECISION_LABELS.get(result.layer or "other", _PRECISION_LABELS["other"])
 
 
 def in_area(result: GeoResult) -> bool:

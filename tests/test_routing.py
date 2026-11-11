@@ -618,7 +618,109 @@ def test_geocode_home_edit_and_retry_uses_the_new_address_not_the_students():
     assert len(resolution.candidates) == 1
 
 
+def test_geocode_home_retries_with_the_students_original_city_when_the_edit_has_none():
+    # ADDRESS ("ביאליק 42, רמת גן") is the student's own export text; the edit below is a bare
+    # street with no city of its own, and the first (city-less) query comes back empty.
+    provider = RecordingProvider(geocode_by_address={
+        "שינסקי 7": [],
+        "שינסקי 7, רמת גן": [_exact_result(street="שינסקי", housenumber="7")],
+    })
+    resolution = geocode_home(provider, _student(), address="שינסקי 7")
+
+    assert provider.geocode_calls == ["שינסקי 7", "שינסקי 7, רמת גן"]
+    assert resolution.outcome == "OK"
+    assert resolution.status == "verified"
+
+
+def test_geocode_home_retry_is_classified_against_the_retried_text():
+    # Same as above, but the retry result's city would fail WRONG_CITY if judged against the
+    # original (city-less) query instead of the text actually sent for it.
+    provider = RecordingProvider(geocode_by_address={
+        "שינסקי 7": [],
+        "שינסקי 7, רמת גן": [_exact_result(street="שינסקי", housenumber="7", locality="רמת גן")],
+    })
+    resolution = geocode_home(provider, _student(), address="שינסקי 7")
+    assert resolution.outcome == "OK"
+
+
+def test_geocode_home_no_retry_when_the_edit_already_has_a_city():
+    class ExplodingProvider(FakeProvider):
+        calls = 0
+
+        def geocode(self, text):
+            ExplodingProvider.calls += 1
+            if ExplodingProvider.calls > 1:
+                raise AssertionError("should not retry: the edited text already has a city")
+            return []
+
+    resolution = geocode_home(ExplodingProvider(), _student(), address="שינסקי 7, חולון")
+    assert resolution.outcome == "NO_RESULT"
+
+
+def test_geocode_home_no_retry_when_the_students_own_address_also_has_no_city():
+    class ExplodingProvider(FakeProvider):
+        calls = 0
+
+        def geocode(self, text):
+            ExplodingProvider.calls += 1
+            if ExplodingProvider.calls > 1:
+                raise AssertionError("should not retry: no city to retry with, from either side")
+            return []
+
+    resolution = geocode_home(
+        ExplodingProvider(), _student(home_address="ללא עיר 5"), address="שינסקי 7",
+    )
+    assert resolution.outcome == "NO_RESULT"
+
+
+def test_geocode_home_retry_that_also_comes_back_empty_stays_no_result():
+    provider = RecordingProvider(geocode_by_address={
+        "שינסקי 7": [], "שינסקי 7, רמת גן": [],
+    })
+    resolution = geocode_home(provider, _student(), address="שינסקי 7")
+    assert resolution.outcome == "NO_RESULT"
+    assert resolution.candidates == ()
+
+
+def test_geocode_home_no_retry_for_the_initial_lookup_not_just_edits():
+    # `address=None` (the initial, not-yet-edited lookup) must never retry either -- only an
+    # explicit edit (SPEC §8) does, since retrying the very first lookup silently would hide a
+    # genuinely incomplete export address instead of flagging it for the instructor to fix.
+    class ExplodingProvider(FakeProvider):
+        calls = 0
+
+        def geocode(self, text):
+            ExplodingProvider.calls += 1
+            if ExplodingProvider.calls > 1:
+                raise AssertionError("should not retry the initial (non-edit) lookup")
+            return []
+
+    resolution = geocode_home(ExplodingProvider(), _student(home_address="שינסקי 7"))
+    assert resolution.outcome == "NO_RESULT"
+
+
 # --- HomeResolution repair state -----------------------------------------------------------
+
+
+def test_only_city_level_candidates_true_when_every_candidate_is_locality():
+    resolution = HomeResolution(
+        student_id="S1", outcome="FLAGGED",
+        candidates=(_exact_result(layer="locality"),),
+    )
+    assert resolution.only_city_level_candidates is True
+
+
+def test_only_city_level_candidates_false_when_a_street_address_candidate_exists():
+    resolution = HomeResolution(
+        student_id="S1", outcome="FLAGGED",
+        candidates=(_exact_result(layer="locality"), _exact_result(layer="address")),
+    )
+    assert resolution.only_city_level_candidates is False
+
+
+def test_only_city_level_candidates_false_when_there_are_no_candidates_at_all():
+    resolution = HomeResolution(student_id="S1", outcome="NO_RESULT")
+    assert resolution.only_city_level_candidates is False
 
 
 def test_home_resolution_pin_takes_priority_and_is_verified():

@@ -48,22 +48,39 @@ function HomeRepair({ studentId, home, onUpdated }: RepairProps & {
     setBusy(false)
   }
 
+  // SPEC §8/§9: "not found" is only the literal truth -- the geocoder returned nothing at all
+  // (NO_RESULT) -- with a concrete suggestion, not a catch-all for every failure kind. A result
+  // that came back but only at city level gets its own message too: no candidate shown below
+  // could ever be picked, so the generic "needs checking" text would be misleading.
+  const homeMessage = home.status === 'flagged'
+    ? (home.only_city_level
+      ? 'Google מצא רק את העיר, לא את הרחוב. בדוק את שם הרחוב (למשל ב-Google Maps) ונסה שוב.'
+      : 'דורש בדיקה (לא אומת במדויק)')
+    : home.outcome === 'NO_RESULT'
+      ? 'לא נמצאה כתובת מתאימה. נסה לכתוב רחוב, מספר ועיר.'
+      : home.outcome === 'NO_ADDRESS'
+        ? 'לא הוזנה כתובת'
+        : 'תקלה בבדיקת הכתובת, נסה שוב'
+
   return (
     <div>
-      <p>
-        בית: {home.status === 'flagged' ? 'דורש בדיקה (לא אומת במדויק)' : 'לא נמצאה כתובת תקינה'}
-      </p>
+      <p>בית: {homeMessage}</p>
       {home.candidates.length > 0 && (
         <ul>
           {home.candidates.map((candidate, index) => (
             <li key={index}>
-              {candidate.label || `${candidate.lat}, ${candidate.lng}`}{' '}
-              <button
-                disabled={busy}
-                onClick={() => void run(() => selectHomeCandidate(studentId, index))}
-              >
-                בחר כתובת זו
-              </button>
+              {candidate.label || `${candidate.lat}, ${candidate.lng}`}
+              {' '}({candidate.precision}){' '}
+              {candidate.pickable ? (
+                <button
+                  disabled={busy}
+                  onClick={() => void run(() => selectHomeCandidate(studentId, index))}
+                >
+                  בחר כתובת זו
+                </button>
+              ) : (
+                <em>לא מדויק מספיק לבחירה</em>
+              )}
             </li>
           ))}
         </ul>

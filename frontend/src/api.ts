@@ -40,6 +40,9 @@ async function asJson<T>(response: Response): Promise<T> {
 const VALIDATION_MESSAGE_LABELS: Record<string, string> = {
   'week_start must be a Sunday': 'תאריך תחילת השבוע חייב להיות יום ראשון',
   'latest_start must be after earliest_start': 'שעת הסיום האחרונה להתחלת שיעור חייבת להיות מאוחרת משעת ההתחלה המוקדמת',
+  // SPEC §8/§9: the UI never offers a pick button for a non-pickable candidate, but this is
+  // the backend's own enforcement -- kept as a real, readable message in case it's ever hit.
+  CANDIDATE_NOT_PICKABLE: 'אפשר לבחור רק תוצאה במדויק כתובת (לא רמת עיר או רחוב בלבד)',
 }
 
 // Pydantic's own 422 body shapes `detail` as a list of error objects (each with its own `msg`),
@@ -50,7 +53,7 @@ const VALIDATION_MESSAGE_LABELS: Record<string, string> = {
 function detailFromBody(body: unknown): string | null {
   if (typeof body !== 'object' || body === null || !('detail' in body)) return null
   const value = (body as { detail: unknown }).detail
-  if (typeof value === 'string') return value
+  if (typeof value === 'string') return VALIDATION_MESSAGE_LABELS[value] ?? value
   if (Array.isArray(value)) {
     const messages = value
       .map((item) => (typeof item === 'object' && item !== null && 'msg' in item
@@ -105,6 +108,8 @@ export interface Candidate {
   lat: number
   lng: number
   confidence: number | null
+  pickable: boolean // SPEC §8/§9: only a street-address/premise-level result
+  precision: string // plain-Hebrew precision label, for display next to the candidate
 }
 
 export interface HomeStatus {
@@ -114,6 +119,7 @@ export interface HomeStatus {
   selected_index: number | null
   pin: [number, number] | null
   overridden: boolean
+  only_city_level: boolean // every candidate is city-level only -- no street was found at all
 }
 
 export interface PlaceStatus {
