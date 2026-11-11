@@ -118,17 +118,18 @@ function LessonTypeModeSelect({
 
   return (
     <span>
-      <select
-        value={student.lesson_type_mode}
-        disabled={busy}
-        onChange={(event) => void handleChange(event.target.value as LessonTypeMode)}
-      >
-        {Object.entries(LESSON_TYPE_MODE_LABELS).map(([mode, label]) => (
-          <option key={mode} value={mode}>
-            {label}
-          </option>
-        ))}
-      </select>
+      {Object.entries(LESSON_TYPE_MODE_LABELS).map(([mode, label]) => (
+        <button
+          key={mode}
+          type="button"
+          disabled={busy}
+          aria-pressed={student.lesson_type_mode === mode}
+          className={student.lesson_type_mode === mode ? 'lesson-type-mode-active' : undefined}
+          onClick={() => void handleChange(mode as LessonTypeMode)}
+        >
+          {label}
+        </button>
+      ))}
       {error && <span role="alert">{error}</span>}
     </span>
   )

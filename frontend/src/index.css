@@ -24,3 +24,9 @@ td {
 tr.requests-row-highlighted {
   background: light-dark(#fff6d6, #4a4321);
 }
+
+button.lesson-type-mode-active {
+  background: light-dark(#2563eb, #3b82f6);
+  color: #fff;
+  border-color: light-dark(#2563eb, #3b82f6);
+}

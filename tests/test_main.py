@@ -10,10 +10,12 @@ from fastapi.testclient import TestClient
 import scheduler.main as main_module
 from scheduler.geo import GeoError, GeoResult, MatrixResult
 from scheduler.geo_quality import Verdict, normalize
+from scheduler.lesson_type_prefs import load_lesson_type_modes
 from scheduler.main import app
 from scheduler.models import (
     Lesson,
     LessonType,
+    LessonTypeMode,
     Location,
     ParseResult,
     Place,
@@ -177,12 +179,14 @@ def test_a_new_upload_clears_window_toggles():
 
 
 def test_requests_default_to_auto_lesson_type():
+    session.lesson_type_modes = {}
     _upload_fixture()
     body = client.get("/api/requests").json()
     assert all(s["lesson_type_mode"] == "AUTO" for s in body["students"])
 
 
-def test_set_lesson_type_mode_round_trips():
+def test_set_lesson_type_mode_round_trips(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
     _upload_fixture()
     response = client.post("/api/requests/S001/lesson-type", json={"mode": "DOUBLE_ONLY"})
     assert response.json()["lesson_type_mode"] == "DOUBLE_ONLY"
@@ -194,26 +198,52 @@ def test_set_lesson_type_mode_round_trips():
     assert back_to_auto.json()["lesson_type_mode"] == "AUTO"
 
 
-def test_set_lesson_type_mode_unknown_student_is_404():
+def test_set_lesson_type_mode_unknown_student_is_404(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
     _upload_fixture()
     response = client.post("/api/requests/NOPE/lesson-type", json={"mode": "STANDARD_ONLY"})
     assert response.status_code == 404
 
 
-def test_set_lesson_type_mode_rejects_an_unknown_mode():
+def test_set_lesson_type_mode_rejects_an_unknown_mode(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
     _upload_fixture()
     response = client.post("/api/requests/S001/lesson-type", json={"mode": "BOTH_PLEASE"})
     assert response.status_code == 422
 
 
-def test_a_new_upload_clears_lesson_type_modes():
+def test_a_new_upload_keeps_lesson_type_modes(monkeypatch, tmp_path):
+    # SPEC §5.1/§6.3 (2026-11-11): this now describes a weeks-long stage (STANDARD_ONLY ->
+    # DOUBLE_ONLY around the student's 15th lesson), so, unlike window toggles, it must survive
+    # a fresh upload -- the opposite of the behavior this test checked before that change.
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
+    session.lesson_type_modes = {}
     _upload_fixture()
     client.post("/api/requests/S001/lesson-type", json={"mode": "STANDARD_ONLY"})
 
     _upload_fixture()  # fresh "next week" upload
 
     body = client.get("/api/requests").json()
-    assert body["students"][0]["lesson_type_mode"] == "AUTO"
+    assert body["students"][0]["lesson_type_mode"] == "STANDARD_ONLY"
+
+
+def test_set_lesson_type_mode_persists_to_disk_across_a_fresh_load(monkeypatch, tmp_path):
+    # Simulates an app restart: a fresh load from the same file must see what was saved.
+    path = tmp_path / "lesson_type_modes.json"
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", path)
+    session.lesson_type_modes = {}
+    _upload_fixture()
+    client.post("/api/requests/S001/lesson-type", json={"mode": "DOUBLE_ONLY"})
+
+    assert load_lesson_type_modes(path) == {"S001": LessonTypeMode.DOUBLE_ONLY}
+
+
+def test_a_student_never_seen_before_defaults_to_auto(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
+    session.lesson_type_modes = {"SOME_OTHER_STUDENT": LessonTypeMode.DOUBLE_ONLY}
+    _upload_fixture()
+    body = client.get("/api/requests").json()
+    assert all(s["lesson_type_mode"] == "AUTO" for s in body["students"])
 
 
 def test_working_hours_start_with_sun_thu_defaults_no_blocks_and_unconfirmed():
@@ -1456,7 +1486,9 @@ def test_edit_home_address_unknown_student_is_404(monkeypatch):
 
 def test_select_home_candidate_verifies_it():
     candidates = (
-        GeoResult(lat=1.0, lng=1.0), GeoResult(lat=2.0, lng=2.0), GeoResult(lat=3.0, lng=3.0),
+        GeoResult(lat=1.0, lng=1.0, layer="address"),
+        GeoResult(lat=2.0, lng=2.0, layer="address"),
+        GeoResult(lat=3.0, lng=3.0, layer="address"),
     )
     _set_session_with_home(outcome="FLAGGED", candidates=candidates)
 
@@ -1470,11 +1502,86 @@ def test_select_home_candidate_verifies_it():
 
 
 def test_select_home_candidate_out_of_range_is_404():
-    _set_session_with_home(outcome="FLAGGED", candidates=(GeoResult(lat=1.0, lng=1.0),))
+    _set_session_with_home(
+        outcome="FLAGGED", candidates=(GeoResult(lat=1.0, lng=1.0, layer="address"),),
+    )
     response = client.post(
         "/api/validation/locations/S1/home/select", json={"candidate_index": 5},
     )
     assert response.status_code == 404
+
+
+def test_select_home_candidate_rejects_a_city_level_result():
+    # SPEC §8/§9: picking a locality-level "candidate" would silently place the student at the
+    # city centre and corrupt every drive time -- it must be rejected, not just hidden by the UI.
+    resolution = _set_session_with_home(
+        outcome="FLAGGED", candidates=(GeoResult(lat=32.08, lng=34.81, layer="locality"),),
+    )
+
+    response = client.post(
+        "/api/validation/locations/S1/home/select", json={"candidate_index": 0},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "CANDIDATE_NOT_PICKABLE"
+    assert resolution.selected_index is None  # rejected, not silently applied
+
+
+def test_select_home_candidate_rejects_a_street_without_housenumber_result():
+    resolution = _set_session_with_home(
+        outcome="FLAGGED", candidates=(GeoResult(lat=32.08, lng=34.81, layer="street"),),
+    )
+
+    response = client.post(
+        "/api/validation/locations/S1/home/select", json={"candidate_index": 0},
+    )
+
+    assert response.status_code == 422
+    assert resolution.selected_index is None
+
+
+def test_home_status_exposes_precision_and_pickability_per_candidate():
+    _set_session_with_home(
+        outcome="FLAGGED",
+        candidates=(
+            GeoResult(lat=1.0, lng=1.0, layer="address"),
+            GeoResult(lat=2.0, lng=2.0, layer="street"),
+            GeoResult(lat=3.0, lng=3.0, layer="locality"),
+        ),
+    )
+
+    response = client.get("/api/validation/locations")
+
+    candidates = response.json()["students"][0]["home"]["candidates"]
+    assert [c["pickable"] for c in candidates] == [True, False, False]
+    assert candidates[0]["precision"] == "כתובת מדויקת"
+    assert candidates[2]["precision"] == "רמת עיר בלבד"
+
+
+def test_home_status_flags_when_every_candidate_is_city_level_only():
+    _set_session_with_home(
+        outcome="FLAGGED", candidates=(GeoResult(lat=1.0, lng=1.0, layer="locality"),),
+    )
+
+    response = client.get("/api/validation/locations")
+
+    home = response.json()["students"][0]["home"]
+    assert home["only_city_level"] is True
+
+
+def test_home_status_only_city_level_is_false_when_a_pickable_candidate_exists():
+    _set_session_with_home(
+        outcome="FLAGGED",
+        candidates=(
+            GeoResult(lat=1.0, lng=1.0, layer="locality"),
+            GeoResult(lat=2.0, lng=2.0, layer="address"),
+        ),
+    )
+
+    response = client.get("/api/validation/locations")
+
+    home = response.json()["students"][0]["home"]
+    assert home["only_city_level"] is False
 
 
 def test_set_home_pin_inside_the_service_area_verifies_it():

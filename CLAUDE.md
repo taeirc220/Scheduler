@@ -8,13 +8,18 @@ A web tool for a driving instructor. He uploads the weekly student-availability 
 
 ```
 backend/scheduler/   Python 3.12, FastAPI, OR-Tools. Now: main.py, models.py, parser.py,
+                     session.py (in-memory Session + its two disk-persisted, non-personal
+                     stores: PLACES_FILE, LESSON_TYPE_MODES_FILE), places.py (Places-list
+                     JSON round-trip), lesson_type_prefs.py (per-student lesson-type
+                     preference JSON round-trip, remembered across weeks by student ID only),
                      geo.py (shared client base + ORS), google.py (Google client),
                      geo_quality.py (result checks), providers.py (Google by default;
-                     ORS only if named or GEO_PROVIDER=ors), rules.py (validate(), SPEC §6 --
-                     the only place scheduling rules are implemented), solver.py (solve(),
-                     SPEC §7 -- the production CP-SAT solver), greedy.py (comparison-only
-                     baseline, never called by the real API).
-                     export is added in its milestone
+                     ORS only if named or GEO_PROVIDER=ors), routing.py (geocoding/routing ->
+                     LocationFor/TravelMinutes glue, HomeResolution/PlaceResolution repair
+                     state), rules.py (validate(), SPEC §6 -- the only place scheduling rules
+                     are implemented), solver.py (solve(), SPEC §7 -- the production CP-SAT
+                     solver), greedy.py (comparison-only baseline, never called by the real
+                     API), export.py (the exported workbook).
 scripts/             one-off tools: geocode_spike.py (ORS) and google_spike.py (Google + matrix
                      comparison), transfer_times.py (3 shortest transfers per student, for
                      calibration); need ORS_API_KEY / GOOGLE_MAPS_API_KEY in .env

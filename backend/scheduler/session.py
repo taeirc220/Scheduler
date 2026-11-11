@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
+from scheduler.lesson_type_prefs import load_lesson_type_modes
 from scheduler.models import LessonTypeMode, ParseResult, SolveResult, WorkingRange
 from scheduler.places import PlaceEntry, load_places
 from scheduler.routing import HomeResolution, PlaceResolution, WeekRouting
@@ -37,6 +38,14 @@ PLACES_FILE = Path(os.environ.get(
     "PLACES_FILE", Path(__file__).resolve().parents[2] / "data" / "places.json",
 ))
 
+# Per-student lesson-type preference (SPEC §5.1/§6.3, 2026-11-11): ID-only and non-personal, so
+# it persists the same way -- same `data/` directory, same .gitignore coverage, overridable for
+# tests via LESSON_TYPE_MODES_FILE.
+LESSON_TYPE_MODES_FILE = Path(os.environ.get(
+    "LESSON_TYPE_MODES_FILE",
+    Path(__file__).resolve().parents[2] / "data" / "lesson_type_modes.json",
+))
+
 
 @dataclass
 class Session:
@@ -46,10 +55,16 @@ class Session:
     # has every window enabled, so this only needs to hold what's been turned off. The solver
     # decides lesson count and type itself (§6.3); there is no per-student request count.
     disabled_windows: set[tuple[str, int]] = field(default_factory=set)  # (student_id, index)
-    # Per-student lesson-type override (SPEC §5.1/§6.3, added 2026-11-10) -- a student with no
-    # entry here is AUTO (the solver decides freely). Set on the Requests screen; not persisted
-    # between weeks, unlike working_hours/places (reset on every upload).
-    lesson_type_modes: dict[str, LessonTypeMode] = field(default_factory=dict)
+    # Per-student lesson-type override (SPEC §5.1/§6.3). A student with no entry here is AUTO
+    # (the solver decides freely). Set on the Requests screen; remembered across weeks by
+    # student ID only (2026-11-11 -- matches how the instructor actually works: a student stays
+    # STANDARD_ONLY for weeks, then moves to DOUBLE_ONLY around their 15th lesson), loaded from
+    # LESSON_TYPE_MODES_FILE at startup like `places`, and saved back on every change
+    # (main.py's set_lesson_type_mode) -- NOT cleared by reset(), unlike the other per-week
+    # upload state below.
+    lesson_type_modes: dict[str, LessonTypeMode] = field(
+        default_factory=lambda: load_lesson_type_modes(LESSON_TYPE_MODES_FILE),
+    )
     # Working hours (SPEC §5.1): a default week (Sun-Thu) and the Friday toggle/hours are the
     # instructor's own settings, not the upload's -- they survive a fresh upload ("pre-filled
     # from last use"). Blocked ranges are this run's input and start empty each week (session
@@ -103,7 +118,6 @@ class Session:
         self.parsed = None
         self.validation_acknowledged = False
         self.disabled_windows = set()
-        self.lesson_type_modes = {}
         self.blocked_ranges = {}
         self.working_hours_confirmed = False
         self.week_start = None

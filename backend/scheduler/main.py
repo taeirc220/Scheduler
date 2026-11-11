@@ -11,7 +11,8 @@ from pydantic import BaseModel, Field, model_validator
 
 from scheduler import export
 from scheduler.geo import GeoError
-from scheduler.geo_quality import normalize
+from scheduler.geo_quality import is_pickable_result, normalize, precision_label
+from scheduler.lesson_type_prefs import save_lesson_type_modes
 from scheduler.models import (
     DAY_HEADERS,
     DayHours,
@@ -48,7 +49,7 @@ from scheduler.routing import (
     week_routing_from_resolutions,
 )
 from scheduler.rules import TravelMinutes, drive_minutes, validate
-from scheduler.session import PLACES_FILE, next_sunday, session
+from scheduler.session import LESSON_TYPE_MODES_FILE, PLACES_FILE, next_sunday, session
 from scheduler.solver import build_candidates
 from scheduler.solver import solve as solve_schedule
 
@@ -155,6 +156,8 @@ def _candidate_dict(candidate) -> dict:
     return {
         "label": candidate.label, "lat": candidate.lat, "lng": candidate.lng,
         "confidence": candidate.confidence,
+        "pickable": is_pickable_result(candidate),
+        "precision": precision_label(candidate),
     }
 
 
@@ -168,6 +171,7 @@ def _home_status_dict(resolution: HomeResolution | None) -> dict | None:
         "selected_index": resolution.selected_index,
         "pin": list(resolution.pin) if resolution.pin else None,
         "overridden": resolution.overridden,
+        "only_city_level": resolution.only_city_level_candidates,
     }
 
 
@@ -271,12 +275,14 @@ class SetLessonTypeMode(BaseModel):
 @app.post("/api/requests/{student_id}/lesson-type")
 def set_lesson_type_mode(student_id: str, body: SetLessonTypeMode) -> dict:
     """SPEC §5.1/§6.3: an optional per-student override of which lesson type the solver may
-    give them -- AUTO (default), STANDARD_ONLY, or DOUBLE_ONLY. Not remembered between weeks."""
+    give them -- AUTO (default), STANDARD_ONLY, or DOUBLE_ONLY. Remembered across weeks by
+    student ID only (saved to LESSON_TYPE_MODES_FILE on every change)."""
     student = _find_student(student_id)
     if body.mode == LessonTypeMode.AUTO:
         session.lesson_type_modes.pop(student_id, None)
     else:
         session.lesson_type_modes[student_id] = body.mode
+    save_lesson_type_modes(LESSON_TYPE_MODES_FILE, session.lesson_type_modes)
     return _student_requests_dict(student)
 
 
@@ -768,10 +774,16 @@ class SelectCandidate(BaseModel):
 @app.post("/api/validation/locations/{student_id}/home/select")
 def select_home_candidate(student_id: str, body: SelectCandidate) -> dict:
     """SPEC §8: pick one of the (up to 3) candidates already shown for this flagged/failed
-    home -- counts as verified, same as fixing the address outright."""
+    home -- counts as verified, same as fixing the address outright. Only a street-address/
+    premise-level candidate may be picked (SPEC §9): a city- or street-level one would silently
+    place the student at a city-/street-centroid and corrupt every drive time built from it --
+    the UI never offers a pick button for one, but this is the actual enforcement, not just the
+    UI's own courtesy."""
     resolution = _home_resolution_or_404(student_id)
     if not 0 <= body.candidate_index < len(resolution.candidates):
         raise HTTPException(status_code=404, detail="CANDIDATE_NOT_FOUND")
+    if not is_pickable_result(resolution.candidates[body.candidate_index]):
+        raise HTTPException(status_code=422, detail="CANDIDATE_NOT_PICKABLE")
     resolution.selected_index = body.candidate_index
     _resync_week_routing()
     return validation_locations()
