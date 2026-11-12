@@ -15,8 +15,9 @@ import {
   type ReviewLesson,
   type StudentRequest,
 } from '../api'
-import { DAY_LABELS, LESSON_TYPE_LABELS, PLACE_LABELS, minutesToTimeInput, timeInputToMinutes } from '../labels'
+import { DAY_LABELS, LESSON_TYPE_LABELS, PLACE_LABELS, minutesToTimeInput, studentLabel, timeInputToMinutes } from '../labels'
 import { reasonLabel } from '../reasonLabels'
+import { ruleIssueLabel } from '../ruleIssueLabels'
 import StudentName from '../StudentName'
 import TimeRange from '../TimeRange'
 
@@ -352,6 +353,35 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
         {exporting ? 'מייצא…' : 'ייצוא ללוח זמנים'}
       </button>
 
+      {review.driving_tests.length > 0 && (
+        <section>
+          <h3>טסטים השבוע</h3>
+          <ul>
+            {review.driving_tests.map((test) => (
+              <li key={test.index}>
+                יום {DAY_LABELS[test.day]}{' '}
+                <TimeRange start={test.block_start} end={test.block_end} /> --{' '}
+                {test.student_ids
+                  .map((id) => studentLabel(id, studentNames[id]))
+                  .join(', ')}
+                {test.warnings.length > 0 && (
+                  <ul>
+                    {test.warnings.map((warning, i) => (
+                      <li key={i} role="alert">
+                        {ruleIssueLabel(warning.code)}
+                        {warning.student_id && (
+                          <> ({studentLabel(warning.student_id, studentNames[warning.student_id])})</>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {[...byDay.entries()]
         .sort(([a], [b]) => a - b)
         .map(([day, entries]) => (
@@ -388,11 +418,15 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
           </div>
         ))}
 
-      {review.unscheduled.length > 0 && (
+      {(() => {
+        // SPEC §6.x: a driving-test student with no regular lessons isn't a scheduling
+        // failure -- already named in the tests section above, never listed here too.
+        const failures = review.unscheduled.filter((item) => item.reason !== 'HAS_TEST')
+        return failures.length > 0 && (
         <section>
-          <h3>תלמידים ללא שיעור ({review.unscheduled.length})</h3>
+          <h3>תלמידים ללא שיעור ({failures.length})</h3>
           <ul>
-            {review.unscheduled.map((item) => (
+            {failures.map((item) => (
               <li key={item.student_id}>
                 <StudentName id={item.student_id} names={studentNames} /> --{' '}
                 {reasonLabel(item.reason)}
@@ -408,7 +442,8 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
             ))}
           </ul>
         </section>
-      )}
+        )
+      })()}
     </section>
   )
 }

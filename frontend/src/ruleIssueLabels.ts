@@ -17,6 +17,9 @@ const LABELS: Record<string, string> = {
   H4_LOCK_VIOLATED: 'שיעור נעול לא נשמר כפי שהיה',
   H5_UNVERIFIED: 'המקום בשיעור הזה לא אומת',
   H6_OUTSIDE_HOURS: 'השיעור יוצא משעות העבודה',
+  TEST_OVERLAP: 'הטסט חופף לטסט אחר',
+  TEST_OUTSIDE_WORKING_HOURS: 'הטסט יוצא משעות העבודה',
+  TEST_OUTSIDE_STUDENT_WINDOW: 'הטסט יוצא מחלון הזמינות של התלמיד/ה',
 }
 
 export function ruleIssueLabel(code: string): string {

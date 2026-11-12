@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { getRequests, isError, type RequestsList, type StudentRequest, type ValidationSummary } from './api'
+import DrivingTestsScreen from './screens/DrivingTestsScreen'
 import RequestsScreen from './screens/RequestsScreen'
 import ReviewScreen from './screens/ReviewScreen'
 import SolveScreen from './screens/SolveScreen'
@@ -7,7 +8,7 @@ import UploadScreen from './screens/UploadScreen'
 import ValidationScreen from './screens/ValidationScreen'
 import WorkingHoursScreen from './screens/WorkingHoursScreen'
 
-type Step = 'validation' | 'requests' | 'working-hours' | 'solve' | 'review'
+type Step = 'validation' | 'requests' | 'driving-tests' | 'working-hours' | 'solve' | 'review'
 
 function App() {
   const [summary, setSummary] = useState<ValidationSummary | null>(null)
@@ -76,6 +77,12 @@ function App() {
         <RequestsScreen
           requests={requests}
           onChange={handleRequestChange}
+          onContinue={() => setStep('driving-tests')}
+        />
+      )}
+      {summary !== null && step === 'driving-tests' && (
+        <DrivingTestsScreen
+          students={requests?.students ?? []}
           onContinue={() => setStep('working-hours')}
         />
       )}

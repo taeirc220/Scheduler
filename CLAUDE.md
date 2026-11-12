@@ -60,6 +60,7 @@ Local setup notes: Node 24 LTS and Python 3.12 are required. pytest's cache is d
 - One car, one instructor; one lesson per student per day.
 - Location tags: `בית` home, `קניון איילון` mall, `בית הספר` school.
 - The instructor enters his working days/hours each run (pre-filled from last week); every lesson, including a chained leg, must fall inside them (H6). Solve is blocked until he confirms them.
+- Driving tests (SPEC §6.5): entered before Solve, 1-2 students sharing one mall-anchored block (pre-test lessons + the test + the drive back). Never chained on either side; excluded from H3/fairness; the student(s) get no regular lesson that day or later that week.
 
 ## How to work
 

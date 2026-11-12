@@ -43,6 +43,14 @@ const VALIDATION_MESSAGE_LABELS: Record<string, string> = {
   // SPEC §8/§9: the UI never offers a pick button for a non-pickable candidate, but this is
   // the backend's own enforcement -- kept as a real, readable message in case it's ever hit.
   CANDIDATE_NOT_PICKABLE: 'אפשר לבחור רק תוצאה במדויק כתובת (לא רמת עיר או רחוב בלבד)',
+  // SPEC §6.x: driving-test entry rejections (main.py's own string details, plus its pydantic
+  // model_validator messages, which land here too since they're in English by default).
+  DRIVING_TEST_STUDENT_ALREADY_HAS_ONE: 'לתלמיד/ה הזה יש כבר טסט השבוע',
+  DRIVING_TEST_OVERLAPS_ANOTHER: 'הטסט חופף לטסט אחר שכבר נקבע',
+  DRIVING_TEST_NOT_FOUND: 'הטסט הזה לא קיים יותר',
+  STUDENT_NOT_FOUND: 'התלמיד/ה הזה לא נמצא',
+  'a driving test needs 1 or 2 students': 'יש לבחור תלמיד אחד או שניים לטסט',
+  'a driving test cannot list the same student twice': 'לא ניתן לבחור את אותו תלמיד/ה פעמיים',
 }
 
 // Pydantic's own 422 body shapes `detail` as a list of error objects (each with its own `msg`),
@@ -330,6 +338,55 @@ export function setWeekStart(weekStart: string): Promise<ApiResult<WorkingHoursS
   }).then(asJsonOrError<WorkingHoursSummary>)
 }
 
+// --- Driving tests (SPEC §6.x, added 2026-11-11) ---------------------------------------------
+
+export interface DrivingTestWarning {
+  code: string
+  student_id: string | null
+}
+
+export interface DrivingTest {
+  index: number
+  day: number
+  test_start: number
+  student_ids: string[]
+  block_start: number
+  test_end: number
+  block_end: number
+  warnings: DrivingTestWarning[]
+}
+
+export interface DrivingTestsSummary {
+  tests: DrivingTest[]
+  confirmed: boolean
+}
+
+export function getDrivingTests(): Promise<ApiResult<DrivingTestsSummary>> {
+  return fetch('/api/driving-tests').then(asJsonOrError<DrivingTestsSummary>)
+}
+
+export function addDrivingTest(
+  day: number, testStart: number, studentIds: string[],
+): Promise<ApiResult<DrivingTestsSummary>> {
+  return fetch('/api/driving-tests', {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ day, test_start: testStart, student_ids: studentIds }),
+  }).then(asJsonOrError<DrivingTestsSummary>)
+}
+
+export function removeDrivingTest(index: number): Promise<ApiResult<DrivingTestsSummary>> {
+  return fetch(`/api/driving-tests/${index}`, { method: 'DELETE' }).then(
+    asJsonOrError<DrivingTestsSummary>,
+  )
+}
+
+export function confirmDrivingTests(): Promise<ApiResult<DrivingTestsSummary>> {
+  return fetch('/api/driving-tests/confirm', { method: 'POST' }).then(
+    asJsonOrError<DrivingTestsSummary>,
+  )
+}
+
 // --- Solve (SPEC §2 step 5, §12 M4 scope note) -----------------------------------------------
 
 export interface SolveResultSummary {
@@ -382,6 +439,7 @@ export interface ReviewData extends SolveResultSummary {
   partial: boolean
   lessons: ReviewLesson[]
   unscheduled: UnscheduledItem[]
+  driving_tests: DrivingTest[]
 }
 
 // Plain-string error codes the edit endpoints raise directly (main.py), outside rules.validate()

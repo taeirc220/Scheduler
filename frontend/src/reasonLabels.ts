@@ -8,6 +8,9 @@ const LABELS: Record<string, string> = {
   LOCATION_UNVERIFIED: 'מיקום לא אומת',
   OUTSIDE_WORKING_HOURS: 'כל האפשרויות יוצאות משעות העבודה',
   NO_FREE_SLOT: 'לא נמצא מקום פנוי -- האפשרויות הפנויות הלכו לשיעורים בעלי ערך גבוה יותר',
+  // SPEC §6.x: not a scheduling failure -- the Review screen filters this out of the "no
+  // lesson" list entirely rather than showing it here, but kept for any other caller.
+  HAS_TEST: 'טסט השבוע',
 }
 
 export function reasonLabel(code: string): string {
