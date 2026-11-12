@@ -448,6 +448,7 @@ def _set_minimal_ready_session():
     session.validation_acknowledged = True
     session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
 
 
 def _wait_for_solve(timeout=30):
@@ -757,6 +758,7 @@ def test_school_resolution_in_a_solve_uses_the_places_list(monkeypatch, tmp_path
     session.validation_acknowledged = True
     session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
 
     client.post("/api/solve")
     status = _wait_for_solve()
@@ -867,6 +869,7 @@ def _set_two_student_session_wide_window():
     session.validation_acknowledged = True
     session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
 
 
 def test_move_into_a_back_to_back_slot_is_chained_automatically(monkeypatch):
@@ -969,6 +972,7 @@ def test_move_into_a_disabled_window_is_rejected_even_though_a_raw_window_would_
     session.validation_acknowledged = True
     session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
     client.post("/api/solve")
     _wait_for_solve()
     assert len(client.get("/api/review").json()["lessons"]) == 1
@@ -1069,6 +1073,7 @@ def _solve_one_student_two_windows(monkeypatch):
     session.validation_acknowledged = True
     session.default_working_hours = {0: WorkingRange(0, 24 * 60), 1: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
     client.post("/api/solve")
     _wait_for_solve()
 
@@ -1129,6 +1134,7 @@ def test_add_lesson_with_an_unresolved_location_is_422(monkeypatch):
     session.validation_acknowledged = True
     session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
     client.post("/api/solve")
     _wait_for_solve()
 
@@ -1175,6 +1181,7 @@ def _solve_one_student_with_mall_known(monkeypatch):
     session.validation_acknowledged = True
     session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
     client.post("/api/solve")
     _wait_for_solve()
 
@@ -1278,6 +1285,7 @@ def _solve_school_student_and_home_student(monkeypatch):
         0: WorkingRange(0, 24 * 60), 1: WorkingRange(0, 24 * 60),
     }
     session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
     client.post("/api/solve")
     _wait_for_solve()
 
@@ -1751,3 +1759,221 @@ def test_export_returns_an_xlsx_workbook_named_with_the_week_start(monkeypatch):
     assert set(workbook.sheetnames) == {
         'לו"ז שבועי', "לפי תלמיד", "לא שובצו", "תצוגה להדפסה", "הודעות", "פרטי הרצה",
     }
+
+
+# --- Driving tests (SPEC §6.x, added 2026-11-11) --------------------------------------------
+
+
+def test_get_driving_tests_without_an_upload_reports_no_upload():
+    session.reset()
+    assert client.get("/api/driving-tests").json() == {"error": "NO_UPLOAD"}
+
+
+def test_get_driving_tests_starts_empty_and_unconfirmed():
+    _set_minimal_ready_session()
+    session.driving_tests_confirmed = False
+    body = client.get("/api/driving-tests").json()
+    assert body == {"tests": [], "confirmed": False}
+
+
+def test_add_driving_test_computes_the_block_and_shows_it():
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1", "S2"]},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["tests"]) == 1
+    test = body["tests"][0]
+    assert test["day"] == 2
+    assert test["test_start"] == 14 * 60
+    assert test["student_ids"] == ["S1", "S2"]
+    assert test["block_start"] == 12 * 60 + 40
+    assert test["test_end"] == 14 * 60 + 45
+    assert test["block_end"] == 14 * 60 + 50
+
+
+def test_add_driving_test_unknown_student_is_404():
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["NOPE"]},
+    )
+    assert response.status_code == 404
+
+
+def test_add_driving_test_rejects_zero_students():
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": []},
+    )
+    assert response.status_code == 422
+
+
+def test_add_driving_test_rejects_three_students():
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1", "S2", "S1"]},
+    )
+    assert response.status_code == 422
+
+
+def test_add_driving_test_rejects_the_same_student_twice():
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1", "S1"]},
+    )
+    assert response.status_code == 422
+
+
+def test_add_driving_test_rejects_a_student_who_already_has_one_this_week():
+    _set_minimal_ready_session()
+    client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+    )
+    response = client.post(
+        "/api/driving-tests", json={"day": 3, "test_start": 14 * 60, "student_ids": ["S1"]},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "DRIVING_TEST_STUDENT_ALREADY_HAS_ONE"
+
+
+def test_add_driving_test_rejects_an_overlapping_block():
+    _set_minimal_ready_session()
+    client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+    )
+    response = client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60 + 30, "student_ids": ["S2"]},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "DRIVING_TEST_OVERLAPS_ANOTHER"
+
+
+def test_add_driving_test_resets_confirmation():
+    _set_minimal_ready_session()
+    assert session.driving_tests_confirmed is True
+    client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+    )
+    assert session.driving_tests_confirmed is False
+
+
+def test_remove_driving_test():
+    _set_minimal_ready_session()
+    client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+    )
+    response = client.delete("/api/driving-tests/0")
+    assert response.json()["tests"] == []
+
+
+def test_remove_driving_test_out_of_range_is_404():
+    _set_minimal_ready_session()
+    assert client.delete("/api/driving-tests/0").status_code == 404
+
+
+def test_confirm_driving_tests_with_none_added_is_the_skip_button():
+    _set_minimal_ready_session()
+    session.driving_tests_confirmed = False
+    response = client.post("/api/driving-tests/confirm")
+    assert response.json() == {"tests": [], "confirmed": True}
+
+
+def test_solve_blocked_until_driving_tests_confirmed():
+    _set_minimal_ready_session()
+    session.driving_tests_confirmed = False
+    assert client.post("/api/solve").json() == {"error": "DRIVING_TESTS_NOT_CONFIRMED"}
+
+
+def test_a_new_upload_clears_driving_tests_and_their_confirmation():
+    _set_minimal_ready_session()
+    client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+    )
+    client.post("/api/driving-tests/confirm")
+
+    _upload_fixture()
+
+    body = client.get("/api/driving-tests").json()
+    assert body == {"tests": [], "confirmed": False}
+
+
+def _solve_with_a_driving_test(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {
+        normalize(MALL_DISPLAY_NAME): PlaceEntry(
+            place_id="MALL1", address="", aliases=(MALL_DISPLAY_NAME,),
+        ),
+    }
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=2, start=0, end=24 * 60, places=(Place.MALL,)),)),
+            Student(id="S2", name="B", row=3,
+                    windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {d: WorkingRange(0, 24 * 60) for d in range(6)}
+    session.working_hours_confirmed = True
+    client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+    )
+    client.post("/api/driving-tests/confirm")
+    client.post("/api/solve")
+    _wait_for_solve()
+
+
+def test_solve_succeeds_when_no_regular_window_ever_references_the_mall(monkeypatch):
+    # Regression for the matrix-coverage fix in _run_solve: S1's only window is HOME, on a day
+    # before their test -- no *regular* candidate anywhere ever touches the mall, so without
+    # injecting a synthetic mall-referencing candidate before the matrix call, the test node's
+    # own drive times would be missing and the day's circuit could become infeasible.
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {
+        normalize(MALL_DISPLAY_NAME): PlaceEntry(
+            place_id="MALL1", address="", aliases=(MALL_DISPLAY_NAME,),
+        ),
+    }
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address a"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {d: WorkingRange(0, 24 * 60) for d in range(6)}
+    session.working_hours_confirmed = True
+    client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+    )
+    client.post("/api/driving-tests/confirm")
+
+    client.post("/api/solve")
+    status = _wait_for_solve()
+
+    assert status["status"] == "done"  # not "error" -- no crash from a missing mall distance
+    review = client.get("/api/review").json()
+    assert any(lesson["student_id"] == "S1" for lesson in review["lessons"])  # day 0 survives
+
+
+def test_solve_excludes_the_test_student_and_review_shows_the_test(monkeypatch):
+    _solve_with_a_driving_test(monkeypatch)
+
+    review = client.get("/api/review").json()
+    assert all(lesson["student_id"] != "S1" for lesson in review["lessons"])
+    assert any(lesson["student_id"] == "S2" for lesson in review["lessons"])
+    unscheduled = {item["student_id"]: item["reason"] for item in review["unscheduled"]}
+    assert unscheduled.get("S1") == "HAS_TEST"
+    assert len(review["driving_tests"]) == 1
+    assert review["driving_tests"][0]["student_ids"] == ["S1"]
+    assert review["driving_tests"][0]["block_start"] == 13 * 60 + 20

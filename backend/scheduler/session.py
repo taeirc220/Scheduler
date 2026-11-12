@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from scheduler.lesson_type_prefs import load_lesson_type_modes
-from scheduler.models import LessonTypeMode, ParseResult, SolveResult, WorkingRange
+from scheduler.models import DrivingTest, LessonTypeMode, ParseResult, SolveResult, WorkingRange
 from scheduler.places import PlaceEntry, load_places
 from scheduler.routing import HomeResolution, PlaceResolution, WeekRouting
 
@@ -79,6 +79,12 @@ class Session:
     friday_hours: WorkingRange | None = None
     blocked_ranges: dict[int, tuple[WorkingRange, ...]] = field(default_factory=dict)
     working_hours_confirmed: bool = False
+    # Driving tests (SPEC §6.x, added 2026-11-11): this run's own input, like blocked_ranges --
+    # starts empty every week (reset()), never remembered as a default. A separate screen,
+    # easy to skip ("אין טסטים השבוע"), but still needs its own explicit confirmation before
+    # Solve, same pattern as working_hours_confirmed.
+    driving_tests: list[DrivingTest] = field(default_factory=list)
+    driving_tests_confirmed: bool = False
     # SPEC §2 step 5 / §10: this run's week-start date (must be a Sunday), used by the export's
     # per-lesson dates and run-details sheet. Starts empty each week like blocked_ranges (not a
     # remembered default like default_working_hours) -- main.py pre-fills next Sunday on GET.
@@ -120,6 +126,8 @@ class Session:
         self.disabled_windows = set()
         self.blocked_ranges = {}
         self.working_hours_confirmed = False
+        self.driving_tests = []
+        self.driving_tests_confirmed = False
         self.week_start = None
         self.solve_status = "idle"
         self.solve_result = None

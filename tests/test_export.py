@@ -9,6 +9,7 @@ from openpyxl import load_workbook
 from scheduler.export import build_workbook
 from scheduler.models import (
     DayHours,
+    DrivingTest,
     Lesson,
     LessonType,
     Location,
@@ -57,7 +58,9 @@ def _rows(sheet, skip_header=True):
     return rows[1:] if skip_header else rows
 
 
-def _basic_export(lessons, students, unscheduled=(), places=None, home_resolutions=None):
+def _basic_export(
+    lessons, students, unscheduled=(), places=None, home_resolutions=None, driving_tests=(),
+):
     parsed = ParseResult(students=students, issues=[])
     result = SolveResult(
         schedule=Schedule(tuple(lessons)), status="FEASIBLE", objective_gap=0.1,
@@ -68,6 +71,7 @@ def _basic_export(lessons, students, unscheduled=(), places=None, home_resolutio
     data = build_workbook(
         parsed, result, settings, _fixed_travel(5), date(2026, 11, 15),
         places or {}, home_resolutions or {}, 10.0, 20.0, "2026-11-15T09:00:00",
+        driving_tests,
     )
     return _workbook_sheets(data)
 
@@ -390,3 +394,132 @@ def test_fixture_end_to_end_export_has_no_crashes_and_covers_every_student():
     assert weekly_names <= student_names
     by_student_names = {row[4] for row in _rows(sheets["לפי תלמיד"])}
     assert by_student_names == student_names
+
+
+# --- driving tests (SPEC §6.x, added 2026-11-11) --------------------------------------------
+
+
+def test_weekly_sheet_shows_a_test_row_with_both_students_named():
+    student1 = _student("S1", "דנה", [])
+    student2 = _student("S2", "עומר", [])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1", "S2"))
+
+    sheets = _basic_export([], [student1, student2], driving_tests=(test,))
+
+    rows = _rows(sheets['לו"ז שבועי'])
+    assert len(rows) == 1
+    row = rows[0]
+    assert row[4] == "דנה, עומר"
+    assert row[5] == "טסט"
+    assert row[6] == "קניון איילון"
+    assert row[7] == "קניון איילון"
+    assert row[8] == "נפרד"
+
+
+def test_weekly_sheet_places_the_test_row_chronologically_among_lessons():
+    student1 = _student("S1", "דנה", [])
+    student2 = _student("S2", "עומר", [])
+    morning = Lesson(
+        student_id="S1", day=2, start=8 * 60, end=9 * 60, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S2",))
+
+    sheets = _basic_export([morning], [student1, student2], driving_tests=(test,))
+
+    rows = _rows(sheets['לו"ז שבועי'])
+    assert [row[4] for row in rows] == ["דנה", "עומר"]  # morning lesson first, then the test
+
+
+def test_test_student_with_no_lessons_is_not_in_the_unscheduled_sheet():
+    student = _student("S1", "דנה", [])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+    unscheduled = [Unscheduled(student_id="S1", reason="HAS_TEST")]
+
+    sheets = _basic_export(
+        [], [student], unscheduled=unscheduled, driving_tests=(test,),
+    )
+
+    rows = _rows(sheets["לא שובצו"])
+    assert [row[1] for row in rows] == ["כל התלמידים שובצו"]
+
+
+def test_a_real_scheduling_failure_still_appears_in_the_unscheduled_sheet_alongside_a_test():
+    tested = _student("S1", "דנה", [])
+    failed = _student("S2", "עומר", [])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+    unscheduled = [
+        Unscheduled(student_id="S1", reason="HAS_TEST"),
+        Unscheduled(student_id="S2", reason="NO_AVAILABILITY"),
+    ]
+
+    sheets = _basic_export(
+        [], [tested, failed], unscheduled=unscheduled, driving_tests=(test,),
+    )
+
+    rows = _rows(sheets["לא שובצו"])
+    assert [row[0] for row in rows] == ["עומר"]  # only the real failure, not the test student
+
+
+def test_by_student_sheet_shows_test_note_for_a_test_student_with_no_lessons():
+    student = _student("S1", "דנה", [])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+    unscheduled = [Unscheduled(student_id="S1", reason="HAS_TEST")]
+
+    sheets = _basic_export(
+        [], [student], unscheduled=unscheduled, driving_tests=(test,),
+    )
+
+    rows = _rows(sheets["לפי תלמיד"])
+    assert rows[0][4] == "דנה"
+    assert rows[0][-1] == "טסט השבוע"
+
+
+def test_by_student_sheet_keeps_the_ordinary_note_for_a_real_failure():
+    student = _student("S1", "דנה", [])
+    unscheduled = [Unscheduled(student_id="S1", reason="NO_AVAILABILITY")]
+
+    sheets = _basic_export([], [student], unscheduled=unscheduled)
+
+    rows = _rows(sheets["לפי תלמיד"])
+    assert "טסט השבוע" not in rows[0][-1]
+    assert "לא שובץ" in rows[0][-1]
+
+
+def test_messages_sheet_includes_a_test_line_for_a_test_student_with_no_lessons():
+    student = _student("S1", "דנה", [])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+
+    sheets = _basic_export([], [student], driving_tests=(test,))
+
+    rows = _rows(sheets["הודעות"])
+    assert len(rows) == 1
+    message = rows[0][1]
+    assert "טסט ביום שלישי" in message
+    assert "14:00" in message
+    assert "איסוף מקניון איילון ב-13:20" in message
+
+
+def test_messages_sheet_includes_both_lessons_and_the_test_line_for_the_same_student():
+    student = _student("S1", "דנה", [])
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+
+    sheets = _basic_export([lesson], [student], driving_tests=(test,))
+
+    message = _rows(sheets["הודעות"])[0][1]
+    assert "השיעורים שלך השבוע" in message
+    assert "טסט ביום שלישי" in message
+
+
+def test_messages_sheet_omits_the_weekly_lessons_line_for_a_test_only_student():
+    student = _student("S1", "דנה", [])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+
+    sheets = _basic_export([], [student], driving_tests=(test,))
+
+    message = _rows(sheets["הודעות"])[0][1]
+    assert "השיעורים שלך השבוע" not in message

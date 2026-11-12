@@ -15,6 +15,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from scheduler.models import (
     DAY_HEADERS,
+    DrivingTest,
     Lesson,
     Location,
     ParseResult,
@@ -115,6 +116,32 @@ def _weekly_row(
     )
 
 
+_HAS_TEST_NOTE = "טסט השבוע"
+
+
+def _test_row(
+    test: DrivingTest, settings: Settings, week_start: date, students_by_id: dict[str, Student],
+) -> tuple:
+    """A driving-test block as one weekly-sheet row (SPEC §6.x), both students named together
+    -- never split into two rows, since it's one physical event, not two lessons."""
+    names = ", ".join(
+        students_by_id[sid].name if sid in students_by_id else sid for sid in test.student_ids
+    )
+    mall = _PLACE_FALLBACK[Place.MALL]
+    return (
+        week_start + timedelta(days=test.day),
+        DAY_HEADERS[test.day].removeprefix("יום "),
+        _format_time(test.block_start(settings)),
+        _format_time(test.block_end(settings)),
+        names,
+        "טסט",
+        mall,
+        mall,
+        "נפרד",
+        "",
+    )
+
+
 def _write_header(sheet: Worksheet, header: tuple) -> None:
     sheet.append(header)
     for cell in sheet[1]:
@@ -130,16 +157,29 @@ def _write_header(sheet: Worksheet, header: tuple) -> None:
 def _weekly_sheet(
     workbook: Workbook, schedule: Schedule, settings: Settings, travel_minutes: TravelMinutes,
     week_start: date, students_by_id: dict[str, Student], places_by_id: dict[str, PlaceEntry],
+    driving_tests: tuple[DrivingTest, ...] = (),
 ) -> None:
     sheet = workbook.active
     sheet.title = "לו\"ז שבועי"
     _write_header(sheet, _WEEKLY_HEADER)
+    # Each driving test's leg calculation stays within its own day's *lessons* only (unaffected
+    # by a test landing in between) -- the test row itself is merged in afterward, purely by
+    # chronological position, not treated as a neighbour for any lesson's own leg.
+    rows: list[tuple[int, int, tuple]] = []
     for lessons in _by_day_sorted(schedule).values():
         for index, lesson in enumerate(lessons):
             leg = _leg_minutes(lessons[index - 1], lesson, settings, travel_minutes) \
                 if index > 0 else None
             row = _weekly_row(lesson, leg, week_start, students_by_id, places_by_id)
-            sheet.append(row)
+            rows.append((lesson.day, lesson.start, row))
+    for test in driving_tests:
+        rows.append((
+            test.day, test.block_start(settings),
+            _test_row(test, settings, week_start, students_by_id),
+        ))
+    rows.sort(key=lambda entry: (entry[0], entry[1]))
+    for _day, _start, row in rows:
+        sheet.append(row)
     for row in sheet.iter_rows(min_row=2, min_col=1, max_col=1):
         row[0].number_format = "DD/MM/YYYY"
 
@@ -147,7 +187,7 @@ def _weekly_sheet(
 def _by_student_sheet(
     workbook: Workbook, schedule: Schedule, settings: Settings, travel_minutes: TravelMinutes,
     unscheduled_by_student: dict[str, str], week_start: date, students: list[Student],
-    places_by_id: dict[str, PlaceEntry],
+    places_by_id: dict[str, PlaceEntry], test_student_ids: frozenset[str] = frozenset(),
 ) -> None:
     sheet = workbook.create_sheet("לפי תלמיד")
     _write_header(sheet, (*_WEEKLY_HEADER, "הערה"))
@@ -169,7 +209,12 @@ def _by_student_sheet(
             key=lambda lesson: (lesson.day, lesson.start),
         )
         if not lessons:
-            note = f"לא שובץ: {unscheduled_by_student.get(student.id, '')}"
+            # SPEC §6.x: a test student with no regular lessons this week isn't a scheduling
+            # failure -- "טסט השבוע", never the generic "not scheduled" note.
+            note = (
+                _HAS_TEST_NOTE if student.id in test_student_ids
+                else f"לא שובץ: {unscheduled_by_student.get(student.id, '')}"
+            )
             rows.append((None, "", "", "", student.name, "", "", "", "", "", note))
             continue
         for lesson in lessons:
@@ -189,10 +234,14 @@ def _unscheduled_sheet(
 ) -> None:
     sheet = workbook.create_sheet("לא שובצו")
     _write_header(sheet, ("תלמיד/ה", "סיבה", "פירוט"))
-    if not result.unscheduled:
+    # SPEC §6.x: a driving-test student with no regular lessons is never a failure to list
+    # here -- they're shown as "טסט השבוע" elsewhere (the weekly sheet's own row, and the
+    # by-student sheet's note), not alongside a genuine scheduling problem.
+    failures = [item for item in result.unscheduled if item.reason != "HAS_TEST"]
+    if not failures:
         sheet.append(("", "כל התלמידים שובצו", ""))
         return
-    for item in result.unscheduled:
+    for item in failures:
         student = students_by_id.get(item.student_id)
         name = student.name if student is not None else item.student_id
         detail = _DETAIL_LABELS.get(item.detail, item.detail)
@@ -200,15 +249,21 @@ def _unscheduled_sheet(
 
 
 def _messages_sheet(
-    workbook: Workbook, schedule: Schedule, week_start: date, students: list[Student],
-    places_by_id: dict[str, PlaceEntry],
+    workbook: Workbook, schedule: Schedule, settings: Settings, week_start: date,
+    students: list[Student], places_by_id: dict[str, PlaceEntry],
+    driving_tests: tuple[DrivingTest, ...] = (),
 ) -> None:
     """A ready-to-copy Hebrew message per student listing their lessons this week -- the
-    instructor sends these manually (SPEC §8's Q14 decision: v1 never sends anything itself)."""
+    instructor sends these manually (SPEC §8's Q14 decision: v1 never sends anything itself).
+    A driving-test student's message gets a test line too (SPEC §6.x), even on a week where
+    that's the only thing in it."""
     sheet = workbook.create_sheet("הודעות")
     _write_header(sheet, ("תלמיד/ה", "הודעה"))
     sheet.column_dimensions["B"].width = 60
     by_day = _by_day_sorted(schedule)
+    tests_by_student: dict[str, DrivingTest] = {
+        sid: test for test in driving_tests for sid in test.student_ids
+    }
     for student in sorted(students, key=lambda s: s.name):
         lessons = sorted(
             (
@@ -217,9 +272,12 @@ def _messages_sheet(
             ),
             key=lambda lesson: (lesson.day, lesson.start),
         )
-        if not lessons:
+        test = tests_by_student.get(student.id)
+        if not lessons and test is None:
             continue
-        lines = [f"שלום {student.name},", "השיעורים שלך השבוע:"]
+        lines = [f"שלום {student.name},"]
+        if lessons:
+            lines.append("השיעורים שלך השבוע:")
         for lesson in lessons:
             lesson_date = (week_start + timedelta(days=lesson.day)).strftime("%d/%m")
             pickup_display = _place_display(lesson.pickup, places_by_id)
@@ -232,6 +290,13 @@ def _messages_sheet(
                 f"{_format_time(lesson.start)}-{_format_time(lesson.end)}: "
                 f"{_LESSON_TYPE_LABELS[lesson.lesson_type.value]}, "
                 f"{place_text}",
+            )
+        if test is not None:
+            test_date = (week_start + timedelta(days=test.day)).strftime("%d/%m")
+            block_start_text = _format_time(test.block_start(settings))
+            lines.append(
+                f"טסט ביום {_DAY_NAMES[test.day]} ({test_date}) ב-{_format_time(test.test_start)}, "
+                f"איסוף מ{_PLACE_FALLBACK[Place.MALL]} ב-{block_start_text}",
             )
         lines.append("בהצלחה!")
         message = "\n".join(lines)
@@ -343,6 +408,7 @@ def build_workbook(
     deterministic_time_used: float,
     wall_seconds: float | None,
     generated_at: str,
+    driving_tests: tuple[DrivingTest, ...] = (),
 ) -> bytes:
     """The full export workbook (SPEC §10): one sheet per artifact, all RTL. Pure function --
     every input explicit, so this is testable without a running session."""
@@ -352,22 +418,26 @@ def build_workbook(
         item.student_id: _REASON_LABELS.get(item.reason, item.reason)
         for item in result.unscheduled
     }
+    test_student_ids = frozenset(sid for test in driving_tests for sid in test.student_ids)
 
     workbook = Workbook()
     _weekly_sheet(
         workbook, result.schedule, settings, travel_minutes, week_start, students_by_id,
-        places_by_id,
+        places_by_id, driving_tests,
     )
     _by_student_sheet(
         workbook, result.schedule, settings, travel_minutes, unscheduled_by_student, week_start,
-        parsed.students, places_by_id,
+        parsed.students, places_by_id, test_student_ids,
     )
     _unscheduled_sheet(workbook, result, students_by_id)
     _print_view_sheet(
         workbook, result.schedule, settings, travel_minutes, week_start, students_by_id,
         places_by_id,
     )
-    _messages_sheet(workbook, result.schedule, week_start, parsed.students, places_by_id)
+    _messages_sheet(
+        workbook, result.schedule, settings, week_start, parsed.students, places_by_id,
+        driving_tests,
+    )
     _run_details_sheet(
         workbook, result, settings, week_start, deterministic_time_used, wall_seconds,
         home_resolutions, students_by_id, generated_at,

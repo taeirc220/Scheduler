@@ -16,6 +16,7 @@ from scheduler.lesson_type_prefs import save_lesson_type_modes
 from scheduler.models import (
     DAY_HEADERS,
     DayHours,
+    DrivingTest,
     Issue,
     Lesson,
     LessonType,
@@ -50,7 +51,7 @@ from scheduler.routing import (
 )
 from scheduler.rules import TravelMinutes, drive_minutes, validate
 from scheduler.session import LESSON_TYPE_MODES_FILE, PLACES_FILE, next_sunday, session
-from scheduler.solver import build_candidates
+from scheduler.solver import Candidate, build_candidates
 from scheduler.solver import solve as solve_schedule
 
 # Loaded here, not just by the one-off scripts under scripts/ (each of which calls this
@@ -449,6 +450,112 @@ def set_week_start(body: SetWeekStart) -> dict:
     return _working_hours_summary()
 
 
+# --- Driving tests (SPEC §6.x, added 2026-11-11) --------------------------------------------
+
+
+def _driving_test_dict(test: DrivingTest, settings: Settings, index: int) -> dict:
+    """One test's computed block plus its own warnings (outside working hours or a student's
+    own window, SPEC §6.x) -- validated alone, not against the full set, so this never reports
+    an overlap with another test (that's a hard rejection at add-time, not a standing warning)."""
+    issues = validate(Schedule(()), _effective_parsed(), settings, driving_tests=(test,))
+    warnings = [i for i in issues if i.severity == Severity.WARNING]
+    return {
+        "index": index,
+        "day": test.day,
+        "test_start": test.test_start,
+        "student_ids": list(test.student_ids),
+        "block_start": test.block_start(settings),
+        "test_end": test.test_end(settings),
+        "block_end": test.block_end(settings),
+        "warnings": [{"code": w.code, "student_id": w.student_id} for w in warnings],
+    }
+
+
+def _driving_tests_summary() -> dict:
+    settings = Settings(working_hours=_effective_working_hours())
+    return {
+        "tests": [
+            _driving_test_dict(test, settings, index)
+            for index, test in enumerate(session.driving_tests)
+        ],
+        "confirmed": session.driving_tests_confirmed,
+    }
+
+
+@app.get("/api/driving-tests")
+def get_driving_tests() -> dict:
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    return _driving_tests_summary()
+
+
+class AddDrivingTest(BaseModel):
+    day: int
+    test_start: int
+    student_ids: list[str]
+
+    @model_validator(mode="after")
+    def _one_or_two_distinct_students(self) -> "AddDrivingTest":
+        if not 1 <= len(self.student_ids) <= 2:
+            raise ValueError("a driving test needs 1 or 2 students")
+        if len(set(self.student_ids)) != len(self.student_ids):
+            raise ValueError("a driving test cannot list the same student twice")
+        return self
+
+
+@app.post("/api/driving-tests")
+def add_driving_test(body: AddDrivingTest) -> dict:
+    """SPEC §6.x: date/time/1-2 students; the block is computed and shown (never asked for
+    directly). Rejected outright (never silently adjusted) for: an unknown student, a student
+    who already has a test this week (decision: one test per student per week), or a block that
+    overlaps another test's (H2: one car) -- but allowed, with only a warning, outside working
+    hours or either student's own window (SPEC §6.x: fixed by the licensing office)."""
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    for student_id in body.student_ids:
+        _find_student(student_id)
+
+    already_tested = {sid for test in session.driving_tests for sid in test.student_ids}
+    duplicate = next((sid for sid in body.student_ids if sid in already_tested), None)
+    if duplicate is not None:
+        raise HTTPException(status_code=409, detail="DRIVING_TEST_STUDENT_ALREADY_HAS_ONE")
+
+    candidate = DrivingTest(
+        day=body.day, test_start=body.test_start, student_ids=tuple(body.student_ids),
+    )
+    settings = Settings(working_hours=_effective_working_hours())
+    issues = validate(
+        Schedule(()), _effective_parsed(), settings,
+        driving_tests=(*session.driving_tests, candidate),
+    )
+    if any(i.code == "TEST_OVERLAP" for i in issues):
+        raise HTTPException(status_code=409, detail="DRIVING_TEST_OVERLAPS_ANOTHER")
+
+    session.driving_tests.append(candidate)
+    session.driving_tests_confirmed = False  # re-confirm after any change (like working hours)
+    return _driving_tests_summary()
+
+
+@app.delete("/api/driving-tests/{index}")
+def remove_driving_test(index: int) -> dict:
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    if not 0 <= index < len(session.driving_tests):
+        raise HTTPException(status_code=404, detail="DRIVING_TEST_NOT_FOUND")
+    del session.driving_tests[index]
+    return _driving_tests_summary()
+
+
+@app.post("/api/driving-tests/confirm")
+def confirm_driving_tests() -> dict:
+    """SPEC §6.x: its own explicit confirmation gate before Solve, same pattern as working
+    hours -- "אין טסטים השבוע" is this same call with nothing added first."""
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    session.driving_tests_confirmed = True
+    return _driving_tests_summary()
+
+
 def _effective_parsed() -> ParseResult:
     """This week's parsed students with any instructor-disabled window removed (SPEC §2) --
     a disabled window never reaches candidate generation, same as if never offered -- and each
@@ -490,6 +597,7 @@ def _log_any_rule_violations(
 def _run_solve(
     parsed: ParseResult, settings: Settings, places: dict,
     locked_lessons: tuple[Lesson, ...] = (), week_routing: WeekRouting | None = None,
+    driving_tests: tuple[DrivingTest, ...] = (),
 ) -> None:
     """`week_routing`, if given (a partial re-solve, SPEC §8), is reused as-is instead of
     rebuilt -- `build_location_for`/`build_travel_minutes` already skip anything it has."""
@@ -503,6 +611,22 @@ def _run_solve(
         # Both lesson types (build_candidates' default): the matrix must cover every location
         # a DOUBLE upgrade could ever need too, not just stage 1's STANDARD-only candidates.
         candidates = build_candidates(parsed, settings, week.location_for)
+        if driving_tests and parsed.students:
+            # SPEC §6.x: candidate_location_pairs (routing.py) derives its whole location set
+            # from `candidates` alone -- a driving test's mall point needs to be in there too,
+            # even on a week where no *regular* candidate happens to use the mall at all, or
+            # the matrix would never cover it and the test's own circuit node would have no
+            # drive time to/from anything.
+            mall = week.location_for(parsed.students[0], Place.MALL)
+            if mall is not None:
+                candidates = candidates + [
+                    Candidate(
+                        student_id=f"__test_matrix__{i}", lesson_type=LessonType.TEST,
+                        day=test.day, pickup=mall, drop=mall, duration=0,
+                        earliest_start=0, latest_start=0,
+                    )
+                    for i, test in enumerate(driving_tests)
+                ]
         _t2 = time.monotonic()
         travel_minutes = build_travel_minutes(provider, week, candidates)
         _t3 = time.monotonic()
@@ -517,6 +641,7 @@ def _run_solve(
         session.solve_result = solve_schedule(
             parsed, settings, travel_minutes, week.location_for, locked_lessons,
             on_checkpoint=lambda checkpoint: setattr(session, "solve_result", checkpoint),
+            driving_tests=driving_tests,
         )
         _log_any_rule_violations(session.solve_result.schedule, parsed, settings, travel_minutes)
         session.solve_status = "done"
@@ -551,13 +676,14 @@ def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
     if week_routing is None:
         week_routing = session.week_routing
     parsed, settings, places = _build_solve_inputs()
+    driving_tests = tuple(session.driving_tests)
     session.solve_status = "running"
     session.solve_error = None
     session.solve_started_at = time.monotonic()
     session.solve_wall_seconds = None
     session.solve_thread = threading.Thread(
         target=_run_solve,
-        args=(parsed, settings, places, locked_lessons, week_routing),
+        args=(parsed, settings, places, locked_lessons, week_routing, driving_tests),
         daemon=True,
     )
     session.solve_thread.start()
@@ -578,6 +704,8 @@ def start_solve() -> dict:
         return {"error": "VALIDATION_NOT_ACKNOWLEDGED"}
     if not session.working_hours_confirmed:
         return {"error": "WORKING_HOURS_NOT_CONFIRMED"}
+    if not session.driving_tests_confirmed:
+        return {"error": "DRIVING_TESTS_NOT_CONFIRMED"}
     if session.solve_status == "running":
         # No two CP-SAT runs at once: rejected outright, not silently merged into the one
         # already going.
@@ -647,11 +775,16 @@ def review() -> dict:
     if session.solve_result is None:
         return {"error": "NO_SOLVE_RESULT"}
     result = session.solve_result
+    settings = Settings(working_hours=_effective_working_hours())
     return {
         **_solve_result_dict(),
         "partial": session.solve_status == "running",
         "lessons": [_lesson_dict(lesson) for lesson in result.schedule.lessons],
         "unscheduled": [_unscheduled_dict(item) for item in result.unscheduled],
+        "driving_tests": [
+            _driving_test_dict(test, settings, index)
+            for index, test in enumerate(session.driving_tests)
+        ],
     }
 
 
@@ -677,6 +810,7 @@ def export_workbook() -> Response:
         session.solve_result.deterministic_time_used,
         session.solve_wall_seconds,
         datetime.now().isoformat(timespec="seconds"),
+        tuple(session.driving_tests),
     )
     return Response(
         content=data,
