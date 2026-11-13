@@ -1,16 +1,19 @@
-// Shows a student's name with their stable ID available in small print and as a tooltip --
-// never the ID alone (display only; logs and saved files stay ID-only, CLAUDE.md).
+// Shows a student's name, with their stable ID always reachable as a tooltip but never in
+// the main text -- except on the Review screen (SPEC design pass: the instructor needs the
+// ID there to tell two same-named students' lessons apart), which passes showId.
 interface StudentNameProps {
   id: string
   names: Record<string, string>
+  showId?: boolean
 }
 
-function StudentName({ id, names }: StudentNameProps) {
+function StudentName({ id, names, showId = false }: StudentNameProps) {
   const name = names[id]
   if (!name) return <>{id}</>
   return (
     <span title={`מזהה: ${id}`}>
-      {name} <small>(מזהה: {id})</small>
+      {name}
+      {showId && <> <small>(מזהה: {id})</small></>}
     </span>
   )
 }

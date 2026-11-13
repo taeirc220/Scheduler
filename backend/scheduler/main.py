@@ -174,6 +174,9 @@ def _home_status_dict(resolution: HomeResolution | None) -> dict | None:
         "pin": list(resolution.pin) if resolution.pin else None,
         "overridden": resolution.overridden,
         "only_city_level": resolution.only_city_level_candidates,
+        # Visual design pass (2026-11-13): shown next to each candidate so the instructor can
+        # judge it against what was actually typed (the original export text, or an edit+retry).
+        "typed_address": resolution.queried_address,
     }
 
 

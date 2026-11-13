@@ -7,6 +7,7 @@ import {
   type ValidationSummary,
 } from '../api'
 import { geocodingErrorMessage } from '../geocodingErrorLabels'
+import { CheckIcon, WarningIcon } from '../Icon'
 import { issueLabel } from '../issueLabels'
 import StudentName from '../StudentName'
 import LocationsRepair from './LocationsRepair'
@@ -71,55 +72,75 @@ function ValidationScreen({ summary, studentNames, onAcknowledged }: ValidationS
   const warnings = summary.issues.filter((issue) => issue.severity === 'warning')
 
   return (
-    <section>
-      <h2>בדיקת הקובץ</h2>
-      <p>
-        {summary.student_count} תלמידים, {summary.window_count} חלונות זמינות,{' '}
-        {summary.option_count} אפשרויות.
-      </p>
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      <div>
+        <h2 style={{ fontSize: 22, fontWeight: 700 }}>בדיקת הקובץ</h2>
+        <p style={{ color: 'var(--color-text-muted)' }}>
+          {summary.student_count} תלמידים, {summary.window_count} חלונות זמינות,{' '}
+          {summary.option_count} אפשרויות.
+        </p>
+      </div>
 
-      {summary.issues.length === 0 && <p>לא נמצאו בעיות בקובץ.</p>}
+      {summary.issues.length === 0 && (
+        <p className="banner banner-success">
+          <CheckIcon />
+          לא נמצאו בעיות בקובץ.
+        </p>
+      )}
 
       {errors.length > 0 && (
-        <div role="alert">
-          <h3>שגיאות ({errors.length})</h3>
-          <ul>
-            {errors.map((issue, index) => (
-              <IssueRow key={index} issue={issue} studentNames={studentNames} />
-            ))}
-          </ul>
+        <div className="banner banner-danger" style={{ alignItems: 'flex-start' }}>
+          <WarningIcon />
+          <div>
+            <strong>שגיאות ({errors.length})</strong>
+            <ul style={{ marginBottom: 0 }}>
+              {errors.map((issue, index) => (
+                <IssueRow key={index} issue={issue} studentNames={studentNames} />
+              ))}
+            </ul>
+          </div>
         </div>
       )}
 
       {warnings.length > 0 && (
-        <div>
-          <h3>אזהרות ({warnings.length})</h3>
-          <ul>
-            {warnings.map((issue, index) => (
-              <IssueRow key={index} issue={issue} studentNames={studentNames} />
-            ))}
-          </ul>
+        <div className="banner banner-warning" style={{ alignItems: 'flex-start' }}>
+          <WarningIcon />
+          <div>
+            <strong>אזהרות ({warnings.length})</strong>
+            <ul style={{ marginBottom: 0 }}>
+              {warnings.map((issue, index) => (
+                <IssueRow key={index} issue={issue} studentNames={studentNames} />
+              ))}
+            </ul>
+          </div>
         </div>
       )}
 
       <LocationsRepair onStatus={handleLocationsStatus} studentNames={studentNames} />
 
       {geocodingError && (
-        <div role="alert">
-          <p>{geocodingErrorMessage(geocodingError)}</p>
-          <p>
-            <small>קוד טכני: {geocodingError}</small>
-          </p>
+        <div className="banner banner-danger" style={{ alignItems: 'flex-start' }}>
+          <WarningIcon />
+          <div>
+            <p style={{ margin: 0 }}>{geocodingErrorMessage(geocodingError)}</p>
+            <p style={{ margin: 0, fontSize: 12, color: 'var(--color-text-muted)' }}>
+              קוד טכני: {geocodingError}
+            </p>
+          </div>
         </div>
       )}
 
-      <button
-        onClick={() => void handleAcknowledge()}
-        disabled={acknowledging || geocodingError !== null}
-      >
-        {summary.acknowledged ? 'הרשימה אושרה — להמשיך' : 'קראתי את הרשימה, אפשר להמשיך'}
-      </button>
-      {errorMessage && <p role="alert">{errorMessage}</p>}
+      <div>
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={() => void handleAcknowledge()}
+          disabled={acknowledging || geocodingError !== null}
+        >
+          {summary.acknowledged ? 'הרשימה אושרה -- להמשיך' : 'קראתי את הרשימה, אפשר להמשיך'}
+        </button>
+      </div>
+      {errorMessage && <p role="alert" className="banner banner-danger">{errorMessage}</p>}
     </section>
   )
 }

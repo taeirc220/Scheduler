@@ -128,6 +128,7 @@ export interface HomeStatus {
   pin: [number, number] | null
   overridden: boolean
   only_city_level: boolean // every candidate is city-level only -- no street was found at all
+  typed_address: string | null // the text actually geocoded (original export text, or an edit)
 }
 
 export interface PlaceStatus {

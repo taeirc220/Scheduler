@@ -262,6 +262,7 @@ class HomeResolution:
     student_id: str
     outcome: str  # classify_home's own outcomes (OK/FLAGGED/WRONG/NO_RESULT), or NO_ADDRESS/ERROR
     candidates: tuple[GeoResult, ...] = ()  # up to 3 raw geocode results, for the repair UI
+    queried_address: str | None = None  # the text actually geocoded (original or edited+retried)
     selected_index: int | None = None  # instructor picked candidates[selected_index]
     pin: Coordinates | None = None  # a manual pin, already service-area-checked
     overridden: bool = False  # H5: this one place is used despite staying flagged
@@ -350,7 +351,7 @@ def geocode_home(
     try:
         results = provider.geocode(text)
     except GeoError:
-        return HomeResolution(student_id=student.id, outcome="ERROR")
+        return HomeResolution(student_id=student.id, outcome="ERROR", queried_address=text)
     if not results and address is not None:
         _, typed_city = split_address(text)
         if typed_city is None:
@@ -366,6 +367,7 @@ def geocode_home(
     verdict = classify_home(text, results)
     return HomeResolution(
         student_id=student.id, outcome=verdict.outcome, candidates=tuple(results[:3]),
+        queried_address=text,
     )
 
 

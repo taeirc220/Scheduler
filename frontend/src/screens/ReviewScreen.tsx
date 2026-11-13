@@ -175,7 +175,7 @@ function LessonRow({
         style={{ cursor: 'pointer', background: selected ? 'var(--color-primary-tint)' : undefined }}
       >
         <td>
-          <StudentName id={lesson.student_id} names={studentNames} />
+          <StudentName id={lesson.student_id} names={studentNames} showId />
           {lesson.locked && (
             <span title="שיעור נעול" style={{ marginInlineStart: 6, color: 'var(--color-text-muted)' }}>
               <LockIcon size={13} />
@@ -341,7 +341,7 @@ function AddLessonForm({
         ))}
       </select>
       <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void handleAdd()}>
-        הוסף שיעור ל<StudentName id={studentId} names={studentNames} />
+        הוסף שיעור ל<StudentName id={studentId} names={studentNames} showId />
       </button>
     </span>
   )
@@ -715,7 +715,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
           <ul style={{ margin: 0, paddingInlineStart: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
             {failures.map((item) => (
               <li key={item.student_id}>
-                <StudentName id={item.student_id} names={studentNames} /> --{' '}
+                <StudentName id={item.student_id} names={studentNames} showId /> --{' '}
                 {reasonLabel(item.reason)}
                 {item.detail && ` (${item.detail})`}
                 <br />

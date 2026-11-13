@@ -8,11 +8,14 @@ import {
   selectHomeCandidate,
   setHomePin,
   type ApiResult,
+  type Candidate,
   type HomeStatus,
   type LocationsStatus,
   type PlaceStatus,
   type StudentLocationStatus,
 } from '../api'
+import { CheckIcon, MapPinIcon, WarningIcon } from '../Icon'
+import MapPicker from '../MapPicker'
 import StudentName from '../StudentName'
 
 // A home at one of these statuses is schedulable (SPEC H5) and needs no repair UI.
@@ -26,15 +29,76 @@ interface RepairProps {
   onUpdated: (status: LocationsStatus) => void
 }
 
+/** The first pickable candidate is the recommended one: the geocoder already ranks its own
+ * results, and only a street-address/premise-level result is pickable at all (SPEC §9), so the
+ * first such candidate is also the best match it found. */
+function isRecommended(candidate: Candidate, candidates: Candidate[]): boolean {
+  if (!candidate.pickable) return false
+  return candidates.findIndex((c) => c.pickable) === candidates.indexOf(candidate)
+}
+
+function CandidateRow({
+  candidate,
+  recommended,
+  typedAddress,
+  busy,
+  onPick,
+}: {
+  candidate: Candidate
+  recommended: boolean
+  typedAddress: string | null
+  busy: boolean
+  onPick: () => void
+}) {
+  return (
+    <li
+      style={{
+        display: 'flex', flexDirection: 'column', gap: 4, padding: '10px 12px',
+        border: `1px solid ${recommended ? 'var(--color-primary)' : 'var(--color-border)'}`,
+        borderRadius: 'var(--radius-sm)',
+        background: recommended ? 'var(--color-primary-tint)' : 'var(--color-surface)',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <MapPinIcon size={15} />
+        <strong>{candidate.label || `${candidate.lat}, ${candidate.lng}`}</strong>
+        <span className="badge badge-muted">{candidate.precision}</span>
+        {recommended && <span className="badge badge-success">מומלץ</span>}
+      </div>
+      {typedAddress && (
+        <span style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
+          הכתובת שהוזנה: {typedAddress}
+        </span>
+      )}
+      {candidate.pickable ? (
+        <div>
+          <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={onPick}>
+            בחר כתובת זו
+          </button>
+          <span style={{ marginInlineStart: 8, fontSize: 13, color: 'var(--color-text-muted)' }}>
+            {recommended
+              ? 'מומלץ: הרחוב והמספר תואמים את מה שהוזן'
+              : 'אפשרות נוספת שנמצאה'}
+          </span>
+        </div>
+      ) : (
+        <span style={{ fontSize: 13, color: 'var(--color-warning)' }}>
+          לא מדויק מספיק לבחירה (אין מספיק פירוט ברמת רחוב/מספר) -- בחירה תשבץ את התלמיד/ה
+          במיקום לא מדויק
+        </span>
+      )}
+    </li>
+  )
+}
+
 function HomeRepair({ studentId, home, onUpdated }: RepairProps & {
   studentId: string
   home: HomeStatus
 }) {
   const [address, setAddress] = useState('')
-  const [lat, setLat] = useState('')
-  const [lng, setLng] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [showMap, setShowMap] = useState(false)
 
   async function run(action: () => Promise<ApiResult<LocationsStatus>>) {
     setBusy(true)
@@ -54,64 +118,83 @@ function HomeRepair({ studentId, home, onUpdated }: RepairProps & {
   // could ever be picked, so the generic "needs checking" text would be misleading.
   const homeMessage = home.status === 'flagged'
     ? (home.only_city_level
-      ? 'Google מצא רק את העיר, לא את הרחוב. בדוק את שם הרחוב (למשל ב-Google Maps) ונסה שוב.'
-      : 'דורש בדיקה (לא אומת במדויק)')
+      ? 'נמצאה רק העיר, לא הרחוב. בדוק/י את שם הרחוב (למשל ב-Google Maps) ונסה/י שוב.'
+      : 'הכתובת דורשת בדיקה (לא אומתה במדויק)')
     : home.outcome === 'NO_RESULT'
-      ? 'לא נמצאה כתובת מתאימה. נסה לכתוב רחוב, מספר ועיר.'
+      ? 'לא נמצאה כתובת מתאימה. נסה/י לכתוב רחוב, מספר ועיר.'
       : home.outcome === 'NO_ADDRESS'
         ? 'לא הוזנה כתובת'
-        : 'תקלה בבדיקת הכתובת, נסה שוב'
+        : 'תקלה בבדיקת הכתובת, נסה/י שוב'
 
   return (
-    <div>
-      <p>בית: {homeMessage}</p>
+    <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <WarningIcon size={16} />
+        <strong>בית: {homeMessage}</strong>
+      </div>
+
       {home.candidates.length > 0 && (
-        <ul>
+        <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 8 }}>
           {home.candidates.map((candidate, index) => (
-            <li key={index}>
-              {candidate.label || `${candidate.lat}, ${candidate.lng}`}
-              {' '}({candidate.precision}){' '}
-              {candidate.pickable ? (
-                <button
-                  disabled={busy}
-                  onClick={() => void run(() => selectHomeCandidate(studentId, index))}
-                >
-                  בחר כתובת זו
-                </button>
-              ) : (
-                <em>לא מדויק מספיק לבחירה</em>
-              )}
-            </li>
+            <CandidateRow
+              key={index}
+              candidate={candidate}
+              recommended={isRecommended(candidate, home.candidates)}
+              typedAddress={home.typed_address}
+              busy={busy}
+              onPick={() => void run(() => selectHomeCandidate(studentId, index))}
+            />
           ))}
         </ul>
       )}
-      <div>
+
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
         <input
           value={address}
           onChange={(event) => setAddress(event.target.value)}
-          placeholder="כתובת מתוקנת"
+          placeholder="כתובת מתוקנת (רחוב, מספר, עיר)"
+          style={{ flex: 1, minWidth: 220 }}
         />
         <button
+          type="button" className="btn btn-secondary btn-sm"
           disabled={busy || !address}
           onClick={() => void run(() => editHomeAddress(studentId, address))}
         >
           בדוק כתובת מתוקנת
         </button>
       </div>
+
       <div>
-        <input value={lat} onChange={(event) => setLat(event.target.value)} placeholder="קו רוחב" />
-        <input value={lng} onChange={(event) => setLng(event.target.value)} placeholder="קו אורך" />
-        <button
-          disabled={busy || !lat || !lng}
-          onClick={() => void run(() => setHomePin(studentId, Number(lat), Number(lng)))}
-        >
-          קבע מיקום על המפה (לפי קואורדינטות)
+        <button type="button" className="btn btn-text btn-sm" onClick={() => setShowMap((v) => !v)}>
+          {showMap ? 'הסתר מפה' : 'סמן מיקום על מפה'}
         </button>
+        {showMap && (
+          <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <MapPicker
+              pin={home.pin}
+              onPick={(lat, lng) => void run(() => setHomePin(studentId, lat, lng))}
+            />
+            <span style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
+              לחיצה על המפה קובעת את מיקום הבית במדויק, גם אם הכתובת לא נמצאה.
+            </span>
+          </div>
+        )}
       </div>
-      <button disabled={busy} onClick={() => void run(() => overrideHome(studentId, true))}>
-        אשר בכל זאת לשבוע זה (עקיפה)
-      </button>
-      {error && <p role="alert">{error}</p>}
+
+      <div>
+        <button type="button" className="btn btn-danger btn-sm" disabled={busy} onClick={() => void run(() => overrideHome(studentId, true))}>
+          אשר בכל זאת לשבוע זה
+        </button>
+        <span style={{ marginInlineStart: 8, fontSize: 13, color: 'var(--color-text-muted)' }}>
+          התלמיד/ה ישובץ/תשובץ, אבל זמני הנסיעה אליו/ה עשויים להיות לא מדויקים
+        </span>
+      </div>
+
+      <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-muted)' }}>
+        אם לא נבחר, לא נבדק מיקום ולא תוקן: התלמיד/ה הזה לא ישובץ השבוע.
+      </p>
+
+      {error && <p role="alert" className="banner banner-danger">{error}</p>}
     </div>
   )
 }
@@ -134,17 +217,23 @@ function PlaceRepair({ place, onUpdated }: RepairProps & { place: PlaceStatus })
   }
 
   return (
-    <div>
-      <p>{place.kind === 'SCHOOL' ? 'בית ספר' : 'קניון'} לא מזוהה: {place.text}</p>
-      <input
-        value={placeId}
-        onChange={(event) => setPlaceId(event.target.value)}
-        placeholder="מזהה מקום קיים (Google place ID)"
-      />
-      <button disabled={busy || !placeId} onClick={() => void handleMap()}>
-        שייך לכתובת שם קיים ברשימת המקומות
-      </button>
-      {error && <p role="alert">{error}</p>}
+    <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <WarningIcon size={16} />
+        <strong>{place.kind === 'SCHOOL' ? 'בית ספר' : 'קניון'} לא מזוהה: {place.text}</strong>
+      </div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <input
+          value={placeId}
+          onChange={(event) => setPlaceId(event.target.value)}
+          placeholder="מזהה מקום קיים (Google place ID)"
+          style={{ flex: 1, minWidth: 220 }}
+        />
+        <button type="button" className="btn btn-secondary btn-sm" disabled={busy || !placeId} onClick={() => void handleMap()}>
+          שייך לכתובת שם קיים ברשימת המקומות
+        </button>
+      </div>
+      {error && <p role="alert" className="banner banner-danger">{error}</p>}
     </div>
   )
 }
@@ -178,7 +267,7 @@ function LocationsRepair({ onStatus, studentNames }: LocationsRepairProps) {
   }
 
   if (loadError) {
-    return <p role="alert">לא ניתן לטעון את סטטוס הכתובות: {loadError}</p>
+    return <p role="alert" className="banner banner-danger">לא ניתן לטעון את סטטוס הכתובות: {loadError}</p>
   }
   if (status === null) {
     return <p role="status">בודק כתובות ובתי ספר…</p>
@@ -195,15 +284,20 @@ function LocationsRepair({ onStatus, studentNames }: LocationsRepairProps) {
   )
 
   if (problems.length === 0) {
-    return <p>כל הכתובות ובתי הספר אומתו.</p>
+    return (
+      <p className="banner banner-success">
+        <CheckIcon />
+        כל הכתובות ובתי הספר אומתו.
+      </p>
+    )
   }
 
   return (
-    <section>
-      <h3>כתובות ומקומות שדורשים בדיקה ({problems.length})</h3>
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <h3 style={{ fontSize: 16, fontWeight: 700 }}>כתובות ומקומות שדורשים בדיקה ({problems.length})</h3>
       {problems.map((student) => (
-        <div key={student.student_id}>
-          <h4>
+        <div key={student.student_id} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <h4 style={{ margin: 0, fontSize: 15 }}>
             <StudentName id={student.student_id} names={studentNames} />
           </h4>
           {needsHomeRepair(student.home) && (

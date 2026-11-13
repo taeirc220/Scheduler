@@ -1472,7 +1472,9 @@ def _set_session_with_home(outcome="FLAGGED", candidates=()):
         home_address="some address",
     )
     session.parsed = ParseResult(students=[student], issues=[])
-    resolution = HomeResolution(student_id="S1", outcome=outcome, candidates=candidates)
+    resolution = HomeResolution(
+        student_id="S1", outcome=outcome, candidates=candidates, queried_address="some address",
+    )
     session.home_resolutions = {"S1": resolution}
     session.week_routing = week_routing_from_resolutions(session.home_resolutions, {})
     return resolution
@@ -1489,6 +1491,24 @@ def test_edit_home_address_replaces_the_resolution(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["students"][0]["home"]["status"] == "verified"
+
+
+def test_home_status_shows_the_original_typed_address(monkeypatch):
+    _set_session_with_home(outcome="OK", candidates=())
+    response = client.get("/api/validation/locations")
+    assert response.json()["students"][0]["home"]["typed_address"] == "some address"
+
+
+def test_edit_home_address_updates_the_typed_address_to_the_edit(monkeypatch):
+    _set_session_with_home(outcome="NO_RESULT")
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+
+    response = client.post(
+        "/api/validation/locations/S1/home/edit", json={"address": "a better address"},
+    )
+
+    assert response.json()["students"][0]["home"]["typed_address"] == "a better address"
 
 
 def test_edit_home_address_unknown_student_is_404(monkeypatch):
