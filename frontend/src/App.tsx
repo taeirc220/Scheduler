@@ -7,8 +7,19 @@ import SolveScreen from './screens/SolveScreen'
 import UploadScreen from './screens/UploadScreen'
 import ValidationScreen from './screens/ValidationScreen'
 import WorkingHoursScreen from './screens/WorkingHoursScreen'
+import StepIndicator from './StepIndicator'
+import type { StepIndex } from './steps'
 
 type Step = 'validation' | 'requests' | 'driving-tests' | 'working-hours' | 'solve' | 'review'
+
+const STEP_INDEX: Record<Step, StepIndex> = {
+  validation: 1, requests: 2, 'driving-tests': 3, 'working-hours': 4, solve: 5, review: 6,
+}
+// Reverse of STEP_INDEX, for the step indicator's "go back" clicks -- index 0 (upload) has no
+// entry: starting over means a fresh upload, not a step this bar can jump back to.
+const STEP_FOR_INDEX: Record<number, Step> = {
+  1: 'validation', 2: 'requests', 3: 'driving-tests', 4: 'working-hours', 5: 'solve', 6: 'review',
+}
 
 function App() {
   const [summary, setSummary] = useState<ValidationSummary | null>(null)
@@ -46,9 +57,19 @@ function App() {
     })
   }
 
+  const currentStepIndex: StepIndex = summary === null ? 0 : STEP_INDEX[step]
+
   return (
     <main>
-      <h1>שיבוץ שיעורי נהיגה</h1>
+      <h1 style={{ padding: '24px 24px 0' }}>שיבוץ שיעורי נהיגה</h1>
+      <StepIndicator
+        current={currentStepIndex}
+        onNavigate={(index) => {
+          const target = STEP_FOR_INDEX[index]
+          if (target) setStep(target)
+        }}
+      />
+      <div style={{ padding: 24 }}>
       {summary === null && (
         <UploadScreen
           onUploaded={(uploaded) => {
@@ -95,6 +116,7 @@ function App() {
       {summary !== null && step === 'review' && (
         <ReviewScreen studentNames={studentNames} students={requests?.students ?? []} />
       )}
+      </div>
     </main>
   )
 }

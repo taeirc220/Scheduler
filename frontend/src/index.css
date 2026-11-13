@@ -1,20 +1,213 @@
+/* Design foundation (visual design pass, 2026-11-13): colour tokens, typography, and the
+   shared component classes every screen builds on -- one definition of "a primary button"
+   or "a warning banner" instead of each screen inventing its own. */
+
 :root {
-  font-family: system-ui, 'Segoe UI', Arial, sans-serif;
   color-scheme: light dark;
+
+  /* Colour tokens -- light-dark() keeps the one dark-mode affordance the app already had. */
+  --color-primary: light-dark(#2563eb, #3b82f6);
+  --color-primary-hover: light-dark(#1d4ed8, #60a5fa);
+  --color-primary-tint: light-dark(#eff6ff, #1e2a4a);
+  --color-danger: light-dark(#dc2626, #f87171);
+  --color-danger-hover: light-dark(#b91c1c, #fca5a5);
+  --color-danger-tint: light-dark(#fef2f2, #3f1d1d);
+  --color-danger-border: light-dark(#fecaca, #7f1d1d);
+  --color-success: light-dark(#16a34a, #4ade80);
+  --color-success-tint: light-dark(#f0fdf4, #142e1c);
+  --color-warning: light-dark(#d97706, #fbbf24);
+  --color-warning-tint: light-dark(#fffbeb, #3a2a0f);
+  --color-double: light-dark(#6d28d9, #c4b5fd);
+  --color-double-tint: light-dark(#ede9fe, #2e1f54);
+  --color-bg: light-dark(#f8fafc, #0f172a);
+  --color-surface: light-dark(#ffffff, #1e293b);
+  --color-border: light-dark(#e2e8f0, #334155);
+  --color-text: light-dark(#0f172a, #f1f5f9);
+  --color-text-muted: light-dark(#475569, #94a3b8);
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  font-family: 'IBM Plex Sans Hebrew', system-ui, 'Segoe UI', Arial, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
 }
 
 body {
   margin: 0;
-  padding: 2rem;
+  padding: 0;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: 15px;
+  line-height: 1.5;
 }
+
+h1, h2, h3 {
+  margin: 0;
+}
+
+/* --- Buttons: one primary action per screen, everything else secondary/danger/text. -------- */
+
+.btn {
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  border-radius: var(--radius-md);
+  padding: 11px 22px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  line-height: 1;
+}
+.btn-primary {
+  background: var(--color-primary);
+  color: #fff;
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--color-primary-hover);
+}
+.btn-secondary {
+  background: var(--color-surface);
+  color: var(--color-text);
+  border-color: var(--color-border);
+}
+.btn-secondary:hover:not(:disabled) {
+  background: var(--color-bg);
+}
+.btn-danger {
+  background: var(--color-surface);
+  color: var(--color-danger);
+  border-color: var(--color-danger-border);
+}
+.btn-danger:hover:not(:disabled) {
+  background: var(--color-danger-tint);
+}
+.btn-text {
+  background: transparent;
+  color: var(--color-primary);
+  border: none;
+  padding: 6px 4px;
+}
+.btn-sm {
+  font-size: 13px;
+  padding: 7px 14px;
+}
+.btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* --- Cards, badges, banners ------------------------------------------------------------------ */
+
+.card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-6);
+}
+
+.badge {
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 3px 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.badge-success { background: var(--color-success-tint); color: var(--color-success); }
+.badge-primary { background: var(--color-primary-tint); color: var(--color-primary); }
+.badge-warning { background: var(--color-warning-tint); color: var(--color-warning); }
+.badge-double { background: var(--color-double-tint); color: var(--color-double); }
+.badge-muted {
+  background: var(--color-bg);
+  color: var(--color-text-muted);
+  border: 1px solid var(--color-border);
+}
+
+.banner {
+  border-radius: var(--radius-md);
+  padding: var(--space-4) var(--space-6);
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  font-size: 14px;
+}
+.banner-success { background: var(--color-success-tint); color: var(--color-success); }
+.banner-danger { background: var(--color-danger-tint); color: var(--color-danger); }
+.banner-warning { background: var(--color-warning-tint); color: var(--color-warning); }
+.banner svg { flex-shrink: 0; margin-top: 2px; }
+
+/* --- Form fields ------------------------------------------------------------------------------ */
+
+.field-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  display: block;
+  margin-bottom: 6px;
+}
+
+input[type='text'],
+input[type='time'],
+input[type='date'],
+input[type='number'],
+select {
+  font-family: inherit;
+  font-size: 15px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+input:focus-visible,
+select:focus-visible,
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+/* --- Tables ------------------------------------------------------------------------------------ */
 
 table {
   border-collapse: collapse;
   width: 100%;
 }
 
-th,
-td {
+table.app-table th,
+table.app-table td {
+  border: none;
+  padding: 10px 14px;
+  text-align: start;
+  vertical-align: middle;
+}
+table.app-table th {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--color-text-muted);
+  border-bottom: 2px solid var(--color-border);
+}
+table.app-table td {
+  border-bottom: 1px solid var(--color-border);
+  font-size: 14px;
+}
+
+/* Plain (unstyled) tables not yet converted to .app-table keep the old, simple grid look. */
+table:not(.app-table) th,
+table:not(.app-table) td {
   border: 1px solid light-dark(#ccc, #444);
   padding: 0.4rem 0.6rem;
   text-align: start;
@@ -22,11 +215,11 @@ td {
 }
 
 tr.requests-row-highlighted {
-  background: light-dark(#fff6d6, #4a4321);
+  background: var(--color-warning-tint);
 }
 
 button.lesson-type-mode-active {
-  background: light-dark(#2563eb, #3b82f6);
+  background: var(--color-primary);
   color: #fff;
-  border-color: light-dark(#2563eb, #3b82f6);
+  border-color: var(--color-primary);
 }
