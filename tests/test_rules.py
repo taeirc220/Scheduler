@@ -518,8 +518,9 @@ def test_verified_locations_pass():
     assert "H5_UNVERIFIED" not in _codes(issues)
 
 
-# --- H6 working hours (redefined 2026-11-10: only the START is bounded; a lesson may END
-# after latest_start. Blocked ranges still fully exclude the lesson's interval.) ----------------
+# --- H6 working hours (redefined 2026-11-14: both the START and the END are bounded, by
+# earliest_start and latest_end respectively. Blocked ranges still fully exclude the lesson's
+# interval, independent of these bounds.) ------------------------------------------------------
 
 
 def test_lesson_inside_working_hours_passes():
@@ -538,20 +539,28 @@ def test_lesson_starting_before_earliest_start_fails():
     assert "H6_OUTSIDE_HOURS" in _codes(issues)
 
 
-def test_lesson_starting_exactly_at_latest_start_may_end_later():
-    """The deliberate H6/H1 asymmetry: the instructor's day is bounded by the lesson's START,
-    not its end -- a lesson starting right at latest_start and ending well after it is legal."""
-    student = _student("S1", [Window(0, 480, 600, (HOME,))])
-    lesson = _lesson("S1", 0, 520, 580, LessonType.STANDARD, HOME, HOME)
-    settings = _settings(working_hours={0: DayHours(480, 520)})  # latest_start == lesson.start
+def test_lesson_ending_exactly_at_latest_end_passes():
+    student = _student("S1", [Window(0, 400, 600, (HOME,))])
+    lesson = _lesson("S1", 0, 460, 520, LessonType.STANDARD, HOME, HOME)
+    settings = _settings(working_hours={0: DayHours(400, 520)})  # latest_end == lesson.end
     issues = validate(Schedule((lesson,)), _parsed(student), settings)
     assert "H6_OUTSIDE_HOURS" not in _codes(issues)
 
 
-def test_lesson_starting_after_latest_start_fails():
-    student = _student("S1", [Window(0, 480, 600, (HOME,))])
-    lesson = _lesson("S1", 0, 521, 581, LessonType.STANDARD, HOME, HOME)
-    settings = _settings(working_hours={0: DayHours(480, 520)})
+def test_lesson_ending_after_latest_end_fails():
+    student = _student("S1", [Window(0, 400, 600, (HOME,))])
+    lesson = _lesson("S1", 0, 461, 521, LessonType.STANDARD, HOME, HOME)
+    settings = _settings(working_hours={0: DayHours(400, 520)})
+    issues = validate(Schedule((lesson,)), _parsed(student), settings)
+    assert "H6_OUTSIDE_HOURS" in _codes(issues)
+
+
+def test_lesson_starting_after_latest_end_minus_duration_fails():
+    # A lesson that starts late enough that even though it starts before latest_end, its END
+    # runs past it -- H6 now catches this (it did not before the 2026-11-14 redefinition).
+    student = _student("S1", [Window(0, 400, 600, (HOME,))])
+    lesson = _lesson("S1", 0, 500, 560, LessonType.STANDARD, HOME, HOME)
+    settings = _settings(working_hours={0: DayHours(400, 520)})
     issues = validate(Schedule((lesson,)), _parsed(student), settings)
     assert "H6_OUTSIDE_HOURS" in _codes(issues)
 
@@ -613,8 +622,8 @@ def test_valid_schedule_has_no_issues():
 
 def test_a_schedule_with_a_driving_test_and_no_other_issues_is_clean():
     settings = _settings()
-    student1 = _student("S1", [Window(2, 12 * 60 + 40, 14 * 60 + 50, (MALL,))])
-    student2 = _student("S2", [Window(2, 12 * 60 + 40, 14 * 60 + 50, (MALL,))])
+    student1 = _student("S1", [Window(2, 12 * 60 + 30, 14 * 60 + 45, (MALL,))])
+    student2 = _student("S2", [Window(2, 12 * 60 + 30, 14 * 60 + 45, (MALL,))])
     test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1", "S2"))
     issues = validate(
         Schedule(()), _parsed(student1, student2), settings, driving_tests=(test,),
@@ -624,8 +633,8 @@ def test_a_schedule_with_a_driving_test_and_no_other_issues_is_clean():
 
 def test_two_tests_on_the_same_day_with_overlapping_blocks_is_an_error():
     settings = _settings()
-    test1 = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))  # block 13:20-14:50
-    test2 = DrivingTest(day=2, test_start=14 * 60 + 30, student_ids=("S2",))  # 13:50-15:20
+    test1 = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))  # block 13:10-14:45
+    test2 = DrivingTest(day=2, test_start=14 * 60 + 30, student_ids=("S2",))  # block 13:40-15:15
     issues = validate(Schedule(()), _parsed(), settings, driving_tests=(test1, test2))
     assert "TEST_OVERLAP" in _codes(issues)
     assert [i for i in issues if i.code == "TEST_OVERLAP"][0].severity == Severity.ERROR
@@ -633,8 +642,8 @@ def test_two_tests_on_the_same_day_with_overlapping_blocks_is_an_error():
 
 def test_two_tests_on_the_same_day_back_to_back_do_not_overlap():
     settings = _settings()
-    test1 = DrivingTest(day=2, test_start=13 * 60, student_ids=("S1",))  # block 12:20-13:50
-    test2 = DrivingTest(day=2, test_start=14 * 60 + 40, student_ids=("S2",))  # block 14:00-15:30
+    test1 = DrivingTest(day=2, test_start=13 * 60, student_ids=("S1",))  # block 12:10-13:45
+    test2 = DrivingTest(day=2, test_start=14 * 60 + 40, student_ids=("S2",))  # block 13:50-15:25
     issues = validate(Schedule(()), _parsed(), settings, driving_tests=(test1, test2))
     assert "TEST_OVERLAP" not in _codes(issues)
 
@@ -672,7 +681,7 @@ def test_test_overlapping_a_blocked_range_is_a_warning():
         0: _OPEN_DAY, 1: _OPEN_DAY, 2: blocked_day, 3: _OPEN_DAY, 4: _OPEN_DAY, 5: _OPEN_DAY,
     })
     student = _student("S1", [Window(2, 0, 24 * 60, (MALL,))])
-    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))  # block 13:20-14:50
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))  # block 13:10-14:45
     issues = validate(Schedule(()), _parsed(student), settings, driving_tests=(test,))
     assert "TEST_OUTSIDE_WORKING_HOURS" in _codes(issues)
 

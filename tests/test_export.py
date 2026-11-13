@@ -521,7 +521,7 @@ def test_messages_sheet_includes_a_test_line_for_a_test_student_with_no_lessons(
     message = rows[0][1]
     assert "טסט ביום שלישי" in message
     assert "14:00" in message
-    assert "איסוף מקניון איילון ב-13:20" in message
+    assert "איסוף מקניון איילון ב-13:10" in message
 
 
 def test_messages_sheet_includes_both_lessons_and_the_test_line_for_the_same_student():

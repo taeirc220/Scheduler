@@ -250,7 +250,7 @@ def test_working_hours_start_with_sun_thu_defaults_no_blocks_and_unconfirmed():
     session.reset()
     body = client.get("/api/working-hours").json()
     assert body["defaults"] == {
-        str(day): {"earliest_start": 420, "latest_start": 1140} for day in range(5)
+        str(day): {"earliest_start": 420, "latest_end": 1200} for day in range(5)
     }
     assert body["friday_enabled"] is False
     assert body["blocks"] == {}
@@ -289,10 +289,11 @@ def test_set_blocked_ranges_carves_them_out_of_the_default():
         json={"blocks": {"0": [{"start": 480, "end": 600}]}},
     )
     body = response.json()
-    # Default day 0 is 07:00-19:00 (earliest/latest start); the block stays listed separately,
-    # no longer splitting the start-window itself (H6 redefined 2026-11-10).
+    # Default day 0 is 07:00-20:00 (earliest start/latest end); the block stays listed
+    # separately, never splitting the earliest/latest bounds themselves (H6 redefined
+    # 2026-11-14).
     assert body["working_hours"]["0"] == {
-        "earliest_start": 420, "latest_start": 1140,
+        "earliest_start": 420, "latest_end": 1200,
         "blocked": [{"start": 480, "end": 600}],
     }
     assert body["confirmed"] is False
@@ -314,45 +315,45 @@ def test_set_blocked_ranges_rejects_an_out_of_range_day():
     assert response.status_code == 422
 
 
-# --- Per-day earliest/latest start (SPEC §5.1/H6, redefined 2026-11-10) --------------------
+# --- Per-day earliest start/latest end (SPEC §5.1/H6, redefined 2026-11-14) ----------------
 
 
 def test_set_day_hours_updates_that_days_defaults():
     session.reset()
     response = client.post(
-        "/api/working-hours/days/1", json={"earliest_start": 465, "latest_start": 1110},
+        "/api/working-hours/days/1", json={"earliest_start": 465, "latest_end": 1110},
     )
     assert response.status_code == 200
     body = response.json()
-    assert body["defaults"]["1"] == {"earliest_start": 465, "latest_start": 1110}
+    assert body["defaults"]["1"] == {"earliest_start": 465, "latest_end": 1110}
     assert body["working_hours"]["1"]["earliest_start"] == 465
-    assert body["working_hours"]["1"]["latest_start"] == 1110
+    assert body["working_hours"]["1"]["latest_end"] == 1110
     assert body["confirmed"] is False
 
 
 def test_set_day_hours_rejects_latest_before_earliest():
     response = client.post(
-        "/api/working-hours/days/0", json={"earliest_start": 600, "latest_start": 480},
+        "/api/working-hours/days/0", json={"earliest_start": 600, "latest_end": 480},
     )
     assert response.status_code == 422
 
 
 def test_set_day_hours_rejects_friday_and_beyond():
     response = client.post(
-        "/api/working-hours/days/5", json={"earliest_start": 480, "latest_start": 600},
+        "/api/working-hours/days/5", json={"earliest_start": 480, "latest_end": 600},
     )
     assert response.status_code == 422
 
 
 def test_set_day_hours_survives_a_fresh_upload_like_the_rest_of_the_defaults():
     session.reset()
-    client.post("/api/working-hours/days/0", json={"earliest_start": 465, "latest_start": 1110})
+    client.post("/api/working-hours/days/0", json={"earliest_start": 465, "latest_end": 1110})
     client.post("/api/working-hours/confirm")
 
     _upload_fixture()
 
     body = client.get("/api/working-hours").json()
-    assert body["defaults"]["0"] == {"earliest_start": 465, "latest_start": 1110}
+    assert body["defaults"]["0"] == {"earliest_start": 465, "latest_end": 1110}
     assert body["confirmed"] is False  # must be reconfirmed
 
 
@@ -363,12 +364,12 @@ def test_friday_is_off_until_enabled():
 
     response = client.post(
         "/api/working-hours/friday",
-        json={"enabled": True, "earliest_start": 540, "latest_start": 720},
+        json={"enabled": True, "earliest_start": 540, "latest_end": 720},
     )
     body = response.json()
     assert body["friday_enabled"] is True
     assert body["working_hours"]["5"] == {
-        "earliest_start": 540, "latest_start": 720, "blocked": [],
+        "earliest_start": 540, "latest_end": 720, "blocked": [],
     }
     assert body["confirmed"] is False
 
@@ -394,7 +395,7 @@ def test_blocked_ranges_start_empty_each_week_but_friday_setting_does_not():
     client.post("/api/working-hours/blocks", json={"blocks": {"0": [{"start": 480, "end": 600}]}})
     client.post(
         "/api/working-hours/friday",
-        json={"enabled": True, "earliest_start": 540, "latest_start": 720},
+        json={"enabled": True, "earliest_start": 540, "latest_end": 720},
     )
     client.post("/api/working-hours/confirm")
 
@@ -403,7 +404,7 @@ def test_blocked_ranges_start_empty_each_week_but_friday_setting_does_not():
     body = client.get("/api/working-hours").json()
     assert body["blocks"] == {}  # this run's blocks reset
     assert body["friday_enabled"] is True  # but the Friday setting is pre-filled, kept
-    assert body["friday_hours"] == {"earliest_start": 540, "latest_start": 720}
+    assert body["friday_hours"] == {"earliest_start": 540, "latest_end": 720}
     assert body["confirmed"] is False  # must be reconfirmed
 
 
@@ -1451,7 +1452,7 @@ def test_solve_after_upload_reuses_the_eagerly_built_week_routing(monkeypatch):
     session.default_working_hours = {d: WorkingRange(0, 24 * 60) for d in range(5)}
     client.post(
         "/api/working-hours/friday",
-        json={"enabled": True, "earliest_start": 0, "latest_start": 24 * 60},
+        json={"enabled": True, "earliest_start": 0, "latest_end": 24 * 60},
     )
     client.post("/api/working-hours/confirm")
     client.post("/api/solve")
@@ -1816,9 +1817,9 @@ def test_add_driving_test_computes_the_block_and_shows_it():
     assert test["day"] == 2
     assert test["test_start"] == 14 * 60
     assert test["student_ids"] == ["S1", "S2"]
-    assert test["block_start"] == 12 * 60 + 40
-    assert test["test_end"] == 14 * 60 + 45
-    assert test["block_end"] == 14 * 60 + 50
+    assert test["block_start"] == 12 * 60 + 30
+    assert test["block_end"] == 14 * 60 + 45
+    assert "test_end" not in test
 
 
 def test_add_driving_test_unknown_student_is_404():
@@ -1876,6 +1877,21 @@ def test_add_driving_test_rejects_an_overlapping_block():
     )
     assert response.status_code == 409
     assert response.json()["detail"] == "DRIVING_TEST_OVERLAPS_ANOTHER"
+
+
+def test_add_driving_test_on_an_unsubmitted_day_and_time_is_not_blocked():
+    # Item 5 of the instructor's walkthrough feedback: a test can be set on any day/time even
+    # if no student submitted availability for it -- the mismatch is a warning, never a
+    # rejection (day 2 isn't even a working day here, and S1's only window is day 0/HOME).
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+    )
+    assert response.status_code == 200
+    test = response.json()["tests"][0]
+    codes = {w["code"] for w in test["warnings"]}
+    assert "TEST_OUTSIDE_WORKING_HOURS" in codes
+    assert "TEST_OUTSIDE_STUDENT_WINDOW" in codes
 
 
 def test_add_driving_test_resets_confirmation():
@@ -2004,7 +2020,7 @@ def test_solve_excludes_the_test_student_and_review_shows_the_test(monkeypatch):
     assert unscheduled.get("S1") == "HAS_TEST"
     assert len(review["driving_tests"]) == 1
     assert review["driving_tests"][0]["student_ids"] == ["S1"]
-    assert review["driving_tests"][0]["block_start"] == 13 * 60 + 20
+    assert review["driving_tests"][0]["block_start"] == 13 * 60 + 10
 
 
 # --- 50/50 mode (SPEC §6.6, added 2026-11-13) ------------------------------------------------
@@ -2118,7 +2134,7 @@ def test_changing_lesson_type_mode_after_a_solve_marks_the_schedule_outdated(mon
 
 def test_changing_day_hours_after_a_solve_marks_the_schedule_outdated(monkeypatch):
     _solve_two_students(monkeypatch)
-    client.post("/api/working-hours/days/0", json={"earliest_start": 480, "latest_start": 1000})
+    client.post("/api/working-hours/days/0", json={"earliest_start": 480, "latest_end": 1000})
     assert client.get("/api/review").json()["outdated"] is True
 
 
@@ -2132,7 +2148,7 @@ def test_changing_friday_after_a_solve_marks_the_schedule_outdated(monkeypatch):
     _solve_two_students(monkeypatch)
     client.post(
         "/api/working-hours/friday",
-        json={"enabled": True, "earliest_start": 480, "latest_start": 960},
+        json={"enabled": True, "earliest_start": 480, "latest_end": 960},
     )
     assert client.get("/api/review").json()["outdated"] is True
 

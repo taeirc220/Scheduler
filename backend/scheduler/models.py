@@ -132,16 +132,15 @@ class WorkingRange:
 
 @dataclass(frozen=True)
 class DayHours:
-    """One day's working hours (SPEC §5.1/§6.1 H6, redefined 2026-11-10). Every lesson,
-    including a chained lesson's first leg, must START inside `[earliest_start, latest_start]`
-    -- it may END after `latest_start`; only the START is bounded this way (the deliberate
-    asymmetry with H1, where the student's own window bounds the lesson's END instead -- a
-    student's day isn't open-ended just because the instructor's is). `blocked` ranges are
-    separate, explicit gaps (e.g. a lunch break) the lesson's full interval must never overlap,
-    independent of the start/end bounds above."""
+    """One day's working hours (SPEC §5.1/§6.1 H6, redefined 2026-11-14). Every lesson,
+    including a chained lesson's first leg, must START at or after `earliest_start` AND END at
+    or before `latest_end` -- both bounds apply (a DOUBLE ending at 19:00 must start by 17:40
+    if `latest_end` is 19:00). `blocked` ranges are separate, explicit gaps (e.g. a lunch
+    break) the lesson's full interval must never overlap, independent of the start/end bounds
+    above."""
 
     earliest_start: int
-    latest_start: int
+    latest_end: int
     blocked: tuple[WorkingRange, ...] = ()
 
 
@@ -159,11 +158,13 @@ class Settings:
     pickup_buffer_minutes: int = 0
     travel_time_scale: float = 1.0
     solver_time_limit_seconds: int = 60
-    # Driving tests (SPEC §6.x, added 2026-11-11): per-student lesson time before the test,
-    # the test's own duration, and the drive back to the mall afterward.
+    # Driving tests (SPEC §6.x, added 2026-11-11; timing redefined 2026-11-14): per-student
+    # lesson time before the test, the wait between the last pre-test lesson and the test
+    # itself, and the time from the test's start until the drop-off at the mall (covering the
+    # test and the drive back together, not as separate figures).
     test_lesson_minutes: int = 40
-    test_duration_minutes: int = 45
-    test_return_minutes: int = 5
+    test_wait_minutes: int = 10
+    test_after_minutes: int = 45
 
     def minutes_for(self, lesson_type: LessonType) -> int:
         return self.standard_minutes if lesson_type == LessonType.STANDARD else self.double_minutes
@@ -209,28 +210,28 @@ class Schedule:
 
 @dataclass(frozen=True)
 class DrivingTest:
-    """One driving test (SPEC §6.x, added 2026-11-11): entered by the instructor before Solve,
-    for 1 or 2 students who share one physical block. The instructor picks both students up
-    together at the mall and both stay in the car for the whole block (pre-test lessons, back
-    to back, then the test itself), even though only one of them is actually being taught or
-    examined at any given moment -- so for a 2-student test, the block's start/end are the
-    *same* for both students, not two separate half-length blocks. `student_ids` is 1 or 2
-    student IDs; the instructor's own licensing-office-fixed schedule, so the block itself may
-    fall outside working hours or either student's own windows (flagged with a warning, SPEC
-    §6.x -- never an error)."""
+    """One driving test (SPEC §6.x, added 2026-11-11; timing redefined 2026-11-14): entered by
+    the instructor before Solve, for 1 or 2 students who share one physical block. The
+    instructor picks both students up together at the mall and both stay in the car for the
+    whole block (pre-test lessons back to back, then a wait, then the test itself and the drive
+    back), even though only one of them is actually being taught or examined at any given
+    moment -- so for a 2-student test, the block's start/end are the *same* for both students,
+    not two separate half-length blocks. `student_ids` is 1 or 2 student IDs; the instructor's
+    own licensing-office-fixed schedule, so the block itself may fall outside working hours or
+    either student's own windows (flagged with a warning, SPEC §6.x -- never an error)."""
 
     day: int
     test_start: int
     student_ids: tuple[str, ...]
 
     def block_start(self, settings: "Settings") -> int:
-        return self.test_start - settings.test_lesson_minutes * len(self.student_ids)
-
-    def test_end(self, settings: "Settings") -> int:
-        return self.test_start + settings.test_duration_minutes
+        return (
+            self.test_start - settings.test_wait_minutes
+            - settings.test_lesson_minutes * len(self.student_ids)
+        )
 
     def block_end(self, settings: "Settings") -> int:
-        return self.test_end(settings) + settings.test_return_minutes
+        return self.test_start + settings.test_after_minutes
 
 
 @dataclass(frozen=True)

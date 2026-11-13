@@ -260,13 +260,13 @@ def _check_verified_locations(schedule: Schedule) -> list[Issue]:
 
 
 def _check_working_hours(schedule: Schedule, settings: Settings) -> list[Issue]:
-    """H6 Working hours (redefined 2026-11-10): every lesson, including a chained lesson's
-    first leg, must START inside `[earliest_start, latest_start]` for that day -- it may END
-    after `latest_start` (SPEC §6.1's deliberate asymmetry with H1, where the student's own
-    window bounds the END instead). The lesson's full interval must also never overlap one of
-    that day's explicit blocked ranges (e.g. a lunch break), independent of the start/end
-    bounds. The leg is already part of the lesson's own start/end, so no special-casing is
-    needed for it here."""
+    """H6 Working hours (redefined 2026-11-14): every lesson, including a chained lesson's
+    first leg, must START at or after `earliest_start` for that day AND END at or before
+    `latest_end` -- both bounds apply (a DOUBLE ending at 19:00 must start by 17:40 if
+    `latest_end` is 19:00). The lesson's full interval must also never overlap one of that
+    day's explicit blocked ranges (e.g. a lunch break), independent of the start/end bounds.
+    The leg is already part of the lesson's own start/end, so no special-casing is needed for
+    it here."""
     issues: list[Issue] = []
     for lesson in schedule.lessons:
         hours = settings.hours_for(lesson.day)
@@ -276,11 +276,11 @@ def _check_working_hours(schedule: Schedule, settings: Settings) -> list[Issue]:
                 detail=f"day {lesson.day}: not a working day",
             ))
             continue
-        if not (hours.earliest_start <= lesson.start <= hours.latest_start):
+        if not (hours.earliest_start <= lesson.start and lesson.end <= hours.latest_end):
             issues.append(Issue(
                 Severity.ERROR, "H6_OUTSIDE_HOURS", student_id=lesson.student_id,
-                detail=f"day {lesson.day}: start {lesson.start} outside "
-                       f"[{hours.earliest_start}, {hours.latest_start}]",
+                detail=f"day {lesson.day}: [{lesson.start}, {lesson.end}] outside "
+                       f"[{hours.earliest_start}, {hours.latest_end}]",
             ))
             continue
         if any(b.start < lesson.end and lesson.start < b.end for b in hours.blocked):
@@ -325,7 +325,9 @@ def _check_test_bounds(
     for test in driving_tests:
         start, end = test.block_start(settings), test.block_end(settings)
         hours = settings.hours_for(test.day)
-        outside_hours = hours is None or not (hours.earliest_start <= start <= hours.latest_start)
+        outside_hours = (
+            hours is None or not (hours.earliest_start <= start and end <= hours.latest_end)
+        )
         if hours is not None and not outside_hours:
             outside_hours = any(b.start < end and start < b.end for b in hours.blocked)
         if outside_hours:

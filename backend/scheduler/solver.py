@@ -224,9 +224,11 @@ def _allowed_domain(candidate: Candidate, settings: Settings) -> cp_model.Domain
     candidate is dropped from the model entirely (it can never be scheduled; it turns into
     OUTSIDE_WORKING_HOURS).
 
-    H6 (redefined 2026-11-10) only bounds the lesson's START (`[earliest_start, latest_start]`
-    for that day) -- it may END later; a separate `blocked` list still excludes any start whose
-    full `[start, start+duration)` interval would overlap one of those gaps. A plain `[lo, hi]`
+    H6 (redefined 2026-11-14) bounds both ends: the lesson must START at or after
+    `hours.earliest_start` AND END at or before `hours.latest_end` -- so the latest allowed
+    start is also capped by `hours.latest_end - candidate.duration`, not just by the candidate's
+    own window. A separate `blocked` list still excludes any start whose full
+    `[start, start+duration)` interval would overlap one of those gaps. A plain `[lo, hi]`
     interval isn't enough on its own: `candidate.earliest_start` is grid-aligned, but a working-
     hours boundary (instructor-entered, not grid-snapped) might not be, so intersecting with it
     can shift the allowed range off the grid. Each grid point is checked explicitly instead --
@@ -236,7 +238,7 @@ def _allowed_domain(candidate: Candidate, settings: Settings) -> cp_model.Domain
     if hours is None:
         return None
     lo = max(candidate.earliest_start, hours.earliest_start)
-    hi = min(candidate.latest_start, hours.latest_start)
+    hi = min(candidate.latest_start, hours.latest_end - candidate.duration)
     if lo > hi:
         return None
     lo = _grid_earliest(lo, step)
@@ -1163,13 +1165,13 @@ def _solve_stage2(
                 drop_loc = None
             dbl_drop[idx] = drop_loc
 
-            # H6 (redefined 2026-11-10): only the START is bounded by the day's working hours;
-            # an upgrade's extra `delta` minutes can run past `latest_start` freely -- it's the
-            # student's own window (H1, already proven by stage 1 for the un-upgraded duration,
-            # and re-proven for the upgraded one by H1's own clip below) that still bounds how
-            # far the END can go.
+            # H6 (redefined 2026-11-14): both ends are bounded by the day's working hours --
+            # the un-upgraded END must fall at or before `latest_end`, i.e. the START must fall
+            # at or before `latest_end - cand.duration`; an upgrade's extra `delta` minutes
+            # tighten that further by `delta` (handled below via `latest_base - delta*upgrade`),
+            # since the upgraded lesson's own END must still respect the same `latest_end`.
             earliest = max(cand.earliest_start, hours.earliest_start)
-            latest_base = min(cand.latest_start, hours.latest_start)
+            latest_base = min(cand.latest_start, hours.latest_end - cand.duration)
 
             start_var = model.NewIntVar(0, 24 * 60, f"start_{idx}")
             model.AddModuloEquality(0, start_var, settings.time_step_minutes)

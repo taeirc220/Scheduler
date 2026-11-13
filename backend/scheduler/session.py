@@ -15,12 +15,13 @@ from scheduler.models import DrivingTest, LessonTypeMode, ParseResult, SolveResu
 from scheduler.places import PlaceEntry, load_places
 from scheduler.routing import HomeResolution, PlaceResolution, WeekRouting
 
-# SPEC §5.1/H6 (redefined 2026-11-10): the instructor's default per-day earliest/latest *start*
-# (a `WorkingRange`'s start/end fields hold earliest_start/latest_start here, not a lesson's own
-# start/end), before this run's blocked ranges are applied. Friday isn't in here -- it's off
-# unless the Friday toggle is on (session.friday_enabled).
+# SPEC §5.1/H6 (redefined 2026-11-14): the instructor's default per-day earliest *start* of the
+# first lesson and latest *end* of the last lesson (a `WorkingRange`'s start/end fields hold
+# earliest_start/latest_end here, not one lesson's own start/end), before this run's blocked
+# ranges are applied. Friday isn't in here -- it's off unless the Friday toggle is on
+# (session.friday_enabled).
 DEFAULT_WORKING_HOURS: dict[int, WorkingRange] = {
-    day: WorkingRange(7 * 60, 19 * 60) for day in range(5)  # Sunday-Thursday
+    day: WorkingRange(7 * 60, 20 * 60) for day in range(5)  # Sunday-Thursday
 }
 
 

@@ -73,7 +73,7 @@ def _try_append(
         return None
 
     hours = settings.hours_for(candidate.day)
-    if hours is None or not (hours.earliest_start <= start <= hours.latest_start):
+    if hours is None or not (hours.earliest_start <= start and end <= hours.latest_end):
         return None
     if any(b.start < end and start < b.end for b in hours.blocked):
         return None

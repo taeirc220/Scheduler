@@ -303,10 +303,10 @@ def set_lesson_type_mode(student_id: str, body: SetLessonTypeMode) -> dict:
 
 
 def _effective_working_hours() -> dict[int, DayHours]:
-    """SPEC §5.1/H6 (redefined 2026-11-10): each day's earliest/latest *start*, plus this run's
-    blocked ranges for that day, with Friday (day 5) coming from its own toggle/hours instead of
-    the Sun-Thu defaults. A day missing from the result (Friday when its toggle is off) is a day
-    off."""
+    """SPEC §5.1/H6 (redefined 2026-11-14): each day's earliest start and latest end, plus this
+    run's blocked ranges for that day, with Friday (day 5) coming from its own toggle/hours
+    instead of the Sun-Thu defaults. A day missing from the result (Friday when its toggle is
+    off) is a day off."""
     result = {
         day: DayHours(r.start, r.end, session.blocked_ranges.get(day, ()))
         for day, r in session.default_working_hours.items()
@@ -329,20 +329,20 @@ def _ranges_dict(ranges_by_day: dict[int, tuple[WorkingRange, ...]]) -> dict:
 def _working_hours_summary() -> dict:
     return {
         "defaults": {
-            str(day): {"earliest_start": r.start, "latest_start": r.end}
+            str(day): {"earliest_start": r.start, "latest_end": r.end}
             for day, r in session.default_working_hours.items()
         },
         "friday_enabled": session.friday_enabled,
         "friday_hours": (
             {
                 "earliest_start": session.friday_hours.start,
-                "latest_start": session.friday_hours.end,
+                "latest_end": session.friday_hours.end,
             } if session.friday_hours is not None else None
         ),
         "blocks": _ranges_dict(session.blocked_ranges),
         "working_hours": {
             str(day): {
-                "earliest_start": hours.earliest_start, "latest_start": hours.latest_start,
+                "earliest_start": hours.earliest_start, "latest_end": hours.latest_end,
                 "blocked": [{"start": b.start, "end": b.end} for b in hours.blocked],
             }
             for day, hours in _effective_working_hours().items()
@@ -395,27 +395,28 @@ def set_blocked_ranges(body: SetBlockedRanges) -> dict:
 
 
 class SetDayHours(BaseModel):
-    """H6 (redefined 2026-11-10): the instructor's per-day "first lesson starts no earlier
-    than" / "last lesson starts no later than" (a lesson may still END after `latest_start`)."""
+    """H6 (redefined 2026-11-14): the instructor's per-day "first lesson starts no earlier
+    than" / "last lesson ends no later than" -- both ends of every lesson that day are bounded
+    by these two values."""
 
     earliest_start: int = Field(ge=0, le=24 * 60)
-    latest_start: int = Field(ge=0, le=24 * 60)
+    latest_end: int = Field(ge=0, le=24 * 60)
 
     @model_validator(mode="after")
     def _latest_after_earliest(self) -> "SetDayHours":
-        if self.latest_start <= self.earliest_start:
-            raise ValueError("latest_start must be after earliest_start")
+        if self.latest_end <= self.earliest_start:
+            raise ValueError("latest_end must be after earliest_start")
         return self
 
 
 @app.post("/api/working-hours/days/{day}")
 def set_day_hours(day: int, body: SetDayHours) -> dict:
-    """One Sunday-Thursday day's earliest/latest start (SPEC §5.1); survives a fresh upload,
-    like the rest of `default_working_hours` (pre-filled from last use). Friday has its own
-    endpoint below, since it also carries the on/off toggle."""
+    """One Sunday-Thursday day's earliest start/latest end (SPEC §5.1); survives a fresh
+    upload, like the rest of `default_working_hours` (pre-filled from last use). Friday has its
+    own endpoint below, since it also carries the on/off toggle."""
     if not 0 <= day < 5:
         raise HTTPException(status_code=422, detail="DAY_MUST_BE_SUNDAY_TO_THURSDAY")
-    session.default_working_hours[day] = WorkingRange(body.earliest_start, body.latest_start)
+    session.default_working_hours[day] = WorkingRange(body.earliest_start, body.latest_end)
     session.working_hours_confirmed = False
     _mark_schedule_outdated()
     return _working_hours_summary()
@@ -423,13 +424,13 @@ def set_day_hours(day: int, body: SetDayHours) -> dict:
 
 class SetFriday(BaseModel):
     enabled: bool
-    earliest_start: int = Field(ge=0, le=24 * 60, default=8 * 60)
-    latest_start: int = Field(ge=0, le=24 * 60, default=16 * 60)
+    earliest_start: int = Field(ge=0, le=24 * 60, default=7 * 60)
+    latest_end: int = Field(ge=0, le=24 * 60, default=20 * 60)
 
     @model_validator(mode="after")
     def _latest_after_earliest(self) -> "SetFriday":
-        if self.latest_start <= self.earliest_start:
-            raise ValueError("latest_start must be after earliest_start")
+        if self.latest_end <= self.earliest_start:
+            raise ValueError("latest_end must be after earliest_start")
         return self
 
 
@@ -438,7 +439,7 @@ def set_friday(body: SetFriday) -> dict:
     """Friday is off unless this toggle is on; its hours are kept even while off, so turning it
     back on pre-fills from last use (SPEC §5.1)."""
     session.friday_enabled = body.enabled
-    session.friday_hours = WorkingRange(body.earliest_start, body.latest_start)
+    session.friday_hours = WorkingRange(body.earliest_start, body.latest_end)
     session.working_hours_confirmed = False
     _mark_schedule_outdated()
     return _working_hours_summary()
@@ -483,7 +484,6 @@ def _driving_test_dict(test: DrivingTest, settings: Settings, index: int) -> dic
         "test_start": test.test_start,
         "student_ids": list(test.student_ids),
         "block_start": test.block_start(settings),
-        "test_end": test.test_end(settings),
         "block_end": test.block_end(settings),
         "warnings": [{"code": w.code, "student_id": w.student_id} for w in warnings],
     }
