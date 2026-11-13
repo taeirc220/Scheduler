@@ -1194,6 +1194,20 @@ def test_a_test_node_never_offers_a_chained_arc_even_when_chaining_would_otherwi
     assert all(value is False for value in touching.values())
 
 
+def test_test_lesson_always_picks_up_and_drops_at_the_mall():
+    # Item 1 of the instructor's walkthrough feedback: a driving test's pickup and drop are
+    # always the mall, for a 1- or 2-student test, never home or school.
+    settings = _settings()
+    mall = _verified(MALL)
+    for student_ids in (("S1",), ("S1", "S2")):
+        test = DrivingTest(day=0, test_start=600, student_ids=student_ids)
+        test_lesson = scheduler.solver._test_lesson(test, settings, mall)
+        assert test_lesson.pickup == mall
+        assert test_lesson.drop == mall
+        assert test_lesson.pickup.place == Place.MALL
+        assert test_lesson.drop.place == Place.MALL
+
+
 def test_test_node_is_excluded_from_fairness_and_h3_grouping():
     settings = _settings()
     test = DrivingTest(day=0, test_start=600, student_ids=("S1", "S2"))
