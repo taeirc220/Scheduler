@@ -74,22 +74,21 @@ function WindowToggleList({
   }
 
   return (
-    <ul>
+    <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 4 }}>
       {student.windows.map((window) => (
         <li key={window.index}>
-          <label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 400 }}>
             <input
               type="checkbox"
               checked={window.enabled}
               onChange={(event) => void handleToggle(window.index, event.target.checked)}
             />
-            {' '}
             {DAY_LABELS[window.day]} <TimeRange start={window.start} end={window.end} /> (
             {window.places.map((p) => PLACE_LABELS[p] ?? p).join(', ')})
           </label>
         </li>
       ))}
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert" className="banner banner-danger">{error}</p>}
     </ul>
   )
 }
@@ -117,20 +116,22 @@ function LessonTypeModeSelect({
   }
 
   return (
-    <span>
+    <span style={{ display: 'inline-flex', gap: 4 }}>
       {Object.entries(LESSON_TYPE_MODE_LABELS).map(([mode, label]) => (
         <button
           key={mode}
           type="button"
           disabled={busy}
           aria-pressed={student.lesson_type_mode === mode}
-          className={student.lesson_type_mode === mode ? 'lesson-type-mode-active' : undefined}
+          className={`btn btn-sm ${
+            student.lesson_type_mode === mode ? 'lesson-type-mode-active' : 'btn-secondary'
+          }`}
           onClick={() => void handleChange(mode as LessonTypeMode)}
         >
           {label}
         </button>
       ))}
-      {error && <span role="alert">{error}</span>}
+      {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
     </span>
   )
 }
@@ -149,7 +150,7 @@ function StudentRow({
     <>
       <tr className={hasRequest ? 'requests-row-highlighted' : undefined}>
         <td>
-          <button onClick={() => setExpanded((v) => !v)} aria-expanded={expanded}>
+          <button type="button" className="btn btn-text btn-sm" onClick={() => setExpanded((v) => !v)} aria-expanded={expanded}>
             {expanded ? '▾' : '▸'}
           </button>
         </td>
@@ -184,17 +185,17 @@ function RequestsScreen({ requests, onChange, onContinue }: RequestsScreenProps)
     : requests.students
 
   return (
-    <section>
-      <h2>בקשות לשיעורים</h2>
-      <label>
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <h2 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>בקשות לשיעורים</h2>
+      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 400 }}>
         <input
           type="checkbox"
           checked={onlyWithRequests}
           onChange={(event) => setOnlyWithRequests(event.target.checked)}
         />
-        {' '}הצג רק תלמידים עם בקשה מיוחדת
+        הצג רק תלמידים עם בקשה מיוחדת
       </label>
-      <table>
+      <table className="app-table">
         <thead>
           <tr>
             <th></th>
@@ -210,7 +211,11 @@ function RequestsScreen({ requests, onChange, onContinue }: RequestsScreenProps)
           ))}
         </tbody>
       </table>
-      <button onClick={onContinue}>המשך לשעות עבודה</button>
+      <div>
+        <button type="button" className="btn btn-primary" onClick={onContinue}>
+          המשך לשעות עבודה
+        </button>
+      </div>
     </section>
   )
 }
