@@ -105,8 +105,8 @@ function DayHoursInputs({
   }
 
   return (
-    <span>
-      משעה{' '}
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+      משעה
       <input
         type="time"
         dir="ltr"
@@ -119,7 +119,7 @@ function DayHoursInputs({
         }}
         onBlur={() => void commit()}
       />
-      {' '}שיעור אחרון לא יאוחר מ-{' '}
+      שיעור אחרון לא יאוחר מ-
       <input
         type="time"
         dir="ltr"
@@ -132,7 +132,7 @@ function DayHoursInputs({
         }}
         onBlur={() => void commit()}
       />
-      {error && <span role="alert"> {error}</span>}
+      {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
     </span>
   )
 }
@@ -162,8 +162,8 @@ function BlockedRangeInputs({
   }
 
   return (
-    <li>
-      שעות חסומות:{' '}
+    <li style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+      שעות חסומות:
       <input
         type="time"
         dir="ltr"
@@ -189,8 +189,8 @@ function BlockedRangeInputs({
         }}
         onBlur={() => void commit()}
       />
-      <button onClick={onRemove}>הסר</button>
-      {error && <span role="alert"> {error}</span>}
+      <button type="button" className="btn btn-danger btn-sm" onClick={onRemove}>הסר</button>
+      {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
     </li>
   )
 }
@@ -209,8 +209,8 @@ function WeekStartInput({
   const [error, setError] = useState('')
 
   return (
-    <label>
-      תחילת השבוע (יום ראשון):{' '}
+    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      תחילת השבוע (יום ראשון):
       <input
         type="date"
         dir="ltr"
@@ -223,7 +223,7 @@ function WeekStartInput({
           void onChange(value).then((message) => setError(message ?? ''))
         }}
       />
-      {error && <span role="alert"> {error}</span>}
+      {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
     </label>
   )
 }
@@ -356,95 +356,108 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
   }
 
   if (loadError) {
-    return <p role="alert">לא ניתן לטעון את שעות העבודה: {loadError}</p>
+    return <p role="alert" className="banner banner-danger">לא ניתן לטעון את שעות העבודה: {loadError}</p>
   }
   if (summary === null || blocks === null) return <p role="status">טוען שעות עבודה…</p>
 
   return (
-    <section>
-      <h2>שעות עבודה השבוע</h2>
-      <p>
-        <WeekStartInput weekStart={summary.week_start} onChange={handleWeekStartChange} />
-      </p>
-      <p>
-        לכל יום: משעה מסוימת ועד לשעת התחלה אחרונה לשיעור (שיעור יכול להסתיים מאוחר יותר).
-        ביום שישי אין עבודה, אלא אם מופעל למטה. שעות חסומות (כמו הפסקת צהריים) מתאפסות בכל שבוע.
-        יש לאשר את השעות לפני ביצוע השיבוץ.
-      </p>
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      <div>
+        <h2 style={{ fontSize: 22, fontWeight: 700 }}>שעות עבודה השבוע</h2>
+        <p style={{ color: 'var(--color-text-muted)' }}>
+          לכל יום: משעה מסוימת ועד לשעת התחלה אחרונה לשיעור (שיעור יכול להסתיים מאוחר יותר).
+          ביום שישי אין עבודה, אלא אם מופעל למטה. שעות חסומות (כמו הפסקת צהריים) מתאפסות בכל שבוע.
+          יש לאשר את השעות לפני ביצוע השיבוץ.
+        </p>
+      </div>
 
-      {DAY_LABELS.slice(0, FRIDAY).map((label, day) => (
-        <div key={day}>
-          <strong>יום {label}</strong>
-          <p>
+      <div className="card">
+        <WeekStartInput weekStart={summary.week_start} onChange={handleWeekStartChange} />
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {DAY_LABELS.slice(0, FRIDAY).map((label, day) => (
+          <div key={day} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <strong>יום {label}</strong>
             <DayHoursInputs
               hours={summary.defaults[String(day)] ?? { earliest_start: 0, latest_start: 0 }}
               save={(hours) => saveDayHours(day, hours)}
             />
-          </p>
-          <ul>
-            {blocks[day].map((range, index) => (
-              <BlockedRangeInputs
-                key={index}
-                range={range}
-                onSave={(updated) => saveBlockRange(day, index, updated)}
-                onRemove={() => removeBlock(day, index)}
-              />
-            ))}
-          </ul>
-          <button onClick={() => addBlock(day)}>הוסף שעות חסומות</button>
-        </div>
-      ))}
+            <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {blocks[day].map((range, index) => (
+                <BlockedRangeInputs
+                  key={index}
+                  range={range}
+                  onSave={(updated) => saveBlockRange(day, index, updated)}
+                  onRemove={() => removeBlock(day, index)}
+                />
+              ))}
+            </ul>
+            <div>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => addBlock(day)}>
+                הוסף שעות חסומות
+              </button>
+            </div>
+          </div>
+        ))}
 
-      <div>
-        <strong>יום {DAY_LABELS[FRIDAY]}</strong>
-        <p>
-          <label>
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <strong>יום {DAY_LABELS[FRIDAY]}</strong>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 400 }}>
             <input
               type="checkbox"
               checked={summary.friday_enabled}
               onChange={(event) => void handleFridayToggle(event.target.checked)}
             />
-            {' '}עבודה ביום שישי
+            עבודה ביום שישי
           </label>
-        </p>
-        {summary.friday_enabled && (
-          <>
-            <p>
+          {summary.friday_enabled && (
+            <>
               <DayHoursInputs hours={fridayHours} save={saveFridayHours} />
-            </p>
-            <ul>
-              {blocks[FRIDAY].map((range, index) => (
-                <BlockedRangeInputs
-                  key={index}
-                  range={range}
-                  onSave={(updated) => saveBlockRange(FRIDAY, index, updated)}
-                  onRemove={() => removeBlock(FRIDAY, index)}
-                />
-              ))}
-            </ul>
-            <button onClick={() => addBlock(FRIDAY)}>הוסף שעות חסומות</button>
-          </>
-        )}
+              <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {blocks[FRIDAY].map((range, index) => (
+                  <BlockedRangeInputs
+                    key={index}
+                    range={range}
+                    onSave={(updated) => saveBlockRange(FRIDAY, index, updated)}
+                    onRemove={() => removeBlock(FRIDAY, index)}
+                  />
+                ))}
+              </ul>
+              <div>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => addBlock(FRIDAY)}>
+                  הוסף שעות חסומות
+                </button>
+              </div>
+            </>
+          )}
+        </div>
       </div>
 
-      <h3>שעות העבודה בפועל השבוע</h3>
-      <ul>
-        {DAY_LABELS.map((label, day) => {
-          const effective = summary.working_hours[String(day)] ?? null
-          return (
-            <li key={day}>
-              יום {label}:{' '}
-              <DayHoursDisplay hours={effective} blocked={effective?.blocked ?? []} />
-            </li>
-          )
-        })}
-      </ul>
+      <div className="card">
+        <h3 style={{ margin: '0 0 10px', fontSize: 15 }}>שעות העבודה בפועל השבוע</h3>
+        <table className="app-table">
+          <tbody>
+            {DAY_LABELS.map((label, day) => {
+              const effective = summary.working_hours[String(day)] ?? null
+              return (
+                <tr key={day}>
+                  <td style={{ fontWeight: 600 }}>יום {label}</td>
+                  <td><DayHoursDisplay hours={effective} blocked={effective?.blocked ?? []} /></td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
 
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert" className="banner banner-danger">{error}</p>}
 
-      <button onClick={() => void handleConfirm()} disabled={confirming}>
-        {summary.confirmed ? 'השעות אושרו — להמשיך' : 'אשר שעות עבודה'}
-      </button>
+      <div>
+        <button type="button" className="btn btn-primary" onClick={() => void handleConfirm()} disabled={confirming}>
+          {summary.confirmed ? 'השעות אושרו -- להמשיך' : 'אשר שעות עבודה'}
+        </button>
+      </div>
     </section>
   )
 }
