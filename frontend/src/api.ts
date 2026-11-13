@@ -514,6 +514,45 @@ export function resolvePartial(): Promise<ApiResult<SolveStatus>> {
   return fetch('/api/review/resolve', { method: 'POST' }).then(asJsonOrError<SolveStatus>)
 }
 
+// --- 50/50 mode (SPEC §6.6, added 2026-11-13) -------------------------------------------------
+
+export interface ScheduleMetrics {
+  scheduled_count: number
+  total_lessons: number
+  double_count: number
+  double_ratio: number | null
+  total_teaching_minutes: number
+  zero_lesson_student_ids: string[]
+}
+
+export interface FiftyFiftyMetrics extends ScheduleMetrics {
+  repaired: boolean
+}
+
+export interface FiftyFiftyComparison {
+  current: ScheduleMetrics | null
+  fifty_fifty: FiftyFiftyMetrics
+}
+
+export interface FiftyFiftyStatus {
+  status: string // idle | running | done | error
+  elapsed_seconds: number | null
+  comparison?: FiftyFiftyComparison
+  error?: string
+}
+
+export function try5050(): Promise<ApiResult<FiftyFiftyStatus>> {
+  return fetch('/api/review/try-5050', { method: 'POST' }).then(asJsonOrError<FiftyFiftyStatus>)
+}
+
+export function get5050Status(): Promise<FiftyFiftyStatus> {
+  return fetch('/api/review/5050-status').then(asJson<FiftyFiftyStatus>)
+}
+
+export function choose5050(): Promise<ApiResult<ReviewData>> {
+  return fetch('/api/review/choose-5050', { method: 'POST' }).then(asJsonOrError<ReviewData>)
+}
+
 export interface AddLessonBody {
   student_id: string
   lesson_type: string

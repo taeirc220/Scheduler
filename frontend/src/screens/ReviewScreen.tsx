@@ -2,8 +2,10 @@ import { useEffect, useState } from 'react'
 import {
   addLesson,
   changeLessonType,
+  choose5050,
   deleteLesson,
   exportWorkbook,
+  get5050Status,
   getReview,
   getWorkingHours,
   isError,
@@ -11,6 +13,8 @@ import {
   moveLesson,
   resolvePartial,
   swapLessons,
+  try5050,
+  type FiftyFiftyComparison,
   type ReviewData,
   type ReviewLesson,
   type StudentRequest,
@@ -20,6 +24,20 @@ import { reasonLabel } from '../reasonLabels'
 import { ruleIssueLabel } from '../ruleIssueLabels'
 import StudentName from '../StudentName'
 import TimeRange from '../TimeRange'
+
+/** SPEC §6.6: formats a DOUBLE ratio as a percentage, or "אין נתון" when there were no
+ * DOUBLE-eligible lessons at all to compute a ratio over (ScheduleMetrics.double_ratio is
+ * null in that case, not 0 -- 0% would wrongly imply "none were DOUBLE" rather than "nothing
+ * to measure"). */
+function formatRatio(ratio: number | null): string {
+  return ratio === null ? 'אין נתון' : `${Math.round(ratio * 100)}%`
+}
+
+const HALF_TOLERANCE = 0.05
+
+function isCloseToHalf(ratio: number | null): boolean {
+  return ratio !== null && Math.abs(ratio - 0.5) <= HALF_TOLERANCE
+}
 
 interface ReviewScreenProps {
   studentNames: Record<string, string>
@@ -257,6 +275,11 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
   const [resolving, setResolving] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState('')
+  const [fiftyFiftyBusy, setFiftyFiftyBusy] = useState(false)
+  const [fiftyFiftyError, setFiftyFiftyError] = useState('')
+  const [fiftyFiftyComparison, setFiftyFiftyComparison] = useState<FiftyFiftyComparison | null>(
+    null,
+  )
 
   useEffect(() => {
     getReview()
@@ -317,6 +340,55 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
     }
   }
 
+  async function handleTry5050() {
+    setFiftyFiftyBusy(true)
+    setFiftyFiftyError('')
+    setFiftyFiftyComparison(null)
+    try {
+      const started = await try5050()
+      if (isError(started)) {
+        setFiftyFiftyError(started.error)
+        return
+      }
+      let status = started
+      for (let i = 0; i < 300 && status.status === 'running'; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        status = await get5050Status()
+      }
+      if (status.status === 'error') {
+        setFiftyFiftyError(status.error ?? 'תקלה בהרצת חלוקת חצי חצי')
+      } else if (status.status === 'done' && status.comparison) {
+        setFiftyFiftyComparison(status.comparison)
+      }
+    } catch {
+      setFiftyFiftyError('תקלת תקשורת עם השרת')
+    } finally {
+      setFiftyFiftyBusy(false)
+    }
+  }
+
+  async function handleChoose5050() {
+    setFiftyFiftyBusy(true)
+    setFiftyFiftyError('')
+    try {
+      const result = await choose5050()
+      if (isError(result)) {
+        setFiftyFiftyError(result.error)
+        return
+      }
+      setReview(result)
+      setFiftyFiftyComparison(null)
+    } catch {
+      setFiftyFiftyError('תקלת תקשורת עם השרת')
+    } finally {
+      setFiftyFiftyBusy(false)
+    }
+  }
+
+  function handleKeepCurrent() {
+    setFiftyFiftyComparison(null)
+  }
+
   if (loadError) {
     return <p role="alert">לא ניתן לטעון את השיבוץ: {loadError}</p>
   }
@@ -335,6 +407,10 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
     list.sort((a, b) => a.lesson.start - b.lesson.start)
   }
 
+  // SPEC §6.x: a driving-test student with no regular lessons isn't a scheduling failure --
+  // named in the tests section instead, never counted here (SPEC §6.6's banner included).
+  const failures = review.unscheduled.filter((item) => item.reason !== 'HAS_TEST')
+
   return (
     <section>
       <h2>סידור השיעורים</h2>
@@ -345,6 +421,18 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
       </p>
       {actionError && <p role="alert">{actionError}</p>}
       {exportError && <p role="alert">לא ניתן לייצא: {exportError}</p>}
+      {fiftyFiftyError && <p role="alert">{fiftyFiftyError}</p>}
+
+      {failures.length > 0 && (
+        <p role="alert">
+          <strong>
+            {failures.length} תלמידים ללא שיעור השבוע:{' '}
+            {failures
+              .map((item) => `${studentLabel(item.student_id, studentNames[item.student_id])} (${reasonLabel(item.reason)})`)
+              .join(', ')}
+          </strong>
+        </p>
+      )}
 
       <button onClick={() => void handleResolve()} disabled={resolving}>
         שבץ מחדש (שומר על שיעורים נעולים)
@@ -352,6 +440,76 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
       <button onClick={() => void handleExport()} disabled={exporting}>
         {exporting ? 'מייצא…' : 'ייצוא ללוח זמנים'}
       </button>
+      <button onClick={() => void handleTry5050()} disabled={fiftyFiftyBusy}>
+        {fiftyFiftyBusy ? 'מריץ…' : 'נסה חלוקה של חצי חצי'}
+      </button>
+
+      {fiftyFiftyComparison && (
+        <section>
+          <h3>השוואה: שיבוץ נוכחי לעומת חצי חצי</h3>
+          <table>
+            <thead>
+              <tr>
+                <th></th>
+                <th>נוכחי</th>
+                <th>חצי חצי</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>תלמידים משובצים</td>
+                <td>{fiftyFiftyComparison.current?.scheduled_count ?? '--'}</td>
+                <td>{fiftyFiftyComparison.fifty_fifty.scheduled_count}</td>
+              </tr>
+              <tr>
+                <td>שיעורים בסך הכל</td>
+                <td>{fiftyFiftyComparison.current?.total_lessons ?? '--'}</td>
+                <td>{fiftyFiftyComparison.fifty_fifty.total_lessons}</td>
+              </tr>
+              <tr>
+                <td>יחס שיעורים כפולים</td>
+                <td>{formatRatio(fiftyFiftyComparison.current?.double_ratio ?? null)}</td>
+                <td>{formatRatio(fiftyFiftyComparison.fifty_fifty.double_ratio)}</td>
+              </tr>
+              <tr>
+                <td>דקות הוראה בסך הכל</td>
+                <td>{fiftyFiftyComparison.current?.total_teaching_minutes ?? '--'}</td>
+                <td>{fiftyFiftyComparison.fifty_fifty.total_teaching_minutes}</td>
+              </tr>
+              <tr>
+                <td>תלמידים ללא שיעור</td>
+                <td>
+                  {(fiftyFiftyComparison.current?.zero_lesson_student_ids ?? [])
+                    .map((id) => studentLabel(id, studentNames[id]))
+                    .join(', ') || 'אין'}
+                </td>
+                <td>
+                  {fiftyFiftyComparison.fifty_fifty.zero_lesson_student_ids
+                    .map((id) => studentLabel(id, studentNames[id]))
+                    .join(', ') || 'אין'}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          {!isCloseToHalf(fiftyFiftyComparison.fifty_fifty.double_ratio) && (
+            <p>
+              לא הושגה חלוקה מדויקת של חצי חצי -- זהו היחס הקרוב ביותר שהתאפשר.
+            </p>
+          )}
+          {fiftyFiftyComparison.fifty_fifty.repaired && (
+            <p>
+              תלמיד/ה שהועבר/ה לשיעור כפול ונשאר/ה בלי שיעור הוחזר/ה אוטומטית לשיעור רגיל וההרצה
+              חזרה פעם אחת.
+            </p>
+          )}
+          <button onClick={() => void handleChoose5050()} disabled={fiftyFiftyBusy}>
+            בחר בחלוקת חצי חצי
+          </button>
+          <button onClick={handleKeepCurrent} disabled={fiftyFiftyBusy}>
+            השאר את השיבוץ הנוכחי
+          </button>
+        </section>
+      )}
 
       {review.driving_tests.length > 0 && (
         <section>
@@ -418,11 +576,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
           </div>
         ))}
 
-      {(() => {
-        // SPEC §6.x: a driving-test student with no regular lessons isn't a scheduling
-        // failure -- already named in the tests section above, never listed here too.
-        const failures = review.unscheduled.filter((item) => item.reason !== 'HAS_TEST')
-        return failures.length > 0 && (
+      {failures.length > 0 && (
         <section>
           <h3>תלמידים ללא שיעור ({failures.length})</h3>
           <ul>
@@ -442,8 +596,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
             ))}
           </ul>
         </section>
-        )
-      })()}
+      )}
     </section>
   )
 }
