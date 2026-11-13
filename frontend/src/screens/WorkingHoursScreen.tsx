@@ -16,6 +16,7 @@ import TimeRange from '../TimeRange'
 
 interface WorkingHoursScreenProps {
   onConfirmed: () => void
+  onBack: () => void
 }
 
 type DayRanges = Record<number, WorkingHoursRange[]>
@@ -50,15 +51,14 @@ function snapToSunday(iso: string): string {
   return `${y}-${m}-${d}`
 }
 
-/** H6 (redefined 2026-11-10): a lesson must START inside [earliest_start, latest_start] for
- * the day, but may END later -- so the effective display is "from X, last lesson starts by Y"
- * plus any blocked ranges, not a single closed interval. */
+/** H6 (redefined 2026-11-14): a lesson must START at or after earliest_start AND END at or
+ * before latest_end -- so the effective display shows both bounds, plus any blocked ranges. */
 function DayHoursDisplay({ hours, blocked }: { hours: DayHours | null; blocked: WorkingHoursRange[] }) {
   if (hours === null) return <em>יום חופש</em>
   return (
     <>
-      משעה {minutesToTimeInput(hours.earliest_start)}, שיעור אחרון מתחיל לא יאוחר מ-
-      {minutesToTimeInput(hours.latest_start)}
+      שיעור ראשון מתחיל לא לפני {minutesToTimeInput(hours.earliest_start)}, שיעור אחרון מסתיים
+      לא אחרי {minutesToTimeInput(hours.latest_end)}
       {blocked.length > 0 && (
         <>
           {' '}· חסום:{' '}
@@ -93,8 +93,8 @@ function DayHoursInputs({
   const [saving, setSaving] = useState(false)
 
   async function commit() {
-    if (draft.latest_start < draft.earliest_start) {
-      setError('שעת ההתחלה האחרונה צריכה להיות אחרי שעת ההתחלה הראשונה')
+    if (draft.latest_end < draft.earliest_start) {
+      setError('שעת הסיום האחרונה צריכה להיות אחרי שעת ההתחלה הראשונה')
       return
     }
     setError('')
@@ -106,7 +106,7 @@ function DayHoursInputs({
 
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-      משעה
+      שיעור ראשון מתחיל לא לפני
       <input
         type="time"
         dir="ltr"
@@ -119,16 +119,16 @@ function DayHoursInputs({
         }}
         onBlur={() => void commit()}
       />
-      שיעור אחרון לא יאוחר מ-
+      שיעור אחרון מסתיים לא אחרי
       <input
         type="time"
         dir="ltr"
         disabled={saving}
-        value={minutesToTimeInput(draft.latest_start)}
+        value={minutesToTimeInput(draft.latest_end)}
         onChange={(event) => {
           if (!event.target.value) return
           const value = event.target.value
-          setDraft((prev) => ({ ...prev, latest_start: timeInputToMinutes(value) }))
+          setDraft((prev) => ({ ...prev, latest_end: timeInputToMinutes(value) }))
         }}
         onBlur={() => void commit()}
       />
@@ -228,11 +228,11 @@ function WeekStartInput({
   )
 }
 
-function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
+function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
   const [summary, setSummary] = useState<WorkingHoursSummary | null>(null)
   const [blocks, setBlocks] = useState<DayRanges | null>(null)
   const [fridayHours, setFridayHoursState] = useState<DayHours>({
-    earliest_start: 8 * 60, latest_start: 16 * 60,
+    earliest_start: 7 * 60, latest_end: 20 * 60,
   })
   const [loadError, setLoadError] = useState('')
   const [error, setError] = useState('')
@@ -365,9 +365,9 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
       <div>
         <h2 style={{ fontSize: 22, fontWeight: 700 }}>שעות עבודה השבוע</h2>
         <p style={{ color: 'var(--color-text-muted)' }}>
-          לכל יום: משעה מסוימת ועד לשעת התחלה אחרונה לשיעור (שיעור יכול להסתיים מאוחר יותר).
-          ביום שישי אין עבודה, אלא אם מופעל למטה. שעות חסומות (כמו הפסקת צהריים) מתאפסות בכל שבוע.
-          יש לאשר את השעות לפני ביצוע השיבוץ.
+          לכל יום: השיעור הראשון לא מתחיל לפני שעה מסוימת, והשיעור האחרון לא מסתיים אחרי שעה
+          מסוימת. ביום שישי אין עבודה, אלא אם מופעל למטה. שעות חסומות (כמו הפסקת צהריים)
+          מתאפסות בכל שבוע. יש לאשר את השעות לפני ביצוע השיבוץ.
         </p>
       </div>
 
@@ -380,7 +380,7 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
           <div key={day} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <strong>יום {label}</strong>
             <DayHoursInputs
-              hours={summary.defaults[String(day)] ?? { earliest_start: 0, latest_start: 0 }}
+              hours={summary.defaults[String(day)] ?? { earliest_start: 0, latest_end: 0 }}
               save={(hours) => saveDayHours(day, hours)}
             />
             <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -453,9 +453,12 @@ function WorkingHoursScreen({ onConfirmed }: WorkingHoursScreenProps) {
 
       {error && <p role="alert" className="banner banner-danger">{error}</p>}
 
-      <div>
+      <div style={{ display: 'flex', gap: 10 }}>
         <button type="button" className="btn btn-primary" onClick={() => void handleConfirm()} disabled={confirming}>
           {summary.confirmed ? 'השעות אושרו -- להמשיך' : 'אשר שעות עבודה'}
+        </button>
+        <button type="button" className="btn btn-secondary" disabled={confirming} onClick={onBack}>
+          חזור
         </button>
       </div>
     </section>

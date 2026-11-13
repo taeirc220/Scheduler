@@ -8,7 +8,7 @@ import {
   type DrivingTest,
   type StudentRequest,
 } from '../api'
-import { TrashIcon, WarningIcon } from '../Icon'
+import { InfoIcon, TrashIcon, WarningIcon } from '../Icon'
 import { DAY_LABELS, minutesToTimeInput, studentLabel, timeInputToMinutes } from '../labels'
 import { ruleIssueLabel } from '../ruleIssueLabels'
 import TimeRange from '../TimeRange'
@@ -16,11 +16,12 @@ import TimeRange from '../TimeRange'
 interface DrivingTestsScreenProps {
   students: StudentRequest[]
   onContinue: () => void
+  onBack: () => void
 }
 
 const NO_SECOND_STUDENT = ''
 
-function DrivingTestsScreen({ students, onContinue }: DrivingTestsScreenProps) {
+function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreenProps) {
   const [tests, setTests] = useState<DrivingTest[] | null>(null)
   const [loadError, setLoadError] = useState('')
   const [day, setDay] = useState(0)
@@ -95,8 +96,10 @@ function DrivingTestsScreen({ students, onContinue }: DrivingTestsScreenProps) {
       <div>
         <h2 style={{ fontSize: 22, fontWeight: 700 }}>טסטים השבוע</h2>
         <p style={{ color: 'var(--color-text-muted)' }}>
-          לפני תחילת האיסוף נוסע התלמיד/ה בשיעורים (40 דק&apos; לכל תלמיד/ה), אחריהם הטסט עצמו,
-          ולבסוף 5 דק&apos; חזרה לקניון. המערכת מחשבת את החלון החסום ומראה אותו למטה.
+          לפני הטסט נוסע/ת כל תלמיד/ה בשיעור של 40 דק&apos;, בזה אחר זה, ואז 10 דק&apos; המתנה
+          עד תחילת הטסט. 45 דק&apos; מתחילת הטסט ועד החזרה לקניון. המערכת מחשבת את החלון
+          החסום ומראה אותו למטה. אפשר לבחור כל יום ושעה בשבוע, גם אם אף תלמיד/ה לא הציע/ה
+          זמינות אז -- הטסט נקבע על ידי משרד הרישוי, לא על ידי התלמידים.
         </p>
       </div>
 
@@ -130,16 +133,19 @@ function DrivingTestsScreen({ students, onContinue }: DrivingTestsScreenProps) {
                 חסום <TimeRange start={test.block_start} end={test.block_end} /> -- איסוף והחזרה בקניון איילון
               </div>
               {test.warnings.length > 0 && (
-                <ul style={{ margin: 0, paddingInlineStart: 20 }}>
-                  {test.warnings.map((warning, i) => (
-                    <li key={i} role="alert" style={{ fontSize: 13, color: 'var(--color-warning)' }}>
-                      {ruleIssueLabel(warning.code)}
-                      {warning.student_id && (
-                        <> ({studentLabel(warning.student_id, studentNames[warning.student_id])})</>
-                      )}
-                    </li>
-                  ))}
-                </ul>
+                <div className="banner banner-info" style={{ padding: '8px 12px', fontSize: 13 }}>
+                  <InfoIcon size={14} />
+                  <ul style={{ margin: 0, paddingInlineStart: 16 }}>
+                    {test.warnings.map((warning, i) => (
+                      <li key={i}>
+                        {ruleIssueLabel(warning.code)}
+                        {warning.student_id && (
+                          <> ({studentLabel(warning.student_id, studentNames[warning.student_id])})</>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               )}
             </div>
           ))}
@@ -204,9 +210,12 @@ function DrivingTestsScreen({ students, onContinue }: DrivingTestsScreenProps) {
         )}
       </div>
 
-      <div>
+      <div style={{ display: 'flex', gap: 10 }}>
         <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void handleContinue()}>
           {tests.length === 0 ? 'אין טסטים השבוע -- המשך' : 'אישור והמשך'}
+        </button>
+        <button type="button" className="btn btn-secondary" disabled={busy} onClick={onBack}>
+          חזור
         </button>
       </div>
     </section>

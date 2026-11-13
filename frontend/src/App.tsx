@@ -99,16 +99,18 @@ function App() {
           requests={requests}
           onChange={handleRequestChange}
           onContinue={() => setStep('driving-tests')}
+          onBack={() => setStep('validation')}
         />
       )}
       {summary !== null && step === 'driving-tests' && (
         <DrivingTestsScreen
           students={requests?.students ?? []}
           onContinue={() => setStep('working-hours')}
+          onBack={() => setStep('requests')}
         />
       )}
       {summary !== null && step === 'working-hours' && (
-        <WorkingHoursScreen onConfirmed={() => setStep('solve')} />
+        <WorkingHoursScreen onConfirmed={() => setStep('solve')} onBack={() => setStep('driving-tests')} />
       )}
       {summary !== null && step === 'solve' && (
         <SolveScreen onDone={() => setStep('review')} />

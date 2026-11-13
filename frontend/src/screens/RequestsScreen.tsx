@@ -22,6 +22,7 @@ interface RequestsScreenProps {
   requests: RequestsList
   onChange: (updated: StudentRequest) => void
   onContinue: () => void
+  onBack: () => void
 }
 
 // One line per day that has at least one enabled window, e.g. "יום א 15:00–17:00, 18:00–19:00".
@@ -177,7 +178,7 @@ function StudentRow({
   )
 }
 
-function RequestsScreen({ requests, onChange, onContinue }: RequestsScreenProps) {
+function RequestsScreen({ requests, onChange, onContinue, onBack }: RequestsScreenProps) {
   const [onlyWithRequests, setOnlyWithRequests] = useState(false)
 
   const students = onlyWithRequests
@@ -211,9 +212,12 @@ function RequestsScreen({ requests, onChange, onContinue }: RequestsScreenProps)
           ))}
         </tbody>
       </table>
-      <div>
+      <div style={{ display: 'flex', gap: 10 }}>
         <button type="button" className="btn btn-primary" onClick={onContinue}>
           המשך לשעות עבודה
+        </button>
+        <button type="button" className="btn btn-secondary" onClick={onBack}>
+          חזור
         </button>
       </div>
     </section>

@@ -147,6 +147,9 @@ h1, h2, h3 {
 .banner-success { background: var(--color-success-tint); color: var(--color-success); }
 .banner-danger { background: var(--color-danger-tint); color: var(--color-danger); }
 .banner-warning { background: var(--color-warning-tint); color: var(--color-warning); }
+/* Calm, informational note -- never styled like a warning or error (e.g. a driving test's
+   schedule mismatch, which is expected and never blocks continuing). */
+.banner-info { background: var(--color-bg); color: var(--color-text-muted); border: 1px solid var(--color-border); }
 .banner svg { flex-shrink: 0; margin-top: 2px; }
 
 /* --- Form fields ------------------------------------------------------------------------------ */

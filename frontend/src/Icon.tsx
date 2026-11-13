@@ -34,6 +34,16 @@ export function WarningIcon({ size = 16 }: IconProps) {
   )
 }
 
+export function InfoIcon({ size = 16 }: IconProps) {
+  return (
+    <svg {...base} width={size} height={size}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 16v-5" />
+      <path d="M12 8h.01" />
+    </svg>
+  )
+}
+
 export function MapPinIcon({ size = 16 }: IconProps) {
   return (
     <svg {...base} width={size} height={size}>

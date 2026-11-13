@@ -260,7 +260,7 @@ export function toggleWindow(
   }).then(asJsonOrError<StudentRequest>)
 }
 
-// --- Working hours (SPEC §2 step 4, §5.1, H6 redefined 2026-11-10) ---------------------------
+// --- Working hours (SPEC §2 step 4, §5.1, H6 redefined 2026-11-14) ---------------------------
 
 // A *blocked* range only now (e.g. a lunch break) -- never a lesson's own start/end.
 export interface WorkingHoursRange {
@@ -268,11 +268,12 @@ export interface WorkingHoursRange {
   end: number
 }
 
-// One day's working hours: a lesson must START inside [earliest_start, latest_start], but may
-// END later -- only `blocked` ranges (if any) still fully exclude the lesson's interval.
+// One day's working hours: a lesson must START at or after earliest_start AND END at or
+// before latest_end -- both ends apply. `blocked` ranges (if any) still fully exclude the
+// lesson's interval, independent of these bounds.
 export interface DayHours {
   earliest_start: number
-  latest_start: number
+  latest_end: number
 }
 
 export interface EffectiveDayHours extends DayHours {
@@ -352,7 +353,6 @@ export interface DrivingTest {
   test_start: number
   student_ids: string[]
   block_start: number
-  test_end: number
   block_end: number
   warnings: DrivingTestWarning[]
 }
