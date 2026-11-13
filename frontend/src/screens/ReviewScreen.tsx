@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
+import { useEffect } from 'react'
 import {
   addLesson,
   changeLessonType,
@@ -19,6 +20,10 @@ import {
   type ReviewLesson,
   type StudentRequest,
 } from '../api'
+import {
+  CheckIcon, ClockIcon, LinkIcon, LockIcon, MoveIcon, SwapIcon, TrashIcon, UnlockIcon,
+  WarningIcon,
+} from '../Icon'
 import { DAY_LABELS, LESSON_TYPE_LABELS, PLACE_LABELS, minutesToTimeInput, studentLabel, timeInputToMinutes } from '../labels'
 import { reasonLabel } from '../reasonLabels'
 import { ruleIssueLabel } from '../ruleIssueLabels'
@@ -80,11 +85,53 @@ interface IndexedLesson {
   index: number
 }
 
+function LessonTypeBadge({ type }: { type: string }) {
+  const isDouble = type === 'DOUBLE'
+  return (
+    <span className={`badge ${isDouble ? 'badge-double' : 'badge-muted'}`}>
+      {LESSON_TYPE_LABELS[type] ?? type}
+    </span>
+  )
+}
+
+function ChainBadge({ chained }: { chained: boolean }) {
+  return (
+    <span className="badge badge-muted" style={{ gap: 4 }}>
+      {chained && <LinkIcon size={12} />}
+      {chained ? 'מחובר' : 'נפרד'}
+    </span>
+  )
+}
+
+/** The idle gap between one day's two consecutive lessons (SPEC design pass item 3): shown
+ * whenever there's any real gap at all, so a long one visibly stands out among short ones
+ * rather than disappearing below some hidden threshold. */
+function IdleGapRow({ minutes }: { minutes: number }) {
+  return (
+    <tr>
+      <td
+        colSpan={6}
+        style={{
+          padding: '6px 14px', color: 'var(--color-text-muted)', fontSize: 12,
+          textAlign: 'center', background: 'var(--color-bg)',
+        }}
+      >
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <ClockIcon size={13} />
+          {minutes} דק&apos; הפסקה עד השיעור הבא
+        </span>
+      </td>
+    </tr>
+  )
+}
+
 function LessonRow({
   entry,
   allLessons,
   studentNames,
   studentsById,
+  selected,
+  onSelect,
   onChanged,
   onError,
 }: {
@@ -92,6 +139,8 @@ function LessonRow({
   allLessons: IndexedLesson[]
   studentNames: Record<string, string>
   studentsById: Record<string, StudentRequest>
+  selected: boolean
+  onSelect: () => void
   onChanged: (review: ReviewData) => void
   onError: (message: string) => void
 }) {
@@ -118,87 +167,120 @@ function LessonRow({
   )
 
   return (
-    <tr>
-      <td>
-        <StudentName id={lesson.student_id} names={studentNames} />
-      </td>
-      <td>
-        <TimeRange start={lesson.start} end={lesson.end} />
-      </td>
-      <td>
-        <select
-          value={lesson.lesson_type}
-          disabled={busy}
-          onChange={(event) => void run(() => changeLessonType(index, event.target.value))}
-        >
-          {LESSON_TYPES.map((t) => (
-            <option key={t} value={t}>
-              {LESSON_TYPE_LABELS[t]}
-            </option>
-          ))}
-        </select>
-      </td>
-      <td>
-        {PLACE_LABELS[lesson.pickup] ?? lesson.pickup} ← {PLACE_LABELS[lesson.drop] ?? lesson.drop}
-      </td>
-      <td>{lesson.chained ? 'מחובר' : 'נפרד'}</td>
-      <td>
-        <button
-          disabled={busy}
-          onClick={() => void run(() => lockLesson(index, !lesson.locked))}
-        >
-          {lesson.locked ? 'שחרר נעילה' : 'נעל'}
-        </button>
-      </td>
-      <td>
-        <select value={moveDay} onChange={(event) => setMoveDay(Number(event.target.value))}>
-          {DAY_LABELS.map((label, day) => (
-            <option key={day} value={day}>
-              {label}
-            </option>
-          ))}
-        </select>
-        <input
-          type="time"
-          dir="ltr"
-          value={moveStart}
-          onChange={(event) => setMoveStart(event.target.value)}
-        />
-        <button
-          disabled={busy}
-          onClick={() => void run(() => moveLesson(index, moveDay, timeInputToMinutes(moveStart)))}
-        >
-          הזז
-        </button>
-      </td>
-      <td>
-        {swappableLessons.length === 0 ? (
-          <em>אין שיעור מתאים להחלפה (זמינות או מקום לא מתאימים)</em>
-        ) : (
-          <>
-            <select value={swapWith} onChange={(event) => setSwapWith(event.target.value)}>
-              <option value="">-- החלף עם --</option>
-              {swappableLessons.map((other) => (
-                <option key={other.index} value={other.index}>
-                  {studentNames[other.lesson.student_id] ?? other.lesson.student_id}
-                </option>
-              ))}
-            </select>
-            <button
-              disabled={busy || swapWith === ''}
-              onClick={() => void run(() => swapLessons(index, Number(swapWith)))}
-            >
-              החלף
-            </button>
-          </>
-        )}
-      </td>
-      <td>
-        <button disabled={busy} onClick={() => void run(() => deleteLesson(index))}>
-          מחק
-        </button>
-      </td>
-    </tr>
+    <>
+      <tr
+        className="lesson-row"
+        aria-selected={selected}
+        onClick={onSelect}
+        style={{ cursor: 'pointer', background: selected ? 'var(--color-primary-tint)' : undefined }}
+      >
+        <td>
+          <StudentName id={lesson.student_id} names={studentNames} />
+          {lesson.locked && (
+            <span title="שיעור נעול" style={{ marginInlineStart: 6, color: 'var(--color-text-muted)' }}>
+              <LockIcon size={13} />
+            </span>
+          )}
+        </td>
+        <td><TimeRange start={lesson.start} end={lesson.end} /></td>
+        <td><LessonTypeBadge type={lesson.lesson_type} /></td>
+        <td>
+          <span dir="rtl">{lesson.pickup_label} ← {lesson.drop_label}</span>
+        </td>
+        <td><ChainBadge chained={lesson.chained} /></td>
+        <td style={{ color: 'var(--color-text-muted)', fontSize: 13 }}>
+          {selected ? 'נבחר' : 'לבחירה'}
+        </td>
+      </tr>
+      {selected && (
+        <tr className="actions-row">
+          <td colSpan={6} style={{ background: 'var(--color-primary-tint)', padding: 14 }}>
+            <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+              <div>
+                <span className="field-label">סוג שיעור</span>
+                <select
+                  value={lesson.lesson_type}
+                  disabled={busy}
+                  onChange={(event) => void run(() => changeLessonType(index, event.target.value))}
+                >
+                  {LESSON_TYPES.map((t) => (
+                    <option key={t} value={t}>{LESSON_TYPE_LABELS[t]}</option>
+                  ))}
+                </select>
+              </div>
+
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={busy}
+                onClick={() => void run(() => lockLesson(index, !lesson.locked))}
+              >
+                {lesson.locked ? <UnlockIcon size={14} /> : <LockIcon size={14} />}
+                {lesson.locked ? 'שחרר נעילה' : 'נעל שיעור'}
+              </button>
+
+              <div>
+                <span className="field-label">הזזה ליום ושעה</span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <select value={moveDay} onChange={(event) => setMoveDay(Number(event.target.value))}>
+                    {DAY_LABELS.map((label, day) => (
+                      <option key={day} value={day}>{label}</option>
+                    ))}
+                  </select>
+                  <input
+                    type="time" dir="ltr" value={moveStart}
+                    onChange={(event) => setMoveStart(event.target.value)}
+                  />
+                  <button
+                    type="button" className="btn btn-secondary btn-sm" disabled={busy}
+                    onClick={() => void run(() => moveLesson(index, moveDay, timeInputToMinutes(moveStart)))}
+                  >
+                    <MoveIcon size={14} />
+                    הזז
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <span className="field-label">החלפה עם תלמיד/ה אחר/ת</span>
+                {swappableLessons.length === 0 ? (
+                  <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-muted)' }}>
+                    אין שיעור מתאים להחלפה (זמינות או מקום לא מתאימים)
+                  </p>
+                ) : (
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <select value={swapWith} onChange={(event) => setSwapWith(event.target.value)}>
+                      <option value="">-- בחר/י --</option>
+                      {swappableLessons.map((other) => (
+                        <option key={other.index} value={other.index}>
+                          {studentLabel(other.lesson.student_id, studentNames[other.lesson.student_id])}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button" className="btn btn-secondary btn-sm"
+                      disabled={busy || swapWith === ''}
+                      onClick={() => void run(() => swapLessons(index, Number(swapWith)))}
+                    >
+                      <SwapIcon size={14} />
+                      החלף
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button" className="btn btn-danger btn-sm" disabled={busy}
+                onClick={() => void run(() => deleteLesson(index))}
+              >
+                <TrashIcon size={14} />
+                מחק שיעור
+              </button>
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
   )
 }
 
@@ -235,7 +317,7 @@ function AddLessonForm({
   }
 
   return (
-    <span>
+    <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
       <select value={lessonType} onChange={(event) => setLessonType(event.target.value)}>
         {LESSON_TYPES.map((t) => (
           <option key={t} value={t}>
@@ -258,8 +340,8 @@ function AddLessonForm({
           </option>
         ))}
       </select>
-      <button disabled={busy} onClick={() => void handleAdd()}>
-        הוסף שיעור ל-<StudentName id={studentId} names={studentNames} />
+      <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void handleAdd()}>
+        הוסף שיעור ל<StudentName id={studentId} names={studentNames} />
       </button>
     </span>
   )
@@ -275,6 +357,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
   const [resolving, setResolving] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState('')
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
   const [fiftyFiftyBusy, setFiftyFiftyBusy] = useState(false)
   const [fiftyFiftyError, setFiftyFiftyError] = useState('')
   const [fiftyFiftyComparison, setFiftyFiftyComparison] = useState<FiftyFiftyComparison | null>(
@@ -412,48 +495,77 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
   const failures = review.unscheduled.filter((item) => item.reason !== 'HAS_TEST')
 
   return (
-    <section>
-      <h2>סידור השיעורים</h2>
-      <p>
-        {review.partial && 'תוצאה חלקית (השיבוץ עדיין רץ) · '}
-        {review.scheduled_count} שיעורים משובצים, {review.unscheduled_count} לא משובצים · סטטוס:{' '}
-        {review.status === 'OPTIMAL' ? 'אופטימלי' : 'חלקי'}
-      </p>
-      {actionError && <p role="alert">{actionError}</p>}
-      {exportError && <p role="alert">לא ניתן לייצא: {exportError}</p>}
-      {fiftyFiftyError && <p role="alert">{fiftyFiftyError}</p>}
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
+        <div>
+          <h2 style={{ fontSize: 22, fontWeight: 700 }}>סידור השיעורים</h2>
+          <p style={{ color: 'var(--color-text-muted)', marginTop: 4 }}>
+            {review.partial && 'תוצאה חלקית (השיבוץ עדיין רץ) · '}
+            {review.scheduled_count} תלמידים משובצים · {review.lessons.length} שיעורים השבוע
+          </p>
+        </div>
+        <button type="button" className="btn btn-primary" disabled={exporting} onClick={() => void handleExport()}>
+          {exporting ? 'מייצא…' : 'ייצוא ללוח זמנים'}
+        </button>
+      </div>
+
+      {actionError && <p role="alert" className="banner banner-danger">{actionError}</p>}
+      {exportError && <p role="alert" className="banner banner-danger">לא ניתן לייצא: {exportError}</p>}
+      {fiftyFiftyError && <p role="alert" className="banner banner-danger">{fiftyFiftyError}</p>}
+
+      {review.outdated && (
+        <div className="banner banner-warning">
+          <WarningIcon />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <strong>השיבוץ המוצג כבר לא תואם את הנתונים העדכניים (נעשה שינוי מאז הריצה האחרונה).</strong>
+            <div>
+              <button type="button" className="btn btn-primary btn-sm" disabled={resolving} onClick={() => void handleResolve()}>
+                שבץ מחדש
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {!review.outdated && (
+        <div className="banner banner-success">
+          <CheckIcon />
+          <div>
+            <strong>השיבוץ תקין.</strong>
+            {review.possibly_nonreproducible && (
+              <span> החיפוש נעצר מוקדם -- ריצה חוזרת על אותם נתונים עשויה לתת תוצאה מעט שונה.</span>
+            )}
+          </div>
+        </div>
+      )}
 
       {failures.length > 0 && (
-        <p role="alert">
-          <strong>
-            {failures.length} תלמידים ללא שיעור השבוע:{' '}
+        <div className="banner banner-danger">
+          <WarningIcon />
+          <div>
+            <strong>{failures.length} תלמידים ללא שיעור השבוע: </strong>
             {failures
               .map((item) => `${studentLabel(item.student_id, studentNames[item.student_id])} (${reasonLabel(item.reason)})`)
               .join(', ')}
-          </strong>
-        </p>
+          </div>
+        </div>
       )}
 
-      <button onClick={() => void handleResolve()} disabled={resolving}>
-        שבץ מחדש (שומר על שיעורים נעולים)
-      </button>
-      <button onClick={() => void handleExport()} disabled={exporting}>
-        {exporting ? 'מייצא…' : 'ייצוא ללוח זמנים'}
-      </button>
-      <button onClick={() => void handleTry5050()} disabled={fiftyFiftyBusy}>
-        {fiftyFiftyBusy ? 'מריץ…' : 'נסה חלוקה של חצי חצי'}
-      </button>
+      <div style={{ display: 'flex', gap: 10 }}>
+        <button type="button" className="btn btn-secondary" disabled={resolving} onClick={() => void handleResolve()}>
+          שבץ מחדש (שומר על שיעורים נעולים)
+        </button>
+        <button type="button" className="btn btn-secondary" disabled={fiftyFiftyBusy} onClick={() => void handleTry5050()}>
+          {fiftyFiftyBusy ? 'מריץ…' : 'נסה חלוקה של חצי חצי'}
+        </button>
+      </div>
 
       {fiftyFiftyComparison && (
-        <section>
-          <h3>השוואה: שיבוץ נוכחי לעומת חצי חצי</h3>
-          <table>
+        <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <h3 style={{ fontSize: 16, fontWeight: 700 }}>השוואה: שיבוץ נוכחי לעומת חצי חצי</h3>
+          <table className="app-table">
             <thead>
-              <tr>
-                <th></th>
-                <th>נוכחי</th>
-                <th>חצי חצי</th>
-              </tr>
+              <tr><th></th><th>נוכחי</th><th>חצי חצי</th></tr>
             </thead>
             <tbody>
               <tr>
@@ -467,14 +579,14 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
                 <td>{fiftyFiftyComparison.fifty_fifty.total_lessons}</td>
               </tr>
               <tr>
-                <td>יחס שיעורים כפולים</td>
-                <td>{formatRatio(fiftyFiftyComparison.current?.double_ratio ?? null)}</td>
-                <td>{formatRatio(fiftyFiftyComparison.fifty_fifty.double_ratio)}</td>
-              </tr>
-              <tr>
                 <td>דקות הוראה בסך הכל</td>
                 <td>{fiftyFiftyComparison.current?.total_teaching_minutes ?? '--'}</td>
                 <td>{fiftyFiftyComparison.fifty_fifty.total_teaching_minutes}</td>
+              </tr>
+              <tr>
+                <td>יחס שיעורים כפולים</td>
+                <td>{formatRatio(fiftyFiftyComparison.current?.double_ratio ?? null)}</td>
+                <td>{formatRatio(fiftyFiftyComparison.fifty_fifty.double_ratio)}</td>
               </tr>
               <tr>
                 <td>תלמידים ללא שיעור</td>
@@ -492,94 +604,115 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
             </tbody>
           </table>
           {!isCloseToHalf(fiftyFiftyComparison.fifty_fifty.double_ratio) && (
-            <p>
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-muted)' }}>
               לא הושגה חלוקה מדויקת של חצי חצי -- זהו היחס הקרוב ביותר שהתאפשר.
             </p>
           )}
           {fiftyFiftyComparison.fifty_fifty.repaired && (
-            <p>
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-muted)' }}>
               תלמיד/ה שהועבר/ה לשיעור כפול ונשאר/ה בלי שיעור הוחזר/ה אוטומטית לשיעור רגיל וההרצה
               חזרה פעם אחת.
             </p>
           )}
-          <button onClick={() => void handleChoose5050()} disabled={fiftyFiftyBusy}>
-            בחר בחלוקת חצי חצי
-          </button>
-          <button onClick={handleKeepCurrent} disabled={fiftyFiftyBusy}>
-            השאר את השיבוץ הנוכחי
-          </button>
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button type="button" className="btn btn-primary btn-sm" disabled={fiftyFiftyBusy} onClick={() => void handleChoose5050()}>
+              בחר בחלוקת חצי חצי
+            </button>
+            <button type="button" className="btn btn-text btn-sm" disabled={fiftyFiftyBusy} onClick={handleKeepCurrent}>
+              השאר את השיבוץ הנוכחי
+            </button>
+          </div>
         </section>
       )}
 
       {review.driving_tests.length > 0 && (
-        <section>
-          <h3>טסטים השבוע</h3>
-          <ul>
-            {review.driving_tests.map((test) => (
-              <li key={test.index}>
-                יום {DAY_LABELS[test.day]}{' '}
-                <TimeRange start={test.block_start} end={test.block_end} /> --{' '}
-                {test.student_ids
-                  .map((id) => studentLabel(id, studentNames[id]))
-                  .join(', ')}
-                {test.warnings.length > 0 && (
-                  <ul>
-                    {test.warnings.map((warning, i) => (
-                      <li key={i} role="alert">
-                        {ruleIssueLabel(warning.code)}
-                        {warning.student_id && (
-                          <> ({studentLabel(warning.student_id, studentNames[warning.student_id])})</>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </li>
-            ))}
-          </ul>
+        <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <h3 style={{ fontSize: 16, fontWeight: 700 }}>טסטים השבוע</h3>
+          {review.driving_tests.map((test) => (
+            <div
+              key={test.index}
+              style={{
+                border: '1.5px solid var(--color-double)', borderRadius: 'var(--radius-md)',
+                padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 6,
+                background: 'var(--color-double-tint)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <span className="badge badge-double">טסט</span>
+                <strong>
+                  {test.student_ids.map((id) => studentLabel(id, studentNames[id])).join(', ')}
+                </strong>
+                <span style={{ color: 'var(--color-text-muted)' }}>
+                  יום {DAY_LABELS[test.day]}, הטסט ב-{minutesToTimeInput(test.test_start)}
+                </span>
+              </div>
+              <div style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
+                חסום <TimeRange start={test.block_start} end={test.block_end} /> -- איסוף והחזרה בקניון איילון
+              </div>
+              {test.warnings.length > 0 && (
+                <ul style={{ margin: 0, paddingInlineStart: 20 }}>
+                  {test.warnings.map((warning, i) => (
+                    <li key={i} style={{ fontSize: 13, color: 'var(--color-warning)' }}>
+                      {ruleIssueLabel(warning.code)}
+                      {warning.student_id && (
+                        <> ({studentLabel(warning.student_id, studentNames[warning.student_id])})</>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ))}
         </section>
       )}
 
       {[...byDay.entries()]
         .sort(([a], [b]) => a - b)
         .map(([day, entries]) => (
-          <div key={day}>
-            <h3>יום {DAY_LABELS[day]}</h3>
-            <table>
+          <section key={day} className="card" style={{ padding: 0, overflow: 'hidden' }}>
+            <h3 style={{ fontSize: 16, fontWeight: 700, padding: '16px 18px 0' }}>יום {DAY_LABELS[day]}</h3>
+            <table className="app-table" style={{ marginTop: 8 }}>
               <thead>
                 <tr>
-                  <th>תלמיד</th>
+                  <th>תלמיד/ה</th>
                   <th>שעות</th>
-                  <th>סוג</th>
+                  <th>סוג שיעור</th>
                   <th>איסוף ← הורדה</th>
                   <th>חיבור</th>
-                  <th>נעילה</th>
-                  <th>הזזה</th>
-                  <th>החלפה</th>
-                  <th>מחיקה</th>
+                  <th></th>
                 </tr>
               </thead>
               <tbody>
-                {entries.map((entry) => (
-                  <LessonRow
-                    key={entry.index}
-                    entry={entry}
-                    allLessons={indexed}
-                    studentNames={studentNames}
-                    studentsById={studentsById}
-                    onChanged={setReview}
-                    onError={setActionError}
-                  />
+                {entries.map((entry, position) => (
+                  <>
+                    <LessonRow
+                      key={entry.index}
+                      entry={entry}
+                      allLessons={indexed}
+                      studentNames={studentNames}
+                      studentsById={studentsById}
+                      selected={selectedIndex === entry.index}
+                      onSelect={() => setSelectedIndex((current) => (
+                        current === entry.index ? null : entry.index
+                      ))}
+                      onChanged={setReview}
+                      onError={setActionError}
+                    />
+                    {position < entries.length - 1 && (() => {
+                      const gap = entries[position + 1].lesson.start - entry.lesson.end
+                      return gap > 0 ? <IdleGapRow key={`gap-${entry.index}`} minutes={gap} /> : null
+                    })()}
+                  </>
                 ))}
               </tbody>
             </table>
-          </div>
+          </section>
         ))}
 
       {failures.length > 0 && (
-        <section>
-          <h3>תלמידים ללא שיעור ({failures.length})</h3>
-          <ul>
+        <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <h3 style={{ fontSize: 16, fontWeight: 700 }}>תלמידים ללא שיעור ({failures.length})</h3>
+          <ul style={{ margin: 0, paddingInlineStart: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
             {failures.map((item) => (
               <li key={item.student_id}>
                 <StudentName id={item.student_id} names={studentNames} /> --{' '}

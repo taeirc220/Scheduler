@@ -667,10 +667,18 @@ def test_review_after_a_solve_lists_lessons_and_unscheduled_and_is_not_partial(m
     lesson = body["lessons"][0]
     assert set(lesson) == {
         "student_id", "day", "start", "end", "lesson_type", "pickup", "drop",
-        "chained", "locked",
+        "pickup_label", "drop_label", "chained", "locked",
     }
     assert "possibly_nonreproducible" in body
     assert "deterministic_time_used" in body
+
+
+def test_review_lesson_labels_show_the_specific_schools_name(monkeypatch):
+    _solve_school_student_and_home_student(monkeypatch)
+    body = client.get("/api/review").json()
+    school_lesson = next(lesson for lesson in body["lessons"] if lesson["student_id"] == "A")
+    assert school_lesson["pickup"] == "SCHOOL"
+    assert school_lesson["pickup_label"] == "בית ספר לדוגמה"  # the specific school, not "בית הספר"
 
 
 # --- Places list (SPEC §5.2) -----------------------------------------------------------------

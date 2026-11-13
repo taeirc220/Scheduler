@@ -830,11 +830,15 @@ def solve_status() -> dict:
     return _solve_status_dict()
 
 
-def _lesson_dict(lesson: Lesson) -> dict:
+def _lesson_dict(lesson: Lesson, places_by_id: dict[str, PlaceEntry]) -> dict:
     return {
         "student_id": lesson.student_id, "day": lesson.day, "start": lesson.start,
         "end": lesson.end, "lesson_type": lesson.lesson_type.value,
         "pickup": lesson.pickup.place.value, "drop": lesson.drop.place.value,
+        # Visual design pass (2026-11-13): the specific place, not just its type -- a school's
+        # own name, not just "בית הספר" -- the instructor's most-needed information per lesson.
+        "pickup_label": export._place_display(lesson.pickup, places_by_id),
+        "drop_label": export._place_display(lesson.drop, places_by_id),
         "chained": lesson.chained, "locked": lesson.locked,
     }
 
@@ -853,10 +857,11 @@ def review() -> dict:
         return {"error": "NO_SOLVE_RESULT"}
     result = session.solve_result
     settings = Settings(working_hours=_effective_working_hours())
+    places_by_id = {entry.place_id: entry for entry in session.places.values()}
     return {
         **_solve_result_dict(),
         "partial": session.solve_status == "running",
-        "lessons": [_lesson_dict(lesson) for lesson in result.schedule.lessons],
+        "lessons": [_lesson_dict(lesson, places_by_id) for lesson in result.schedule.lessons],
         "unscheduled": [_unscheduled_dict(item) for item in result.unscheduled],
         "driving_tests": [
             _driving_test_dict(test, settings, index)

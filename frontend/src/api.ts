@@ -425,6 +425,8 @@ export interface ReviewLesson {
   lesson_type: string
   pickup: string
   drop: string
+  pickup_label: string // the specific place (e.g. a school's own name), not just its type
+  drop_label: string
   chained: boolean
   locked: boolean
 }
@@ -440,6 +442,7 @@ export interface ReviewData extends SolveResultSummary {
   lessons: ReviewLesson[]
   unscheduled: UnscheduledItem[]
   driving_tests: DrivingTest[]
+  outdated: boolean
 }
 
 // Plain-string error codes the edit endpoints raise directly (main.py), outside rules.validate()
