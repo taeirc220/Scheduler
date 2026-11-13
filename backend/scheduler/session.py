@@ -94,6 +94,12 @@ class Session:
     solve_5050_error: str | None = None
     solve_5050_thread: threading.Thread | None = None
     solve_5050_started_at: float | None = None
+    # Visual design pass, 2026-11-13: True once a change that could affect the schedule
+    # (requests, driving tests, working hours, an address fix) happens *after* the current
+    # solve_result exists -- so Review never keeps showing a schedule that no longer reflects
+    # the inputs without saying so. Cleared when a fresh solve starts, or when a 50/50 result
+    # is adopted (main.py's choose_5050) -- never on its own.
+    schedule_outdated: bool = False
     # SPEC §2 step 5 / §10: this run's week-start date (must be a Sunday), used by the export's
     # per-lesson dates and run-details sheet. Starts empty each week like blocked_ranges (not a
     # remembered default like default_working_hours) -- main.py pre-fills next Sunday on GET.
@@ -149,6 +155,7 @@ class Session:
         self.solve_5050_error = None
         self.solve_5050_thread = None
         self.solve_5050_started_at = None
+        self.schedule_outdated = False
         self.week_routing = None
         self.home_resolutions = {}
         self.place_resolutions = {}

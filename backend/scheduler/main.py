@@ -211,6 +211,15 @@ def validation_locations() -> dict:
     return {"geocoding_error": session.geocoding_error, "students": students}
 
 
+def _mark_schedule_outdated() -> None:
+    """Visual design pass (2026-11-13): called by every endpoint that changes an input the
+    solve could depend on (requests, driving tests, working hours, an address fix) -- only
+    matters once there is a schedule to go stale; a change before the first solve is just
+    normal setup, not staleness."""
+    if session.solve_result is not None:
+        session.schedule_outdated = True
+
+
 def _find_student(student_id: str):
     student = next(
         (s for s in session.parsed.students if s.id == student_id), None,
@@ -267,6 +276,7 @@ def toggle_window(student_id: str, index: int, body: SetWindowEnabled) -> dict:
         session.disabled_windows.discard(key)
     else:
         session.disabled_windows.add(key)
+    _mark_schedule_outdated()
     return _student_requests_dict(student)
 
 
@@ -285,6 +295,7 @@ def set_lesson_type_mode(student_id: str, body: SetLessonTypeMode) -> dict:
     else:
         session.lesson_type_modes[student_id] = body.mode
     save_lesson_type_modes(LESSON_TYPE_MODES_FILE, session.lesson_type_modes)
+    _mark_schedule_outdated()
     return _student_requests_dict(student)
 
 
@@ -376,6 +387,7 @@ def set_blocked_ranges(body: SetBlockedRanges) -> dict:
         for day, ranges in body.blocks.items()
     }
     session.working_hours_confirmed = False
+    _mark_schedule_outdated()
     return _working_hours_summary()
 
 
@@ -402,6 +414,7 @@ def set_day_hours(day: int, body: SetDayHours) -> dict:
         raise HTTPException(status_code=422, detail="DAY_MUST_BE_SUNDAY_TO_THURSDAY")
     session.default_working_hours[day] = WorkingRange(body.earliest_start, body.latest_start)
     session.working_hours_confirmed = False
+    _mark_schedule_outdated()
     return _working_hours_summary()
 
 
@@ -424,6 +437,7 @@ def set_friday(body: SetFriday) -> dict:
     session.friday_enabled = body.enabled
     session.friday_hours = WorkingRange(body.earliest_start, body.latest_start)
     session.working_hours_confirmed = False
+    _mark_schedule_outdated()
     return _working_hours_summary()
 
 
@@ -534,6 +548,7 @@ def add_driving_test(body: AddDrivingTest) -> dict:
 
     session.driving_tests.append(candidate)
     session.driving_tests_confirmed = False  # re-confirm after any change (like working hours)
+    _mark_schedule_outdated()
     return _driving_tests_summary()
 
 
@@ -544,6 +559,7 @@ def remove_driving_test(index: int) -> dict:
     if not 0 <= index < len(session.driving_tests):
         raise HTTPException(status_code=404, detail="DRIVING_TEST_NOT_FOUND")
     del session.driving_tests[index]
+    _mark_schedule_outdated()
     return _driving_tests_summary()
 
 
@@ -725,6 +741,7 @@ def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
     session.solve_error = None
     session.solve_started_at = time.monotonic()
     session.solve_wall_seconds = None
+    session.schedule_outdated = False  # a fresh solve, against current inputs, starts here
     session.solve_thread = threading.Thread(
         target=_run_solve,
         args=(parsed, settings, places, locked_lessons, week_routing, driving_tests),
@@ -845,6 +862,7 @@ def review() -> dict:
             _driving_test_dict(test, settings, index)
             for index, test in enumerate(session.driving_tests)
         ],
+        "outdated": session.schedule_outdated,
     }
 
 
@@ -904,6 +922,7 @@ def add_alias_to_place(place_id: str, body: AddAlias) -> dict:
     except KeyError:
         raise HTTPException(status_code=404, detail="PLACE_NOT_FOUND") from None
     save_places(PLACES_FILE, session.places)
+    _mark_schedule_outdated()
     return get_places()
 
 
@@ -922,6 +941,7 @@ def create_place(body: CreatePlace) -> dict:
     except ValueError:
         raise HTTPException(status_code=409, detail="PLACE_ALREADY_EXISTS") from None
     save_places(PLACES_FILE, session.places)
+    _mark_schedule_outdated()
     return get_places()
 
 
@@ -958,6 +978,7 @@ def edit_home_address(student_id: str, body: EditHomeAddress) -> dict:
         raise HTTPException(status_code=502, detail=exc.category) from None
     session.home_resolutions[student_id] = geocode_home(provider, student, address=body.address)
     _resync_week_routing()
+    _mark_schedule_outdated()
     return validation_locations()
 
 
@@ -980,6 +1001,7 @@ def select_home_candidate(student_id: str, body: SelectCandidate) -> dict:
         raise HTTPException(status_code=422, detail="CANDIDATE_NOT_PICKABLE")
     resolution.selected_index = body.candidate_index
     _resync_week_routing()
+    _mark_schedule_outdated()
     return validation_locations()
 
 
@@ -997,6 +1019,7 @@ def set_home_pin(student_id: str, body: SetHomePin) -> dict:
         raise HTTPException(status_code=422, detail="PIN_OUTSIDE_SERVICE_AREA")
     resolution.pin = (body.lat, body.lng)
     _resync_week_routing()
+    _mark_schedule_outdated()
     return validation_locations()
 
 
@@ -1012,6 +1035,7 @@ def override_home(student_id: str, body: SetHomeOverride) -> dict:
     resolution = _home_resolution_or_404(student_id)
     resolution.overridden = body.overridden
     _resync_week_routing()
+    _mark_schedule_outdated()
     return validation_locations()
 
 
@@ -1042,6 +1066,7 @@ def map_place_to_alias(body: MapPlaceAlias) -> dict:
         provider, session.places, body.text, existing.kind,
     )
     _resync_week_routing()
+    _mark_schedule_outdated()
     return validation_locations()
 
 
@@ -1269,6 +1294,7 @@ def choose_5050() -> dict:
     session.solve_wall_seconds = None  # measured against a different job; don't show a stale number
     session.solve_5050_status = "idle"
     session.solve_5050_outcome = None
+    session.schedule_outdated = False  # adopted just now, against the same current inputs
     return review()
 
 

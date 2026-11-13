@@ -2059,3 +2059,99 @@ def test_a_new_upload_resets_5050_state(monkeypatch):
     _upload_fixture()
 
     assert client.get("/api/review/5050-status").json()["status"] == "idle"
+
+
+# --- Schedule outdated (visual design pass, 2026-11-13) --------------------------------------
+
+
+def test_schedule_outdated_is_false_right_after_a_solve(monkeypatch):
+    _solve_two_students(monkeypatch)
+    assert client.get("/api/review").json()["outdated"] is False
+
+
+def test_a_change_before_any_solve_does_not_mark_outdated():
+    _set_minimal_ready_session()
+    session.solve_result = None
+    client.post("/api/requests/S1/windows/0/toggle", json={"enabled": False})
+    assert session.schedule_outdated is False
+
+
+def test_toggling_a_window_after_a_solve_marks_the_schedule_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/requests/S1/windows/0/toggle", json={"enabled": False})
+    assert client.get("/api/review").json()["outdated"] is True
+
+
+def test_changing_lesson_type_mode_after_a_solve_marks_the_schedule_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/requests/S1/lesson-type", json={"mode": "DOUBLE_ONLY"})
+    assert client.get("/api/review").json()["outdated"] is True
+
+
+def test_changing_day_hours_after_a_solve_marks_the_schedule_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/working-hours/days/0", json={"earliest_start": 480, "latest_start": 1000})
+    assert client.get("/api/review").json()["outdated"] is True
+
+
+def test_changing_blocked_ranges_after_a_solve_marks_the_schedule_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/working-hours/blocks", json={"blocks": {"0": [{"start": 720, "end": 780}]}})
+    assert client.get("/api/review").json()["outdated"] is True
+
+
+def test_changing_friday_after_a_solve_marks_the_schedule_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post(
+        "/api/working-hours/friday",
+        json={"enabled": True, "earliest_start": 480, "latest_start": 960},
+    )
+    assert client.get("/api/review").json()["outdated"] is True
+
+
+def test_changing_week_start_does_not_mark_the_schedule_outdated(monkeypatch):
+    # week_start only affects the export's printed dates, never the schedule itself.
+    _solve_two_students(monkeypatch)
+    next_sunday_str = client.get("/api/working-hours").json()["week_start"]
+    client.post("/api/working-hours/week-start", json={"week_start": next_sunday_str})
+    assert client.get("/api/review").json()["outdated"] is False
+
+
+def test_adding_a_driving_test_after_a_solve_marks_the_schedule_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+    )
+    assert client.get("/api/review").json()["outdated"] is True
+
+
+def test_removing_a_driving_test_after_a_solve_marks_the_schedule_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+    )
+    session.schedule_outdated = False  # reset: we're testing removal, not the add above
+    client.delete("/api/driving-tests/0")
+    assert client.get("/api/review").json()["outdated"] is True
+
+
+def test_starting_a_fresh_solve_clears_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/requests/S1/windows/0/toggle", json={"enabled": False})
+    assert client.get("/api/review").json()["outdated"] is True
+
+    client.post("/api/solve")
+    _wait_for_solve()
+
+    assert client.get("/api/review").json()["outdated"] is False
+
+
+def test_choosing_5050_clears_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/review/try-5050")
+    _wait_for_5050()
+    session.schedule_outdated = True  # simulate a change made while the 5050 attempt was running
+
+    client.post("/api/review/choose-5050")
+
+    assert client.get("/api/review").json()["outdated"] is False
