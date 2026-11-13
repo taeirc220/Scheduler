@@ -241,11 +241,23 @@ def _unscheduled_sheet(
     if not failures:
         sheet.append(("", "כל התלמידים שובצו", ""))
         return
+    name_and_reason: list[str] = []
     for item in failures:
         student = students_by_id.get(item.student_id)
         name = student.name if student is not None else item.student_id
+        reason = _REASON_LABELS.get(item.reason, item.reason)
         detail = _DETAIL_LABELS.get(item.detail, item.detail)
-        sheet.append((name, _REASON_LABELS.get(item.reason, item.reason), detail))
+        sheet.append((name, reason, detail))
+        name_and_reason.append(f"{name} ({reason})")
+
+    # SPEC §6.6: a prominent note above the header, naming everyone -- not just a row buried in
+    # the table below, which the instructor could otherwise miss.
+    names = ", ".join(name_and_reason)
+    sheet.insert_rows(1)
+    note_cell = sheet.cell(row=1, column=1, value=f"{len(failures)} תלמידים ללא שיעור: {names}")
+    note_cell.font = Font(bold=True)
+    sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=3)
+    sheet.freeze_panes = "A3"
 
 
 def _messages_sheet(

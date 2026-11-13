@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, model_validator
 
 from scheduler import export
+from scheduler.fifty_fifty import FiftyFiftyResult, schedule_metrics, solve_5050
 from scheduler.geo import GeoError
 from scheduler.geo_quality import is_pickable_result, normalize, precision_label
 from scheduler.lesson_type_prefs import save_lesson_type_modes
@@ -594,6 +595,51 @@ def _log_any_rule_violations(
         )
 
 
+def _prepare_week_and_travel(
+    parsed: ParseResult, settings: Settings, places: dict,
+    week_routing: WeekRouting | None, driving_tests: tuple[DrivingTest, ...],
+) -> tuple[WeekRouting, TravelMinutes]:
+    """Shared by the main solve job and the 50/50 comparison job (SPEC §6.6): resolves this
+    week's locations (reusing `week_routing` as-is if given, SPEC §8's partial re-solve) and
+    builds the drive-time matrix. `session.week_routing` is updated either way, since both jobs
+    resolve the exact same students/places -- a mall-sentinel candidate's location, pre-fetched
+    here for one job, is simply reused by the other at no extra cost."""
+    _t0 = time.monotonic()
+    provider = make_provider()
+    week = week_routing if week_routing is not None else build_location_for(
+        provider, parsed.students, places,
+    )
+    _t1 = time.monotonic()
+    # Both lesson types (build_candidates' default): the matrix must cover every location
+    # a DOUBLE upgrade could ever need too, not just stage 1's STANDARD-only candidates.
+    candidates = build_candidates(parsed, settings, week.location_for)
+    if driving_tests and parsed.students:
+        # SPEC §6.x: candidate_location_pairs (routing.py) derives its whole location set
+        # from `candidates` alone -- a driving test's mall point needs to be in there too,
+        # even on a week where no *regular* candidate happens to use the mall at all, or
+        # the matrix would never cover it and the test's own circuit node would have no
+        # drive time to/from anything.
+        mall = week.location_for(parsed.students[0], Place.MALL)
+        if mall is not None:
+            candidates = candidates + [
+                Candidate(
+                    student_id=f"__test_matrix__{i}", lesson_type=LessonType.TEST,
+                    day=test.day, pickup=mall, drop=mall, duration=0,
+                    earliest_start=0, latest_start=0,
+                )
+                for i, test in enumerate(driving_tests)
+            ]
+    _t2 = time.monotonic()
+    travel_minutes = build_travel_minutes(provider, week, candidates)
+    _t3 = time.monotonic()
+    logging.info(
+        "pre-solve: %.1fs provider+locations, %.1fs candidates (%d), %.1fs matrix call",
+        _t1 - _t0, _t2 - _t1, len(candidates), _t3 - _t2,
+    )
+    session.week_routing = week
+    return week, travel_minutes
+
+
 def _run_solve(
     parsed: ParseResult, settings: Settings, places: dict,
     locked_lessons: tuple[Lesson, ...] = (), week_routing: WeekRouting | None = None,
@@ -602,39 +648,9 @@ def _run_solve(
     """`week_routing`, if given (a partial re-solve, SPEC §8), is reused as-is instead of
     rebuilt -- `build_location_for`/`build_travel_minutes` already skip anything it has."""
     try:
-        _t0 = time.monotonic()
-        provider = make_provider()
-        week = week_routing if week_routing is not None else build_location_for(
-            provider, parsed.students, places,
+        week, travel_minutes = _prepare_week_and_travel(
+            parsed, settings, places, week_routing, driving_tests,
         )
-        _t1 = time.monotonic()
-        # Both lesson types (build_candidates' default): the matrix must cover every location
-        # a DOUBLE upgrade could ever need too, not just stage 1's STANDARD-only candidates.
-        candidates = build_candidates(parsed, settings, week.location_for)
-        if driving_tests and parsed.students:
-            # SPEC §6.x: candidate_location_pairs (routing.py) derives its whole location set
-            # from `candidates` alone -- a driving test's mall point needs to be in there too,
-            # even on a week where no *regular* candidate happens to use the mall at all, or
-            # the matrix would never cover it and the test's own circuit node would have no
-            # drive time to/from anything.
-            mall = week.location_for(parsed.students[0], Place.MALL)
-            if mall is not None:
-                candidates = candidates + [
-                    Candidate(
-                        student_id=f"__test_matrix__{i}", lesson_type=LessonType.TEST,
-                        day=test.day, pickup=mall, drop=mall, duration=0,
-                        earliest_start=0, latest_start=0,
-                    )
-                    for i, test in enumerate(driving_tests)
-                ]
-        _t2 = time.monotonic()
-        travel_minutes = build_travel_minutes(provider, week, candidates)
-        _t3 = time.monotonic()
-        logging.info(
-            "pre-solve: %.1fs provider+locations, %.1fs candidates (%d), %.1fs matrix call",
-            _t1 - _t0, _t2 - _t1, len(candidates), _t3 - _t2,
-        )
-        session.week_routing = week
         # on_checkpoint (SPEC §12 M4 scope note, layer 3): published after every completed
         # tier, so GET /api/review can serve the latest checkpoint while this is still running,
         # and a killed job still leaves the last good schedule in the session, not nothing.
@@ -662,6 +678,34 @@ def _run_solve(
         session.solve_status = "error"
 
 
+def _run_solve_5050(
+    parsed: ParseResult, settings: Settings, places: dict,
+    locked_lessons: tuple[Lesson, ...], week_routing: WeekRouting | None,
+    driving_tests: tuple[DrivingTest, ...],
+) -> None:
+    """SPEC §6.6: the 50/50 comparison, as a separate background job from the main solve --
+    never replaces `session.solve_result` on its own (choose_5050 does that, only if the
+    instructor picks it)."""
+    try:
+        week, travel_minutes = _prepare_week_and_travel(
+            parsed, settings, places, week_routing, driving_tests,
+        )
+        outcome = solve_5050(
+            parsed, settings, travel_minutes, week.location_for, locked_lessons,
+            driving_tests=driving_tests,
+        )
+        _log_any_rule_violations(outcome.result.schedule, parsed, settings, travel_minutes)
+        session.solve_5050_outcome = outcome
+        session.solve_5050_status = "done"
+    except GeoError as exc:
+        session.solve_5050_error = exc.category
+        session.solve_5050_status = "error"
+    except Exception:
+        logging.exception("solve_5050() failed unexpectedly")
+        session.solve_5050_error = "SOLVE_FAILED"
+        session.solve_5050_status = "error"
+
+
 def _build_solve_inputs() -> tuple[ParseResult, Settings, dict]:
     parsed = _effective_parsed()
     settings = Settings(working_hours=_effective_working_hours())
@@ -687,6 +731,22 @@ def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
         daemon=True,
     )
     session.solve_thread.start()
+
+
+def _start_solve_5050_thread(locked_lessons: tuple[Lesson, ...]) -> None:
+    week_routing = session.week_routing
+    parsed, settings, places = _build_solve_inputs()
+    driving_tests = tuple(session.driving_tests)
+    session.solve_5050_status = "running"
+    session.solve_5050_error = None
+    session.solve_5050_outcome = None
+    session.solve_5050_started_at = time.monotonic()
+    session.solve_5050_thread = threading.Thread(
+        target=_run_solve_5050,
+        args=(parsed, settings, places, locked_lessons, week_routing, driving_tests),
+        daemon=True,
+    )
+    session.solve_5050_thread.start()
 
 
 @app.post("/api/solve")
@@ -1131,6 +1191,85 @@ def resolve_partial() -> dict:
     )
     _start_solve_thread(locked_lessons=locked_lessons)
     return _solve_status_dict()
+
+
+# --- 50/50 mode (SPEC §6.6, added 2026-11-13) ------------------------------------------------
+
+
+def _metrics_dict(metrics) -> dict:
+    return {
+        "scheduled_count": metrics.scheduled_count,
+        "total_lessons": metrics.total_lessons,
+        "double_count": metrics.double_count,
+        "double_ratio": metrics.double_ratio,
+        "total_teaching_minutes": metrics.total_teaching_minutes,
+        "zero_lesson_student_ids": list(metrics.zero_lesson_student_ids),
+    }
+
+
+def _solve_5050_status_dict() -> dict:
+    elapsed = (
+        time.monotonic() - session.solve_5050_started_at
+        if session.solve_5050_started_at is not None else None
+    )
+    body: dict = {"status": session.solve_5050_status, "elapsed_seconds": elapsed}
+    outcome: FiftyFiftyResult | None = session.solve_5050_outcome
+    if session.solve_5050_status == "done" and outcome is not None:
+        parsed = _effective_parsed()
+        settings = Settings(working_hours=_effective_working_hours())
+        body["comparison"] = {
+            "current": (
+                _metrics_dict(schedule_metrics(session.solve_result, parsed, settings))
+                if session.solve_result is not None else None
+            ),
+            "fifty_fifty": {
+                **_metrics_dict(schedule_metrics(outcome.result, parsed, settings)),
+                "repaired": outcome.repaired,
+            },
+        }
+    if session.solve_5050_status == "error":
+        body["error"] = session.solve_5050_error
+    return body
+
+
+@app.post("/api/review/try-5050")
+def try_5050() -> dict:
+    """SPEC §6.6: an optional comparison, never the default -- runs in the background
+    alongside (never instead of) the main solve job, against the same locked lessons, working
+    hours/blocked ranges, and driving tests as the current schedule."""
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    if session.solve_result is None:
+        return {"error": "NO_SOLVE_RESULT"}
+    if session.solve_5050_status == "running":
+        return {"error": "SOLVE_5050_ALREADY_RUNNING", **_solve_5050_status_dict()}
+
+    locked_lessons = tuple(
+        lesson for lesson in session.solve_result.schedule.lessons if lesson.locked
+    )
+    _start_solve_5050_thread(locked_lessons)
+    return _solve_5050_status_dict()
+
+
+@app.get("/api/review/5050-status")
+def solve_5050_status() -> dict:
+    return _solve_5050_status_dict()
+
+
+@app.post("/api/review/choose-5050")
+def choose_5050() -> dict:
+    """SPEC §6.6: the instructor picked the 50/50 schedule over the current one -- it becomes
+    the schedule for Review and export; the comparison itself is cleared (a fresh "try" starts
+    clean, not layered on an already-chosen 50/50 result)."""
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    if session.solve_5050_outcome is None:
+        raise HTTPException(status_code=400, detail="NO_5050_RESULT")
+    session.solve_result = session.solve_5050_outcome.result
+    session.solve_wall_seconds = None  # measured against a different job; don't show a stale number
+    session.solve_5050_status = "idle"
+    session.solve_5050_outcome = None
+    return review()
 
 
 def _resolved_location_for(student, place: Place):

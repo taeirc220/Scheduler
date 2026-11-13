@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
+from scheduler.fifty_fifty import FiftyFiftyResult
 from scheduler.lesson_type_prefs import load_lesson_type_modes
 from scheduler.models import DrivingTest, LessonTypeMode, ParseResult, SolveResult, WorkingRange
 from scheduler.places import PlaceEntry, load_places
@@ -85,6 +86,14 @@ class Session:
     # Solve, same pattern as working_hours_confirmed.
     driving_tests: list[DrivingTest] = field(default_factory=list)
     driving_tests_confirmed: bool = False
+    # 50/50 mode (SPEC §6.6, added 2026-11-13): an optional comparison run alongside the main
+    # solve job above, never replacing it until the instructor explicitly picks it
+    # (main.py's choose_5050). Its own status/result/error, mirroring the main solve job's.
+    solve_5050_status: str = "idle"  # idle | running | done | error
+    solve_5050_outcome: FiftyFiftyResult | None = None
+    solve_5050_error: str | None = None
+    solve_5050_thread: threading.Thread | None = None
+    solve_5050_started_at: float | None = None
     # SPEC §2 step 5 / §10: this run's week-start date (must be a Sunday), used by the export's
     # per-lesson dates and run-details sheet. Starts empty each week like blocked_ranges (not a
     # remembered default like default_working_hours) -- main.py pre-fills next Sunday on GET.
@@ -135,6 +144,11 @@ class Session:
         self.solve_started_at = None
         self.solve_wall_seconds = None
         self.solve_thread = None
+        self.solve_5050_status = "idle"
+        self.solve_5050_outcome = None
+        self.solve_5050_error = None
+        self.solve_5050_thread = None
+        self.solve_5050_started_at = None
         self.week_routing = None
         self.home_resolutions = {}
         self.place_resolutions = {}

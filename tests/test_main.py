@@ -1977,3 +1977,85 @@ def test_solve_excludes_the_test_student_and_review_shows_the_test(monkeypatch):
     assert len(review["driving_tests"]) == 1
     assert review["driving_tests"][0]["student_ids"] == ["S1"]
     assert review["driving_tests"][0]["block_start"] == 13 * 60 + 20
+
+
+# --- 50/50 mode (SPEC §6.6, added 2026-11-13) ------------------------------------------------
+
+
+def _wait_for_5050(timeout=30):
+    deadline = time.monotonic() + timeout
+    status = client.get("/api/review/5050-status").json()
+    while status["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        status = client.get("/api/review/5050-status").json()
+    return status
+
+
+def test_try_5050_without_upload_reports_no_upload():
+    session.reset()
+    assert client.post("/api/review/try-5050").json() == {"error": "NO_UPLOAD"}
+
+
+def test_try_5050_without_a_solve_result_reports_no_solve_result():
+    _set_minimal_ready_session()
+    session.solve_result = None
+    assert client.post("/api/review/try-5050").json() == {"error": "NO_SOLVE_RESULT"}
+
+
+def test_5050_status_is_idle_by_default():
+    _set_minimal_ready_session()
+    assert client.get("/api/review/5050-status").json()["status"] == "idle"
+
+
+def test_try_5050_runs_and_returns_a_comparison(monkeypatch):
+    _solve_two_students(monkeypatch)
+
+    response = client.post("/api/review/try-5050")
+    assert response.json()["status"] in ("running", "done")
+    status = _wait_for_5050()
+
+    assert status["status"] == "done"
+    comparison = status["comparison"]
+    assert comparison["current"]["scheduled_count"] >= 0
+    assert "repaired" in comparison["fifty_fifty"]
+    assert "zero_lesson_student_ids" in comparison["fifty_fifty"]
+
+
+def test_try_5050_rejects_a_concurrent_run(monkeypatch):
+    _solve_two_students(monkeypatch)
+    session.solve_5050_status = "running"
+    response = client.post("/api/review/try-5050")
+    assert response.json()["error"] == "SOLVE_5050_ALREADY_RUNNING"
+
+
+def test_choose_5050_without_a_result_is_400():
+    _set_minimal_ready_session()
+    response = client.post("/api/review/choose-5050")
+    assert response.status_code == 400
+    assert response.json()["detail"] == "NO_5050_RESULT"
+
+
+def test_choose_5050_adopts_the_5050_schedule_and_clears_the_attempt(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/review/try-5050")
+    _wait_for_5050()
+    original_lessons = client.get("/api/review").json()["lessons"]
+
+    response = client.post("/api/review/choose-5050")
+
+    assert response.status_code == 200
+    assert session.solve_5050_outcome is None
+    assert session.solve_5050_status == "idle"
+    # The adopted schedule is session.solve_result now -- review() reflects it directly.
+    assert client.get("/api/review").json()["lessons"] == response.json()["lessons"]
+    assert original_lessons is not None  # sanity: there was something to compare against
+
+
+def test_a_new_upload_resets_5050_state(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/review/try-5050")
+    _wait_for_5050()
+
+    _upload_fixture()
+
+    assert client.get("/api/review/5050-status").json()["status"] == "idle"

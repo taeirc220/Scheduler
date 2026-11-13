@@ -58,6 +58,12 @@ def _rows(sheet, skip_header=True):
     return rows[1:] if skip_header else rows
 
 
+def _unscheduled_failure_rows(sheet):
+    """Like `_rows`, but for "לא שובצו" when it has real failures: row 1 is the SPEC §6.6
+    summary note, row 2 the header, data from row 3."""
+    return list(sheet.iter_rows(values_only=True))[2:]
+
+
 def _basic_export(
     lessons, students, unscheduled=(), places=None, home_resolutions=None, driving_tests=(),
 ):
@@ -241,8 +247,26 @@ def test_unscheduled_sheet_translates_reason_and_detail():
         [], [student],
         unscheduled=[Unscheduled(student_id="S1", reason="PLACE_UNRESOLVED", detail="school")],
     )
-    rows = _rows(sheets["לא שובצו"])
+    rows = _unscheduled_failure_rows(sheets["לא שובצו"])
     assert rows == [("דנה", "מקום (קניון או בית ספר) לא זוהה ברשימת המקומות", "בית ספר")]
+
+
+def test_unscheduled_sheet_has_a_bold_summary_note_above_the_header_when_there_are_failures():
+    student = _student("S1", "דנה", [])
+    sheets = _basic_export(
+        [], [student], unscheduled=[Unscheduled(student_id="S1", reason="NO_AVAILABILITY")],
+    )
+    sheet = sheets["לא שובצו"]
+    note_cell = sheet.cell(row=1, column=1)
+    assert "1" in note_cell.value
+    assert "דנה" in note_cell.value
+    assert note_cell.font.bold is True
+
+
+def test_unscheduled_sheet_has_no_summary_note_when_everyone_is_scheduled():
+    sheets = _basic_export([], [_student("S1", "דנה", [])])
+    sheet = sheets["לא שובצו"]
+    assert sheet.cell(row=1, column=1).value == "תלמיד/ה"  # the ordinary header, not a note
 
 
 # --- place display (not just the type) -----------------------------------------------------------
@@ -457,7 +481,7 @@ def test_a_real_scheduling_failure_still_appears_in_the_unscheduled_sheet_alongs
         [], [tested, failed], unscheduled=unscheduled, driving_tests=(test,),
     )
 
-    rows = _rows(sheets["לא שובצו"])
+    rows = _unscheduled_failure_rows(sheets["לא שובצו"])
     assert [row[0] for row in rows] == ["עומר"]  # only the real failure, not the test student
 
 
