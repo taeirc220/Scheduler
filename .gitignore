@@ -5,6 +5,7 @@
 *.xlsx
 *.csv
 !tests/fixtures/**
+!templates/**
 data/
 uploads/
 *.project.json

@@ -22,7 +22,13 @@ backend/scheduler/   Python 3.12, FastAPI, OR-Tools. Now: main.py, models.py, pa
                      API), export.py (the exported workbook).
 scripts/             one-off tools: geocode_spike.py (ORS) and google_spike.py (Google + matrix
                      comparison), transfer_times.py (3 shortest transfers per student, for
-                     calibration); need ORS_API_KEY / GOOGLE_MAPS_API_KEY in .env
+                     calibration), generate_manual_schedule_template.py (regenerates
+                     templates/manual_schedule_template.xlsx), compare_manual_schedule.py
+                     (validates a filled manual schedule against validate(), compares it to
+                     the system's own solve, and can rerun the solver with it as a search
+                     hint); need ORS_API_KEY / GOOGLE_MAPS_API_KEY in .env
+templates/           fillable Excel templates with no real data, e.g.
+                     manual_schedule_template.xlsx (see compare_manual_schedule.py)
 docs/                reports, e.g. the geocoding spike report
 frontend/            React + TypeScript (Vite), Hebrew RTL UI
 tests/               pytest; fixtures in tests/fixtures/
