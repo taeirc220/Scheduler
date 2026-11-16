@@ -8,6 +8,9 @@ const LABELS: Record<string, string> = {
   LOCATION_UNVERIFIED: 'מיקום לא אומת',
   OUTSIDE_WORKING_HOURS: 'כל האפשרויות יוצאות משעות העבודה',
   NO_FREE_SLOT: 'לא נמצא מקום פנוי -- האפשרויות הפנויות הלכו לשיעורים בעלי ערך גבוה יותר',
+  // SPEC §6.2 (2026-11-16): the cost-aware objective's own version of NO_FREE_SLOT -- a legal
+  // slot existed, but its driving/waiting/lateness cost outweighed the lesson's own value.
+  NOT_WORTH_THE_COST: 'נמצאה אפשרות, אבל הנסיעה וההמתנה שהיא גוררת לא הצדיקו את השיעור הזה',
   // SPEC §6.x: not a scheduling failure -- the Review screen filters this out of the "no
   // lesson" list entirely rather than showing it here, but kept for any other caller.
   HAS_TEST: 'טסט השבוע',

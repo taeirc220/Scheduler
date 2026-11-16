@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
+from scheduler.fairness_state import FairnessState, load_fairness_state
 from scheduler.fifty_fifty import FiftyFiftyResult
 from scheduler.lesson_type_prefs import load_lesson_type_modes
 from scheduler.models import DrivingTest, LessonTypeMode, ParseResult, SolveResult, WorkingRange
@@ -48,6 +49,13 @@ LESSON_TYPE_MODES_FILE = Path(os.environ.get(
     Path(__file__).resolve().parents[2] / "data" / "lesson_type_modes.json",
 ))
 
+# Cross-week fairness rotation state (SPEC §6.2, added 2026-11-16): ID-only and non-personal
+# (a student ID and a missed-week count), same persistence basis as the two files above.
+FAIRNESS_STATE_FILE = Path(os.environ.get(
+    "FAIRNESS_STATE_FILE",
+    Path(__file__).resolve().parents[2] / "data" / "schedule_fairness_state.json",
+))
+
 
 @dataclass
 class Session:
@@ -66,6 +74,12 @@ class Session:
     # upload state below.
     lesson_type_modes: dict[str, LessonTypeMode] = field(
         default_factory=lambda: load_lesson_type_modes(LESSON_TYPE_MODES_FILE),
+    )
+    # Cross-week fairness rotation state (SPEC §6.2, added 2026-11-16): like
+    # lesson_type_modes above, loaded at startup, saved on every change, and NOT cleared by
+    # reset() -- it tracks missed weeks across uploads, not this week's own input.
+    fairness_state: FairnessState = field(
+        default_factory=lambda: load_fairness_state(FAIRNESS_STATE_FILE),
     )
     # Working hours (SPEC §5.1): a default week (Sun-Thu) and the Friday toggle/hours are the
     # instructor's own settings, not the upload's -- they survive a fresh upload ("pre-filled

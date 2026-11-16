@@ -37,6 +37,13 @@ def test_settings_defaults_match_spec_5_1():
     assert s.test_lesson_minutes == 40
     assert s.test_wait_minutes == 10
     assert s.test_after_minutes == 45
+    assert s.objective_mode == "legacy"
+    assert s.solo_drive_cost_per_minute == 2.0
+    assert s.idle_cost_per_minute == 0.3
+    assert s.day_end_cost_per_minute == 0.08
+    assert s.fairness_decay_per_lesson == 0.55
+    assert s.fairness_boost_per_missed_week == 0.15
+    assert s.fairness_boost_max == 1.0
 
 
 def test_settings_minutes_for_lesson_type():

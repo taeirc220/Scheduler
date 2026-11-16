@@ -165,6 +165,32 @@ class Settings:
     test_lesson_minutes: int = 40
     test_wait_minutes: int = 10
     test_after_minutes: int = 45
+    # Cost-aware objective (SPEC §6.2, added 2026-11-16): "legacy" keeps the original
+    # maximise-count-then-tidy objective unchanged; "cost_aware" weighs each lesson's teaching
+    # value against the dead time it costs (driving alone, idle waiting, a later day-end), so a
+    # lesson is only scheduled when it's worth that cost. Values are in minutes; the cost
+    # settings are "how many minutes of teaching value one minute of X costs" -- see
+    # solver.py's _OBJECTIVE_SCALE for how these are turned into CP-SAT integer coefficients.
+    objective_mode: str = "legacy"  # "legacy" | "cost_aware"
+    solo_drive_cost_per_minute: float = 2.0
+    idle_cost_per_minute: float = 0.3
+    # Deliberately small (SPEC §6.2): charged on each day's own span (last lesson's end minus
+    # first lesson's start, not absolute clock time -- absolute time would make a lesson's
+    # mere availability-driven lateness count against it, not just how much the schedule itself
+    # stretches the day), so a lesson appended with zero added dead time is always worth
+    # scheduling: duration * (1 - day_end_cost_per_minute) > 0 for any value below 1.0.
+    day_end_cost_per_minute: float = 0.08
+    # Within-week fairness: each student's k-th lesson this week is worth
+    # fairness_decay_per_lesson^(k-1) of their first -- "everyone gets a first lesson before
+    # anyone gets a second" emerges as a strong soft preference, not a hard rule (so it still
+    # yields when a first lesson's own cost is genuinely prohibitive -- SPEC: "not at any
+    # price" applies to firsts too).
+    fairness_decay_per_lesson: float = 0.55
+    # Cross-week fairness: a student's value this week is boosted by this fraction for every
+    # consecutive week they had zero lessons, capped at fairness_boost_max, so the same
+    # structurally-expensive-to-reach student doesn't become a permanent write-off.
+    fairness_boost_per_missed_week: float = 0.15
+    fairness_boost_max: float = 1.0
 
     def minutes_for(self, lesson_type: LessonType) -> int:
         return self.standard_minutes if lesson_type == LessonType.STANDARD else self.double_minutes
@@ -277,8 +303,10 @@ class ParseResult:
 
 
 # Reason codes for an unscheduled student (SPEC §7), in the order they're checked: the most
-# specific structural reason wins; NO_FREE_SLOT is the catch-all once every other one is ruled
-# out (a real, otherwise-feasible candidate existed but lost to higher-value lessons).
+# specific structural reason wins; NO_FREE_SLOT (legacy objective) or NOT_WORTH_THE_COST
+# (cost_aware objective, SPEC §6.2, added 2026-11-16) is the catch-all once every other one is
+# ruled out -- a real, otherwise-feasible candidate existed but lost, either to higher-value
+# lessons (legacy) or because its own cost outweighed its value (cost_aware).
 UNSCHEDULED_REASONS = (
     "NO_AVAILABILITY",
     "WINDOW_TOO_SHORT",
@@ -287,6 +315,7 @@ UNSCHEDULED_REASONS = (
     "LOCATION_UNVERIFIED",
     "OUTSIDE_WORKING_HOURS",
     "NO_FREE_SLOT",
+    "NOT_WORTH_THE_COST",
 )
 
 # Not part of the structural cascade above: a driving-test student with zero regular lessons

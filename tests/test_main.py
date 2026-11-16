@@ -1118,6 +1118,25 @@ def test_add_lesson_succeeds_for_a_day_freed_up_by_a_delete(monkeypatch):
     assert (added["start"], added["pickup"], added["drop"]) == (480, "HOME", "HOME")
 
 
+def test_add_lesson_is_locked_automatically(monkeypatch):
+    # SPEC §6.2 (2026-11-16): a lesson the instructor adds back by hand is always kept
+    # regardless of cost -- enforced the same way as any other H4 lock, by being locked
+    # automatically on creation.
+    _solve_one_student_two_windows(monkeypatch)
+    lessons = client.get("/api/review").json()["lessons"]
+    day1_index = next(i for i, lesson in enumerate(lessons) if lesson["day"] == 1)
+    client.delete(f"/api/review/lessons/{day1_index}")
+
+    response = client.post(
+        "/api/review/add",
+        json={"student_id": "S1", "lesson_type": "STANDARD", "day": 1, "start": 480,
+             "pickup": "HOME"},
+    )
+
+    added = next(lesson for lesson in response.json()["lessons"] if lesson["day"] == 1)
+    assert added["locked"] is True
+
+
 def test_add_lesson_for_unknown_student_is_404(monkeypatch):
     _solve_one_student_two_windows(monkeypatch)
     response = client.post(
@@ -1767,6 +1786,29 @@ def test_export_without_a_solve_result_is_400():
     session.reset()
     response = client.get("/api/export")
     assert response.status_code == 400
+
+
+def test_export_updates_the_fairness_state_keyed_by_week_start(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "FAIRNESS_STATE_FILE", tmp_path / "fairness.json")
+    _solve_two_students(monkeypatch)
+    week_start = client.get("/api/working-hours").json()["week_start"]
+
+    client.get("/api/export")
+
+    assert session.fairness_state.last_counted_week_start == week_start
+    assert session.fairness_state.consecutive_missed_weeks.get("S1") == 0
+    assert session.fairness_state.consecutive_missed_weeks.get("S2") == 0
+
+
+def test_exporting_the_same_week_twice_does_not_double_count(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "FAIRNESS_STATE_FILE", tmp_path / "fairness.json")
+    _solve_two_students(monkeypatch)
+
+    client.get("/api/export")
+    first = dict(session.fairness_state.consecutive_missed_weeks)
+    client.get("/api/export")
+
+    assert session.fairness_state.consecutive_missed_weeks == first
 
 
 def test_export_returns_an_xlsx_workbook_named_with_the_week_start(monkeypatch):
