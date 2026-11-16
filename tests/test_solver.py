@@ -1350,3 +1350,32 @@ def test_cost_aware_prefers_a_first_lesson_for_someone_over_a_second_for_someone
         counts[lesson.student_id] = counts.get(lesson.student_id, 0) + 1
     assert counts.get("S1") == 1
     assert counts.get("S2") == 1
+
+
+def test_cost_aware_result_is_never_worse_than_legacy_under_its_own_formula():
+    # SPEC §6.2 (2026-11-16 search-quality fix): best-of-three adds legacy's own schedule as a
+    # hinted variant with a hard floor, so the cost-aware result can never score worse (under
+    # its own formula) than legacy's own schedule would -- checked end to end (after stage 2),
+    # not just at stage 1.
+    from scheduler.solver import cost_aware_score_from_lessons
+
+    s1 = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    s2 = _student("S2", [Window(0, 0, 1440, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{HOME.value}:S2"): 50,
+        (f"{HOME.value}:S2", f"{HOME.value}:S1"): 50,
+    })
+    cost_aware_settings = _settings(objective_mode="cost_aware")
+    legacy_result = solve(_parsed(s1, s2), _settings(), travel, locations)
+    cost_aware_result = solve(_parsed(s1, s2), cost_aware_settings, travel, locations)
+
+    legacy_score = cost_aware_score_from_lessons(
+        tuple(legacy_result.schedule.lessons), cost_aware_settings, travel, None,
+    )
+    cost_aware_score = cost_aware_score_from_lessons(
+        tuple(cost_aware_result.schedule.lessons), cost_aware_settings, travel, None,
+    )
+    assert cost_aware_score >= legacy_score

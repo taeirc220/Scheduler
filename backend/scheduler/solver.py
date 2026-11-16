@@ -74,6 +74,57 @@ def _fairness_weight(settings: Settings, k: int, boost: float) -> int:
     return _scaled(settings.standard_minutes * decayed * (1 + boost))
 
 
+def cost_aware_score_from_lessons(
+    lessons: tuple[Lesson, ...], settings: Settings, travel_minutes: TravelMinutes,
+    fairness_boost_by_student: dict[str, float] | None = None,
+) -> int:
+    """The cost-aware net-value score (SPEC §6.2) for an already-finalized `Lesson` tuple --
+    each lesson's own duration (end - start) is its value, so this works for a STANDARD-only
+    stage-1 schedule just as well as a full, possibly-DOUBLE-upgraded one. Used for: the
+    legacy-schedule hard floor (`_solve_stage1`'s best-of-three), and any script scoring an
+    arbitrary schedule under a given profile (e.g. a search-quality check comparing two
+    objective modes' results against the same formula). Not underscored, unlike this module's
+    other internals: scripts/ tools are meant to import this directly. Chain-leg overage is
+    approximated as 0, same as `_cost_aware_score` -- the lowest-weighted cost term, and not
+    worth a second full leg-time recomputation outside the model that actually optimises it."""
+    boost_by_student = fairness_boost_by_student or {}
+    by_day: dict[int, list[Lesson]] = defaultdict(list)
+    real_lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
+    for lesson in real_lessons:
+        by_day[lesson.day].append(lesson)
+    for day_lessons in by_day.values():
+        day_lessons.sort(key=lambda lesson: lesson.start)
+
+    solo_minutes = 0.0
+    idle_minutes = 0.0
+    span_minutes = 0
+    for day_lessons in by_day.values():
+        span_minutes += day_lessons[-1].end - day_lessons[0].start
+        for previous, current in zip(day_lessons, day_lessons[1:], strict=False):
+            if current.chained:
+                continue
+            drive = drive_minutes(previous.drop, current.pickup, travel_minutes, settings)
+            if drive is None:
+                continue
+            solo_minutes += drive
+            idle_minutes += max(0, current.start - previous.end - drive)
+
+    rank_seen: dict[str, int] = defaultdict(int)
+    value = 0
+    for lesson in sorted(real_lessons, key=lambda lesson: (lesson.student_id, lesson.day)):
+        rank_seen[lesson.student_id] += 1
+        boost = min(boost_by_student.get(lesson.student_id, 0.0), settings.fairness_boost_max)
+        decayed = settings.fairness_decay_per_lesson ** (rank_seen[lesson.student_id] - 1)
+        value += _scaled((lesson.end - lesson.start) * decayed * (1 + boost))
+
+    cost = (
+        _scaled(settings.solo_drive_cost_per_minute) * solo_minutes
+        + _scaled(settings.idle_cost_per_minute) * idle_minutes
+        + _scaled(settings.day_end_cost_per_minute) * span_minutes
+    )
+    return round(value - cost)
+
+
 @dataclass(frozen=True)
 class Candidate:
     """One (student, option, lesson-type) combination the solver may schedule: legal under
@@ -419,6 +470,7 @@ def _build_stage1_model(
     locked_lessons: tuple[Lesson, ...],
     greedy_lessons: tuple[Lesson, ...] = (),
     fairness_boost_by_student: dict[str, float] | None = None,
+    cost_floor_value: int | None = None,
 ) -> tuple[
     cp_model.CpModel, list[_Node], cp_model.LinearExpr, cp_model.LinearExpr,
     cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
@@ -734,7 +786,11 @@ def _build_stage1_model(
         # combined with the dead-time costs in one linear expression. No in-model hard floor
         # against greedy here (unlike legacy): best-of-two still compares the unhinted/hinted
         # variants after solving (`_solve_stage1`'s own cost-aware scorer), which gives the same
-        # robustness without needing an exact-matching floor formula.
+        # robustness without needing an exact-matching floor formula -- except when
+        # `cost_floor_value` is explicitly given (the legacy-hinted variant, SPEC §6.2's
+        # best-of-three search-quality fix): then a real hard floor applies, the same
+        # mechanism as legacy's own greedy floor below, just against a cost-aware score
+        # instead of the fairness-staircase one.
         boost_by_student = fairness_boost_by_student or {}
         value_terms = []
         for student_num, (sid, indices) in enumerate(by_student.items()):
@@ -757,7 +813,9 @@ def _build_stage1_model(
             + [_scaled(settings.day_end_cost_per_minute) * term for term in day_span_terms]
         )
         tier_fairness = sum(value_terms) - (sum(cost_terms) if cost_terms else 0)
-        greedy_floor_value = 0
+        greedy_floor_value = cost_floor_value if cost_floor_value is not None else 0
+        if cost_floor_value is not None:
+            model.Add(tier_fairness >= cost_floor_value)
     else:
         fairness_terms = []
         for student_num, (sid, indices) in enumerate(by_student.items()):
@@ -1082,12 +1140,14 @@ def _solve_stage1(
         _t1 - _t0, len(standard_candidates), _t2 - _t1,
     )
 
-    def run_fairness_tier(greedy_lessons: tuple[Lesson, ...]) -> _Stage1FairnessResult:
+    def run_fairness_tier(
+        greedy_lessons: tuple[Lesson, ...], cost_floor_value: int | None = None,
+    ) -> _Stage1FairnessResult:
         model, nodes, tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain, \
             greedy_floor_value, greedy_winning, greedy_chain_resolved, max_days_by_student, \
             max_k, num_students = _build_stage1_model(
                 standard_candidates, settings, travel_minutes, locked_lessons, greedy_lessons,
-                fairness_boost_by_student,
+                fairness_boost_by_student, cost_floor_value,
             )
 
         fairness_budget = settings.solver_time_limit_seconds * _FAIRNESS_VARIANT_BUDGET_SHARE
@@ -1128,6 +1188,38 @@ def _solve_stage1(
         _t4 - _t3, unhinted.result.tiers_completed, _t5 - _t4, hinted.result.tiers_completed,
     )
 
+    # Best-of-three (SPEC §6.2, 2026-11-16's search-quality fix): cost_aware also tries a
+    # legacy-hinted variant, with a hard floor that its own score (under cost_aware's formula)
+    # can never fall below legacy's own stage-1 schedule's score -- so the cost-aware result is
+    # never worse than legacy under its own formula, the same guarantee the greedy floor above
+    # already gives against greedy. The legacy sub-solve recurses into this same function with
+    # objective_mode="legacy" (which never recurses again, since that branch doesn't take this
+    # path) -- reusing legacy's own tested best-of-two rather than duplicating it.
+    legacy_hinted: _Stage1FairnessResult | None = None
+    legacy_sub_solve_time = 0.0
+    if settings.objective_mode == "cost_aware":
+        _t5a = time.monotonic()
+        legacy_settings = dataclass_replace(settings, objective_mode="legacy")
+        legacy_result, legacy_winning, legacy_chain_resolved, legacy_nodes, _ = _solve_stage1(
+            parsed, legacy_settings, travel_minutes, location_for, locked_lessons,
+        )
+        legacy_lessons = tuple(
+            _lessons_from_stage1(legacy_winning, legacy_chain_resolved, set()),
+        )
+        _t5b = time.monotonic()
+        legacy_sub_solve_time = _t5b - _t5a
+        cost_floor_value = cost_aware_score_from_lessons(
+            legacy_lessons, settings, travel_minutes, fairness_boost_by_student,
+        )
+        legacy_hinted = run_fairness_tier(legacy_lessons, cost_floor_value=cost_floor_value)
+        _t5c = time.monotonic()
+        logging.info(
+            "stage 1 legacy-hinted variant (search-quality fix): %.1fs legacy sub-solve "
+            "(%d lessons, floor=%d), %.1fs legacy-hinted (%d tiers)",
+            legacy_sub_solve_time, len(legacy_lessons), cost_floor_value, _t5c - _t5b,
+            legacy_hinted.result.tiers_completed,
+        )
+
     def score(variant: _Stage1FairnessResult) -> tuple[int, int, float]:
         by_day: dict[int, list[tuple[int, Candidate, int]]] = defaultdict(list)
         for idx, cand, start in variant.winning:
@@ -1155,11 +1247,10 @@ def _solve_stage1(
         return (fairness, len(variant.winning), -alone_minutes)
 
     if settings.objective_mode == "cost_aware":
-        chosen = (
-            hinted
-            if _cost_aware_score(hinted, settings, travel_minutes, fairness_boost_by_student)
-            > _cost_aware_score(unhinted, settings, travel_minutes, fairness_boost_by_student)
-            else unhinted
+        variants = [unhinted, hinted, legacy_hinted]
+        chosen = max(
+            variants,
+            key=lambda v: _cost_aware_score(v, settings, travel_minutes, fairness_boost_by_student),
         )
     else:
         chosen = hinted if score(hinted) > score(unhinted) else unhinted
@@ -1229,10 +1320,15 @@ def _solve_stage1(
     # the real cost of this fix, and the caller (solve()'s `deterministic_time_used`) should
     # reflect it.
     skipped_rest = chosen.used_greedy_floor or chosen.result.tiers_completed == 0
+    legacy_variant_time = (
+        legacy_result.deterministic_time_used + legacy_hinted.result.deterministic_time_used
+        if legacy_hinted is not None else 0.0
+    )
     final_result = dataclass_replace(
         final_result,
         deterministic_time_used=(
             unhinted.result.deterministic_time_used + hinted.result.deterministic_time_used
+            + legacy_variant_time
             + (0.0 if skipped_rest else final_result.deterministic_time_used)
         ),
     )
@@ -1585,6 +1681,34 @@ def solve(
         status="OPTIMAL" if stage1_result.all_optimal and not used_greedy_floor else "FEASIBLE",
         objective_gap=stage1_result.worst_gap, driving_tests=driving_tests,
     )
+
+    # Top-level safety net (SPEC §6.2, 2026-11-16's search-quality fix, point 3): the stage-1
+    # floor only guarantees cost_aware's STANDARD-only schedule scores at least as well as
+    # legacy's own STANDARD-only one -- it says nothing about either side's stage 2 (DOUBLE
+    # upgrade) choices, which can move the two full schedules' relative scores either way
+    # (measured: legacy's own stage 2 upgrades, chosen to maximise legacy's value-only
+    # objective, happened to also score better under a mild cost-aware profile than that
+    # profile's own full result). So the two *full* schedules are compared here too, after
+    # stage 2 -- if legacy's own full result still scores higher under this run's own formula,
+    # it stands in verbatim, guaranteeing "never worse than legacy" end to end, not just at
+    # stage 1. `fairness_boost_by_student=None` here (not this run's own, computed once already
+    # at module entry for the sub-call above) is irrelevant for legacy's own solve either way.
+    if settings.objective_mode == "cost_aware":
+        legacy_settings = dataclass_replace(settings, objective_mode="legacy")
+        legacy_result = solve(
+            parsed, legacy_settings, travel_minutes, location_for, locked_lessons,
+            driving_tests=driving_tests,
+        )
+        cost_aware_net_score = cost_aware_score_from_lessons(
+            tuple(result.schedule.lessons), settings, travel_minutes, fairness_boost_by_student,
+        )
+        legacy_net_score = cost_aware_score_from_lessons(
+            tuple(legacy_result.schedule.lessons), settings, travel_minutes,
+            fairness_boost_by_student,
+        )
+        if legacy_net_score > cost_aware_net_score:
+            result = legacy_result
+
     if on_checkpoint is not None:
         on_checkpoint(result)
     return result
