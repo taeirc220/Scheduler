@@ -59,6 +59,13 @@ _OBJECTIVE_SCALE = 100
 # idle); this one wasn't named, so it stays a minor tie-breaker-ish cost, not a new setting.
 _CHAIN_OVERAGE_COST_PER_MINUTE = 0.1
 
+# Internal experiment switch (SPEC §6.2, 2026-11-16), not a Settings field -- whether
+# cost_aware's stage 1 tries all three variants (unhinted/greedy-hinted/legacy-hinted) or only
+# the legacy-hinted one, skipping the other two (and the greedy baseline itself) entirely to
+# save time. Only ever flipped by a measurement script to validate the two give the same result
+# before this becomes the real default.
+_LEGACY_HINTED_ONLY = False
+
 
 def _scaled(value: float) -> int:
     return round(value * _OBJECTIVE_SCALE)
@@ -1128,12 +1135,16 @@ def _solve_stage1(
     # back at module level would be circular -- deferred here instead.
     from scheduler.greedy import greedy_solve
 
+    skip_greedy_variants = _LEGACY_HINTED_ONLY and settings.objective_mode == "cost_aware"
+
     _t0 = time.monotonic()
     standard_candidates = build_candidates(
         parsed, settings, location_for, lesson_types=(LessonType.STANDARD,),
     )
     _t1 = time.monotonic()
-    greedy_result = greedy_solve(parsed, settings, travel_minutes, location_for, locked_lessons)
+    greedy_result = None if skip_greedy_variants else greedy_solve(
+        parsed, settings, travel_minutes, location_for, locked_lessons,
+    )
     _t2 = time.monotonic()
     logging.info(
         "stage 1 setup: %.1fs building %d candidates, %.1fs greedy baseline",
@@ -1178,15 +1189,18 @@ def _solve_stage1(
             tier2=tier2, tier3=tier3, tier4=tier4, tier_tiebreak=tier_tiebreak,
         )
 
-    _t3 = time.monotonic()
-    unhinted = run_fairness_tier(())
-    _t4 = time.monotonic()
-    hinted = run_fairness_tier(greedy_result.schedule.lessons)
-    _t5 = time.monotonic()
-    logging.info(
-        "stage 1 fairness tier: %.1fs unhinted (%d tiers), %.1fs hinted (%d tiers)",
-        _t4 - _t3, unhinted.result.tiers_completed, _t5 - _t4, hinted.result.tiers_completed,
-    )
+    unhinted: _Stage1FairnessResult | None = None
+    hinted: _Stage1FairnessResult | None = None
+    if not skip_greedy_variants:
+        _t3 = time.monotonic()
+        unhinted = run_fairness_tier(())
+        _t4 = time.monotonic()
+        hinted = run_fairness_tier(greedy_result.schedule.lessons)
+        _t5 = time.monotonic()
+        logging.info(
+            "stage 1 fairness tier: %.1fs unhinted (%d tiers), %.1fs hinted (%d tiers)",
+            _t4 - _t3, unhinted.result.tiers_completed, _t5 - _t4, hinted.result.tiers_completed,
+        )
 
     # Best-of-three (SPEC §6.2, 2026-11-16's search-quality fix): cost_aware also tries a
     # legacy-hinted variant, with a hard floor that its own score (under cost_aware's formula)
@@ -1247,7 +1261,9 @@ def _solve_stage1(
         return (fairness, len(variant.winning), -alone_minutes)
 
     if settings.objective_mode == "cost_aware":
-        variants = [unhinted, hinted, legacy_hinted]
+        variants = (
+            [legacy_hinted] if skip_greedy_variants else [unhinted, hinted, legacy_hinted]
+        )
         chosen = max(
             variants,
             key=lambda v: _cost_aware_score(v, settings, travel_minutes, fairness_boost_by_student),
@@ -1263,11 +1279,13 @@ def _solve_stage1(
         final_result = chosen.result
         winning, chain_resolved, nodes = chosen.winning, chosen.chain_resolved, chosen.nodes
     else:
+        greedy_variants_time = (
+            0.0 if skip_greedy_variants
+            else unhinted.result.deterministic_time_used + hinted.result.deterministic_time_used
+        )
         remaining_budget = max(
             _MIN_TIER_BUDGET,
-            settings.solver_time_limit_seconds - (
-                unhinted.result.deterministic_time_used + hinted.result.deterministic_time_used
-            ),
+            settings.solver_time_limit_seconds - greedy_variants_time,
         )
         # rest's own tier index is 0-based within its own tuple; the main tier already took
         # slot 0 in the overall numbering, so shift by one.
@@ -1324,11 +1342,14 @@ def _solve_stage1(
         legacy_result.deterministic_time_used + legacy_hinted.result.deterministic_time_used
         if legacy_hinted is not None else 0.0
     )
+    greedy_variants_time = (
+        0.0 if skip_greedy_variants
+        else unhinted.result.deterministic_time_used + hinted.result.deterministic_time_used
+    )
     final_result = dataclass_replace(
         final_result,
         deterministic_time_used=(
-            unhinted.result.deterministic_time_used + hinted.result.deterministic_time_used
-            + legacy_variant_time
+            greedy_variants_time + legacy_variant_time
             + (0.0 if skipped_rest else final_result.deterministic_time_used)
         ),
     )
@@ -1712,6 +1733,76 @@ def solve(
     if on_checkpoint is not None:
         on_checkpoint(result)
     return result
+
+
+def repair_cost_aware_result(
+    result: SolveResult,
+    parsed: ParseResult,
+    settings: Settings,
+    travel_minutes: TravelMinutes,
+    location_for: LocationFor,
+    locked_lessons: tuple[Lesson, ...] = (),
+    driving_tests: tuple[DrivingTest, ...] = (),
+    fairness_boost_by_student: dict[str, float] | None = None,
+    repair_time_limit_seconds: int = 20,
+) -> SolveResult:
+    """SPEC §6.2 repair pass (added 2026-11-16): for each zero-lesson student reported
+    NOT_WORTH_THE_COST whose cheapest STANDARD candidate would still have positive net value
+    under this run's own cost-aware formula, force that one lesson in (as an extra locked
+    lesson, SPEC H4) and re-solve briefly with the current result as a starting point; keep the
+    repaired result only if its net score actually improves on the original. A no-op outside
+    `objective_mode == "cost_aware"`.
+
+    Distinguishes a genuine search gap (the repair finds a better schedule -- the original
+    solve just didn't look hard enough) from a real capacity conflict (the repair can't beat
+    the original, because giving that student a lesson genuinely costs more elsewhere than it
+    themselves are worth, e.g. the only slot available displaces an already-chained sequence)."""
+    if settings.objective_mode != "cost_aware":
+        return result
+
+    candidates = build_candidates(
+        parsed, settings, location_for, lesson_types=(LessonType.STANDARD,),
+    )
+    by_student: dict[str, list[Candidate]] = defaultdict(list)
+    for candidate in candidates:
+        by_student[candidate.student_id].append(candidate)
+
+    best_result = result
+    best_score = cost_aware_score_from_lessons(
+        tuple(result.schedule.lessons), settings, travel_minutes, fairness_boost_by_student,
+    )
+    repair_settings = dataclass_replace(
+        settings, solver_time_limit_seconds=repair_time_limit_seconds,
+    )
+
+    for item in result.unscheduled:
+        if item.reason != "NOT_WORTH_THE_COST":
+            continue
+        options = by_student.get(item.student_id, ())
+        if not options:
+            continue
+        # The cheapest-looking option: earliest day, earliest start -- not a guarantee of the
+        # true optimum (that's what re-solving is for), just a reasonable single pick so this
+        # stays a "brief" repair (one extra solve per dropped student, not one per option).
+        candidate = min(options, key=lambda c: (c.day, c.earliest_start))
+        forced = Lesson(
+            student_id=candidate.student_id, day=candidate.day, start=candidate.earliest_start,
+            end=candidate.earliest_start + candidate.duration, lesson_type=LessonType.STANDARD,
+            pickup=candidate.pickup, drop=candidate.drop, locked=True,
+        )
+        repaired = solve(
+            parsed, repair_settings, travel_minutes, location_for,
+            locked_lessons=locked_lessons + (forced,), driving_tests=driving_tests,
+            fairness_boost_by_student=fairness_boost_by_student,
+        )
+        repaired_score = cost_aware_score_from_lessons(
+            tuple(repaired.schedule.lessons), settings, travel_minutes, fairness_boost_by_student,
+        )
+        if repaired_score > best_score:
+            best_score = repaired_score
+            best_result = repaired
+
+    return best_result
 
 
 def _build_result(

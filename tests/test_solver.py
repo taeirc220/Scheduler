@@ -1379,3 +1379,46 @@ def test_cost_aware_result_is_never_worse_than_legacy_under_its_own_formula():
         tuple(cost_aware_result.schedule.lessons), cost_aware_settings, travel, None,
     )
     assert cost_aware_score >= legacy_score
+
+
+# --- Cost-aware repair pass (SPEC §6.2, added 2026-11-16) -----------------------------------
+
+
+def test_repair_pass_is_a_no_op_for_legacy_mode():
+    from scheduler.solver import repair_cost_aware_result
+
+    s1 = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    settings = _settings()  # legacy
+    result = solve(_parsed(s1), settings, _fixed_travel(0), locations)
+
+    repaired = repair_cost_aware_result(
+        result, _parsed(s1), settings, _fixed_travel(0), locations,
+    )
+    assert repaired is result
+
+
+def test_repair_pass_never_makes_the_result_worse():
+    from scheduler.solver import cost_aware_score_from_lessons, repair_cost_aware_result
+
+    s1 = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    s2 = _student("S2", [Window(0, 0, 1440, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{HOME.value}:S2"): 400,
+        (f"{HOME.value}:S2", f"{HOME.value}:S1"): 400,
+    })
+    settings = _settings(objective_mode="cost_aware")
+    parsed = _parsed(s1, s2)
+    result = solve(parsed, settings, travel, locations)
+    before_score = cost_aware_score_from_lessons(
+        tuple(result.schedule.lessons), settings, travel, None,
+    )
+
+    repaired = repair_cost_aware_result(result, parsed, settings, travel, locations)
+    after_score = cost_aware_score_from_lessons(
+        tuple(repaired.schedule.lessons), settings, travel, None,
+    )
+    assert after_score >= before_score

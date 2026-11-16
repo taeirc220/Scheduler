@@ -192,8 +192,11 @@ def _print(measurement: Measurement) -> None:
 
 
 def _print_search_quality_check(measurements: dict[str, Measurement], travel_minutes) -> None:
-    legacy = measurements["legacy"]
+    legacy = measurements.get("legacy")
     print("\n=== Search-quality check (point 2) ===")
+    if legacy is None:
+        print("(skipped -- legacy not in --profiles)")
+        return
     for profile, m in measurements.items():
         if profile == "legacy":
             continue
@@ -290,7 +293,7 @@ def _print_sample_day(measurements: dict[str, Measurement], sample_day: int) -> 
 
 def _run_one(
     profile: str, parsed, settings: Settings, travel_minutes, location_for,
-    all_student_ids: set[str],
+    all_student_ids: set[str], legacy_measurement: Measurement | None = None,
 ) -> Measurement:
     t0 = time.monotonic()
     stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = _solve_stage1(
@@ -311,9 +314,25 @@ def _run_one(
         status="OPTIMAL" if stage1_result.all_optimal and not used_greedy_floor else "FEASIBLE",
         objective_gap=stage1_result.worst_gap,
     )
+    result_lessons = list(result.schedule.lessons)
     zero_lesson = [(u.student_id, u.reason) for u in result.unscheduled]
+
+    # Top-level safety net (SPEC §6.2, same as solve()'s own): this script calls
+    # _solve_stage1/_solve_stage2 directly (for per-stage timing solve() doesn't expose), so it
+    # must apply solve()'s own "never worse than legacy" comparison itself, or it would silently
+    # report a result solve() would actually have replaced with legacy's.
+    if legacy_measurement is not None:
+        own_score = cost_aware_score_from_lessons(
+            tuple(result_lessons), settings, travel_minutes, None,
+        )
+        legacy_score = cost_aware_score_from_lessons(
+            tuple(legacy_measurement.lessons), settings, travel_minutes, None,
+        )
+        if legacy_score > own_score:
+            result_lessons = legacy_measurement.lessons
+            zero_lesson = legacy_measurement.zero_lesson
     return _measure(
-        profile, settings, list(result.schedule.lessons), travel_minutes, result.status,
+        profile, settings, result_lessons, travel_minutes, result.status,
         result.tiers_completed, stage1_result.deterministic_time_used, t1 - t0, t2 - t1,
         zero_lesson, all_student_ids, None,
     )
@@ -324,7 +343,20 @@ def main(argv: list[str] | None = None, *, provider=None, places=None) -> dict[s
     parser.add_argument("--roster", required=True, type=Path)
     parser.add_argument("--time-limit", type=int, default=60)
     parser.add_argument("--sample-day", type=int, default=0)
+    parser.add_argument(
+        "--profiles", nargs="+", default=list(PROFILES),
+        help="which profiles to run, e.g. --profiles legacy medium strong",
+    )
+    parser.add_argument(
+        "--legacy-hinted-only", action="store_true",
+        help="skip the unhinted/greedy-hinted stage-1 variants, keeping only the "
+             "legacy-hinted one -- an ablation to check whether best-of-three is needed",
+    )
     args = parser.parse_args(argv)
+
+    if args.legacy_hinted_only:
+        import scheduler.solver as solver_module
+        solver_module._LEGACY_HINTED_ONLY = True
 
     if provider is None:
         from dotenv import load_dotenv
@@ -344,12 +376,14 @@ def main(argv: list[str] | None = None, *, provider=None, places=None) -> dict[s
     all_student_ids = {student.id for student in parsed.students}
 
     results: dict[str, Measurement] = {}
-    for profile, overrides in PROFILES.items():
+    for profile in args.profiles:
+        overrides = PROFILES[profile]
         settings = Settings(
             working_hours=_DEFAULT_HOURS, solver_time_limit_seconds=args.time_limit, **overrides,
         )
         measurement = _run_one(
             profile, parsed, settings, travel_minutes, week.location_for, all_student_ids,
+            legacy_measurement=results.get("legacy"),
         )
         results[profile] = measurement
         _print(measurement)
