@@ -105,6 +105,13 @@ The export has **no calendar dates**, only weekdays. The instructor picks the we
 | `test_lesson_minutes` | 40 | Per-student lesson length before a driving test (§6.5) |
 | `test_wait_minutes` | 10 | Wait between the last pre-test lesson and the test's own start (§6.5) |
 | `test_after_minutes` | 45 | From the test's start until the drop-off at the mall, covering the test and the drive back together (§6.5) |
+| `objective_mode` | `"legacy"` | `"legacy"` (the original maximise-count-then-tidy objective, §6.2) or `"cost_aware"` (SPEC §6.2, added 2026-11-16: weighs each lesson's value against the dead time it costs). Built on a separate branch; not yet the default -- switched only after the instructor approves the measurements |
+| `solo_drive_cost_per_minute` | 2.0 | `cost_aware` only. How many minutes of teaching value one minute of driving alone costs -- the highest of the three cost settings, matching "most important" |
+| `idle_cost_per_minute` | 0.3 | `cost_aware` only. How many minutes of teaching value one minute of waiting between lessons costs |
+| `day_end_cost_per_minute` | 0.08 | `cost_aware` only. How many minutes of teaching value one minute of a day's own span (last lesson's end minus first lesson's start -- not absolute clock time) costs. Deliberately small (0.05-0.1): a lesson appended with zero added dead time must always be worth scheduling |
+| `fairness_decay_per_lesson` | 0.55 | `cost_aware` only. Each student's k-th lesson this week is worth this fraction of their (k-1)-th -- "everyone gets a first lesson before anyone gets a second" as a strong soft preference, not a hard rule |
+| `fairness_boost_per_missed_week` | 0.15 | `cost_aware` only. A student's value this week is boosted by this fraction for every consecutive week they had zero lessons (tracked in `data/schedule_fairness_state.json`, updated once per week at export, keyed by week_start) |
+| `fairness_boost_max` | 1.0 | `cost_aware` only. Cap on the cross-week boost above |
 
 There is no per-student request count any more (§6.3): the instructor enters no lesson count preferences at all, beyond the per-window on/off toggle (§2) and the optional per-student lesson-type override (§6.3, added 2026-11-10).
 | `working_hours` | derived | **Redefined 2026-11-14.** Per day: an **earliest start** (of the first lesson) and a **latest end** (of the last lesson) (defaults 07:00/20:00, Sunday-Thursday, a setting carried over week to week and editable per day), plus this run's **blocked ranges** (day + time range, entered per run and starting empty each week) that a lesson's full interval must never overlap, independent of the earliest-start/latest-end bounds. Every lesson must **start** at or after `earliest_start` AND **end** at or before `latest_end` — both bounds apply. Friday has no default — it's off unless the per-run Friday toggle is on, in which case the instructor enters Friday's earliest start/latest end (pre-filled from the last time it was used), also with its own blocked ranges. A day missing from the result is a day off. The instructor confirms the per-day hours, blocks, and Friday (if used) before Solve (§2); any change to any of them requires reconfirming. Enforced by H6 (§6.1) |
@@ -133,9 +140,15 @@ Aliases exist because the same school routinely appears under several spellings 
 - **H6 Working hours (redefined 2026-11-14):** every lesson, including a chained lesson's first leg, must **start** at or after that day's `earliest_start` AND **end** at or before that day's `latest_end` (`working_hours`, §5.1) — both bounds apply (a `DOUBLE` ending at 19:00 must start by 17:40 if `latest_end` is 19:00). The lesson's full interval must also never overlap one of that day's explicit blocked ranges, regardless of the start/end bounds. The instructor's own alone-driving between lessons, and a student's trip home after their own lesson, are **not** checked against working hours — only the lesson time itself is. Driving-test blocks stay exempt from this hard rule (a warning only, §6.5), as before.
 - No transfer constraint applies before a day's first lesson or after its last (A5, confirmed by the instructor, Q8).
 
-### 6.2 Objectives (in priority order)
+None of H1-H6 changed for the 2026-11-16 objective redesign below (§6.2) -- locked lessons (H4), driving-test blocks (§6.5), and a lesson the instructor adds back by hand from the unscheduled list (locked automatically, SPEC §8) are always kept regardless of what either objective's cost/value weighing would otherwise say.
 
-The solver decides both how many lessons a student gets and which type each one is (§6.3) -- there is no instructor-set count or type to optimise around. Two stages:
+### 6.2 Objectives
+
+The solver decides both how many lessons a student gets and which type each one is (§6.3) -- there is no instructor-set count or type to optimise around. Two objective modes exist, selected by `objective_mode` (§5.1); `"legacy"` is still the default until the instructor approves the `"cost_aware"` measurements (built on a separate branch, 2026-11-16).
+
+#### 6.2.1 `"legacy"`: maximise count, then tidy up (in priority order)
+
+Two stages:
 
 **Stage 1** (`STANDARD`-only candidates, one per distinct available day, H3):
 
@@ -152,6 +165,34 @@ The solver decides both how many lessons a student gets and which type each one 
 3. Minimise chain legs that exceed `transfer_target_minutes`.
 
 A single combined weighted objective across every tier (both stages) was rejected for the same reason M3's design doc already gives for stage 1 alone: the coefficients needed to guarantee strict priority span too many orders of magnitude, risking both overflow and a much slower solve.
+
+#### 6.2.2 `"cost_aware"`: weigh value against dead time (added 2026-11-16)
+
+The instructor's own way of building a week is not "maximise lessons, then tidy" -- he builds compact days (lessons that follow one another, students who hand over to each other) and goes home when the day's block is done, giving as many lessons as he reasonably can but not at any price: a lesson that costs a long solo drive, a long wait, or a much later finish is often skipped. In his own stated priority order: (1) as little time as possible driving alone, (2) each day finished as early as possible, (3) as few and as short gaps as possible, and still as many students/as much teaching time as these allow.
+
+This is a *weighing* problem, not a stricter lexicographic ordering -- a literal "minimise solo-driving above all else" tier would schedule nothing (zero lessons = zero driving). Both stages instead maximise one combined linear objective:
+
+```
+net value = Σ lesson_value(i) · scheduled(i)
+          − solo_drive_cost_per_minute · Σ solo_drive_minutes
+          − idle_cost_per_minute       · Σ idle_minutes
+          − day_end_cost_per_minute    · Σ day_span(d)      [over used days d]
+          − 0.1 · Σ chain_leg_overage_minutes               [fixed, low weight -- not one of
+                                                               the instructor's three named
+                                                               priorities, so not a setting]
+```
+
+- `day_span(d)` is a used day's **own span** (last lesson's end minus first lesson's start), never absolute clock time -- absolute time would make a lesson's purely availability-driven lateness count against it even when nothing about the schedule itself stretched the day. Charged only on used days (0 for an empty day).
+- `lesson_value(i)` is the lesson's duration in minutes (STANDARD 60, DOUBLE 80), multiplied by two per-student fairness factors: `fairness_decay_per_lesson^(k-1)` for the student's k-th lesson this week (diminishing, so "everyone's 1st before anyone's 2nd" emerges as a strong *soft* preference -- it still yields when a 1st lesson's own cost is genuinely prohibitive, since "not at any price" applies to firsts too), and `(1 + boost)` where `boost` is the student's cross-week fairness state (§5.1's `fairness_boost_per_missed_week`, capped at `fairness_boost_max`, read from `data/schedule_fairness_state.json`).
+- Every coefficient is a plain "how many minutes of teaching value does one minute of X cost" number (§5.1), scaled ×100 and rounded to an integer for CP-SAT (`_OBJECTIVE_SCALE` in solver.py) -- comparable minute-denominated units throughout, unlike the legacy fairness tier's huge staircase weights, so one combined objective is safe here (no overflow risk, no need for strict per-tier separation).
+- A lesson appended with **zero** added dead time is always worth scheduling at any of the calibration profiles below: `duration · (1 − day_end_cost_per_minute) > 0` for any `day_end_cost_per_minute < 1.0`, comfortably true at 0.05-0.1.
+- Best-of-two (the greedy-hint robustness fix) is kept: CP-SAT runs once unhinted and once seeded from the same STANDARD-only greedy baseline as `"legacy"`, and whichever scores higher on this same net-value formula (recomputed in Python, since greedy's own schedule has no CP-SAT solver object to read a value off; chain-leg overage is approximated as 0 in that comparison only -- the lowest-weighted term, and only used to pick between two variants, not the real optimisation) wins. No in-model hard floor against greedy (unlike `"legacy"`) -- the after-the-fact comparison gives the same robustness without an exact-matching floor formula. Complete hints (every node's scheduled/start) and deterministic solving (fixed seed, one worker) are unchanged.
+- A student left without a lesson because no candidate was worth its cost gets reason `NOT_WORTH_THE_COST` (§7), distinct from `"legacy"`'s `NO_FREE_SLOT`.
+- **Stage 2** reuses the identical formula for the upgrade decision: each lesson's `k` is fixed by stage 1's own day order (no re-ranking), `day_span` is recomputed per day from stage 1's fixed sequencing plus the upgrade's own `+20` minutes, and idle is tracked here too (unlike `"legacy"`'s stage 2, which has no idle term at all) since an upgrade can otherwise push a later same-day lesson's slack later for free.
+
+**Cross-week fairness state** (`data/schedule_fairness_state.json`, ID-only like `data/lesson_type_modes.json`): a per-student consecutive-missed-week counter, read at solve time, updated once per week **at export**, keyed by `week_start` so re-exporting the same week's workbook never double-counts it. Reset to 0 for any student with ≥1 lesson that week; a test-only student (§6.5) still counts as missed, matching the fairness objective's own treatment of a test as not a real lesson.
+
+**Calibration.** Three example profiles (mild/medium/strong cost weights, `day_end_cost_per_minute` always inside 0.05-0.1) were measured on both the anonymized fixture and the real week against `"legacy"`; see `docs/cost-aware-objective-measurements.md`. The instructor's own schedule (via `scripts/compare_manual_schedule.py`) is the intended calibration benchmark once entered -- used only for what a good day looks like (compactness, idle, driving-alone, day-end), never for a raw lesson-count target, since some of his lessons are late additions outside any student's submitted availability and the system never had that availability to schedule against either.
 
 Note: a `DOUBLE` lesson ending at the mall (`drop_i` = mall) chains naturally into a lesson whose pickup is also the mall, giving a zero-minute chain leg, so mall chaining should emerge naturally.
 
