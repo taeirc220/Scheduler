@@ -9,10 +9,12 @@ cost-aware net score, status, and solve time per stage. Also:
 - A search-quality check (point 2 of the instructor's feedback): scores the legacy schedule
   under each cost-aware profile's own formula and compares it with that profile's own result --
   if legacy scores higher, the cost-aware search underperformed.
-- For each student dropped as NOT_WORTH_THE_COST in the medium profile: an estimate of what
-  their cheapest candidate would have cost (solo minutes, idle minutes, added day span) against
-  its value (student IDs only).
-- One sample day, side by side across all four runs.
+- For each student dropped as NOT_WORTH_THE_COST in any cost-aware profile: an estimate of
+  what their cheapest candidate would have cost (solo minutes, idle minutes, added day span)
+  against its value (student IDs only), and a repair-pass check (point 2) that forces their
+  cheapest candidate in and re-solves briefly, distinguishing a genuine search gap from a real
+  capacity conflict.
+- One sample day, side by side across every profile run.
 
 A one-off analysis tool (scripts/ convention), not part of the API. Needs GOOGLE_MAPS_API_KEY
 (or ORS_API_KEY + GEO_PROVIDER=ors) in .env, like the other scripts/ tools.
@@ -34,7 +36,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from scheduler.geo import GeoError  # noqa: E402
-from scheduler.models import DayHours, Lesson, LessonType, Settings  # noqa: E402
+from scheduler.models import (  # noqa: E402
+    DayHours,
+    Lesson,
+    LessonType,
+    Schedule,
+    Settings,
+    SolveResult,
+    Unscheduled,
+)
 from scheduler.parser import parse_workbook  # noqa: E402
 from scheduler.places import load_places  # noqa: E402
 from scheduler.providers import make_provider  # noqa: E402
@@ -48,6 +58,7 @@ from scheduler.solver import (  # noqa: E402
     _solve_stage2,
     build_candidates,
     cost_aware_score_from_lessons,
+    repair_cost_aware_result,
 )
 
 _DEFAULT_HOURS = {day: DayHours(7 * 60, 20 * 60) for day in range(5)}
@@ -211,21 +222,20 @@ def _print_search_quality_check(measurements: dict[str, Measurement], travel_min
         )
 
 
-def _print_not_worth_the_cost_breakdown(
-    measurements: dict[str, Measurement], parsed, settings_template: Settings, travel_minutes,
+def _not_worth_the_cost_breakdown(
+    measurement: Measurement, parsed, settings_template: Settings, travel_minutes,
     location_for,
 ) -> None:
-    medium = measurements.get("medium")
-    if medium is None:
-        return
-    dropped_ids = [sid for sid, reason in medium.zero_lesson if reason == "NOT_WORTH_THE_COST"]
-    print("\n=== NOT_WORTH_THE_COST breakdown, medium profile (point 5) ===")
+    dropped_ids = [
+        sid for sid, reason in measurement.zero_lesson if reason == "NOT_WORTH_THE_COST"
+    ]
+    print(f"\n=== NOT_WORTH_THE_COST breakdown, {measurement.profile} profile (point 5) ===")
     if not dropped_ids:
         print("none")
         return
-    settings = medium.settings
+    settings = measurement.settings
     by_day: dict[int, list[Lesson]] = defaultdict(list)
-    for lesson in medium.lessons:
+    for lesson in measurement.lessons:
         by_day[lesson.day].append(lesson)
     for day_lessons in by_day.values():
         day_lessons.sort(key=lambda lesson: lesson.start)
@@ -267,6 +277,54 @@ def _print_not_worth_the_cost_breakdown(
             f"solo={solo:.0f}min, idle={idle:.0f}min, added_span={span_added:.0f}min "
             f"(net={_net:.0f})",
         )
+
+
+def _run_repair_pass(
+    measurement: Measurement, parsed, travel_minutes, location_for,
+) -> None:
+    """Point 2: for each NOT_WORTH_THE_COST student, force their cheapest candidate in and
+    re-solve briefly, keeping the repair only if the net score actually improves. Distinguishes
+    a genuine search gap (the repair recovers the student with a better net score) from a real
+    capacity conflict (the repair can't improve on the original -- the student's own value
+    really doesn't cover what scheduling them would cost elsewhere)."""
+    dropped_ids = {
+        sid for sid, reason in measurement.zero_lesson if reason == "NOT_WORTH_THE_COST"
+    }
+    print(f"\n=== Repair pass, {measurement.profile} profile (point 2) ===")
+    if not dropped_ids:
+        print("none to repair")
+        return
+
+    settings = measurement.settings
+    before_score = cost_aware_score_from_lessons(
+        tuple(measurement.lessons), settings, travel_minutes, None,
+    )
+    fake_result = SolveResult(
+        schedule=Schedule(tuple(measurement.lessons)), status=measurement.status,
+        objective_gap=0.0,
+        unscheduled=tuple(
+            Unscheduled(sid, reason, "") for sid, reason in measurement.zero_lesson
+        ),
+        tiers_completed=measurement.tiers_completed,
+        deterministic_time_used=measurement.deterministic_time_used,
+        possibly_nonreproducible=False,
+    )
+    t0 = time.monotonic()
+    repaired = repair_cost_aware_result(
+        fake_result, parsed, settings, travel_minutes, location_for,
+        repair_time_limit_seconds=20,
+    )
+    repair_time = time.monotonic() - t0
+    after_score = cost_aware_score_from_lessons(
+        tuple(repaired.schedule.lessons), settings, travel_minutes, None,
+    )
+    recovered = dropped_ids - {u.student_id for u in repaired.unscheduled}
+    print(f"repair_time={repair_time:.1f}s before_score={before_score} after_score={after_score}")
+    if recovered:
+        print(f"recovered ({len(recovered)}): {', '.join(sorted(recovered))} "
+              "-- this was a search gap, not a hard conflict")
+    else:
+        print("none recovered -- consistent with a real capacity conflict, not a search gap")
 
 
 def _print_sample_day(measurements: dict[str, Measurement], sample_day: int) -> None:
@@ -389,9 +447,13 @@ def main(argv: list[str] | None = None, *, provider=None, places=None) -> dict[s
         _print(measurement)
 
     _print_search_quality_check(results, travel_minutes)
-    _print_not_worth_the_cost_breakdown(
-        results, parsed, base_settings, travel_minutes, week.location_for,
-    )
+    for profile, measurement in results.items():
+        if profile == "legacy":
+            continue
+        _not_worth_the_cost_breakdown(
+            measurement, parsed, base_settings, travel_minutes, week.location_for,
+        )
+        _run_repair_pass(measurement, parsed, travel_minutes, week.location_for)
     _print_sample_day(results, args.sample_day)
 
     return results
