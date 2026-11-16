@@ -105,7 +105,7 @@ def test_sheet_names_match_spec():
     )
     sheets = _basic_export([lesson], [student])
     assert set(sheets) == {
-        'לו"ז שבועי', "לפי תלמיד", "לא שובצו", "תצוגה להדפסה", "הודעות", "פרטי הרצה",
+        'לו"ז שבועי', "לפי תלמיד", "לא שובצו", "תצוגה להדפסה", "הודעות", "מדדי יום", "פרטי הרצה",
     }
 
 
@@ -547,3 +547,29 @@ def test_messages_sheet_omits_the_weekly_lessons_line_for_a_test_only_student():
 
     message = _rows(sheets["הודעות"])[0][1]
     assert "השיעורים שלך השבוע" not in message
+
+
+# --- Per-day metrics sheet (SPEC §6.2 item 3, added 2026-11-16) -----------------------------
+
+
+def test_day_metrics_sheet_reports_first_start_last_end_and_teaching_minutes():
+    student = _student("S1", "דנה", [Window(0, 480, 600, (Place.HOME,))])
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    sheets = _basic_export([lesson], [student])
+
+    rows = _rows(sheets["מדדי יום"])
+    assert rows[0][0] == "ראשון"
+    assert rows[0][1] == "08:00"
+    assert rows[0][2] == "09:00"
+    assert rows[0][3] == 60  # teaching minutes
+    assert rows[-1][0] == "סך הכל"
+    assert rows[-1][3] == 60
+
+
+def test_day_metrics_sheet_is_empty_but_present_with_no_lessons():
+    sheets = _basic_export([], [])
+    rows = _rows(sheets["מדדי יום"])
+    assert rows == [("סך הכל", None, None, 0, 0, 0, None)]

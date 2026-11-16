@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 import scheduler.main as main_module
+from scheduler.fairness_state import FairnessState
 from scheduler.geo import GeoError, GeoResult, MatrixResult
 from scheduler.geo_quality import Verdict, normalize
 from scheduler.lesson_type_prefs import load_lesson_type_modes
@@ -672,6 +673,30 @@ def test_review_after_a_solve_lists_lessons_and_unscheduled_and_is_not_partial(m
     }
     assert "possibly_nonreproducible" in body
     assert "deterministic_time_used" in body
+
+
+def test_review_includes_week_metrics(monkeypatch):
+    # SPEC §6.2 item 3 (2026-11-16): per-day and weekly compactness metrics, so the instructor
+    # can judge the schedule directly on the Review screen.
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    body = client.get("/api/review").json()
+
+    metrics = body["week_metrics"]
+    assert set(metrics) == {
+        "days", "total_teaching_minutes", "total_idle_minutes", "total_solo_drive_minutes",
+    }
+    assert len(metrics["days"]) == 1  # both students share day 0 in this fixture
+    day = metrics["days"][0]
+    assert set(day) == {
+        "day", "first_start", "last_end", "teaching_minutes", "idle_minutes",
+        "solo_drive_minutes", "teaching_share",
+    }
+    assert day["teaching_minutes"] == metrics["total_teaching_minutes"]
 
 
 def test_review_lesson_labels_show_the_specific_schools_name(monkeypatch):
@@ -1788,9 +1813,25 @@ def test_export_without_a_solve_result_is_400():
     assert response.status_code == 400
 
 
+def _solve_two_students_with_no_places(monkeypatch):
+    # _set_minimal_ready_session() deliberately leaves session.places and
+    # session.lesson_type_modes as-is (SPEC §5.2/§6.3: both survive a reset, remembered across
+    # weeks) -- cleared here so neither an unresolvable mall-drop nor a leftover DOUBLE_ONLY
+    # mode from an earlier test run can make a student unschedulable in a test that needs both
+    # students scheduled as STANDARD.
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    session.places = {}
+    session.lesson_type_modes = {}
+    client.post("/api/solve")
+    _wait_for_solve()
+
+
 def test_export_updates_the_fairness_state_keyed_by_week_start(monkeypatch, tmp_path):
     monkeypatch.setattr(main_module, "FAIRNESS_STATE_FILE", tmp_path / "fairness.json")
-    _solve_two_students(monkeypatch)
+    session.fairness_state = FairnessState()
+    _solve_two_students_with_no_places(monkeypatch)
     week_start = client.get("/api/working-hours").json()["week_start"]
 
     client.get("/api/export")
@@ -1802,7 +1843,8 @@ def test_export_updates_the_fairness_state_keyed_by_week_start(monkeypatch, tmp_
 
 def test_exporting_the_same_week_twice_does_not_double_count(monkeypatch, tmp_path):
     monkeypatch.setattr(main_module, "FAIRNESS_STATE_FILE", tmp_path / "fairness.json")
-    _solve_two_students(monkeypatch)
+    session.fairness_state = FairnessState()
+    _solve_two_students_with_no_places(monkeypatch)
 
     client.get("/api/export")
     first = dict(session.fairness_state.consecutive_missed_weeks)
@@ -1811,11 +1853,12 @@ def test_exporting_the_same_week_twice_does_not_double_count(monkeypatch, tmp_pa
     assert session.fairness_state.consecutive_missed_weeks == first
 
 
-def test_export_returns_an_xlsx_workbook_named_with_the_week_start(monkeypatch):
+def test_export_returns_an_xlsx_workbook_named_with_the_week_start(monkeypatch, tmp_path):
     import io
 
     from openpyxl import load_workbook
 
+    monkeypatch.setattr(main_module, "FAIRNESS_STATE_FILE", tmp_path / "fairness.json")
     _solve_two_students(monkeypatch)
     week_start = client.get("/api/working-hours").json()["week_start"]
 
@@ -1828,7 +1871,7 @@ def test_export_returns_an_xlsx_workbook_named_with_the_week_start(monkeypatch):
     assert f"schedule_{week_start}.xlsx" in response.headers["content-disposition"]
     workbook = load_workbook(io.BytesIO(response.content))
     assert set(workbook.sheetnames) == {
-        'לו"ז שבועי', "לפי תלמיד", "לא שובצו", "תצוגה להדפסה", "הודעות", "פרטי הרצה",
+        'לו"ז שבועי', "לפי תלמיד", "לא שובצו", "תצוגה להדפסה", "הודעות", "מדדי יום", "פרטי הרצה",
     }
 
 

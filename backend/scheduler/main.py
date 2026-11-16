@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, model_validator
 
 from scheduler import export
+from scheduler.day_metrics import DayMetrics, WeekMetrics, compute_week_metrics
 from scheduler.fairness_state import boost_for, save_fairness_state, update_after_export
 from scheduler.fifty_fifty import FiftyFiftyResult, schedule_metrics, solve_5050
 from scheduler.geo import GeoError
@@ -862,6 +863,23 @@ def _unscheduled_dict(item: Unscheduled) -> dict:
     return {"student_id": item.student_id, "reason": item.reason, "detail": item.detail}
 
 
+def _day_metrics_dict(day: DayMetrics) -> dict:
+    return {
+        "day": day.day, "first_start": day.first_start, "last_end": day.last_end,
+        "teaching_minutes": day.teaching_minutes, "idle_minutes": day.idle_minutes,
+        "solo_drive_minutes": day.solo_drive_minutes, "teaching_share": day.teaching_share,
+    }
+
+
+def _week_metrics_dict(metrics: WeekMetrics) -> dict:
+    return {
+        "days": [_day_metrics_dict(day) for day in metrics.days],
+        "total_teaching_minutes": metrics.total_teaching_minutes,
+        "total_idle_minutes": metrics.total_idle_minutes,
+        "total_solo_drive_minutes": metrics.total_solo_drive_minutes,
+    }
+
+
 @app.get("/api/review")
 def review() -> dict:
     """SPEC §2 step 6: the solved week. Also serves the latest checkpoint while a solve is
@@ -873,6 +891,7 @@ def review() -> dict:
     result = session.solve_result
     settings = Settings(working_hours=_effective_working_hours())
     places_by_id = {entry.place_id: entry for entry in session.places.values()}
+    travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
     return {
         **_solve_result_dict(),
         "partial": session.solve_status == "running",
@@ -883,6 +902,9 @@ def review() -> dict:
             for index, test in enumerate(session.driving_tests)
         ],
         "outdated": session.schedule_outdated,
+        "week_metrics": _week_metrics_dict(
+            compute_week_metrics(result.schedule, settings, travel_minutes),
+        ),
     }
 
 
