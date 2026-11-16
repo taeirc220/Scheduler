@@ -182,10 +182,27 @@ def _infer_chained(lessons_by_day: dict[int, list[Lesson]]) -> None:
                 )
 
 
+def _within_submitted_availability(row: ManualRow, student: Student) -> bool:
+    """Whether this manual lesson falls inside a window the student actually submitted (SPEC
+    item 5 of the instructor's walkthrough feedback): a late addition -- a student who added
+    availability after the week started -- makes the raw lesson-count comparison unfair, since
+    the system never had a chance to offer that slot either."""
+    pickup_place = _place_kind(row.pickup_text)
+    return any(
+        window.day == row.day and pickup_place in window.places
+        and window.start <= row.start and row.end <= window.end
+        for window in student.windows
+    )
+
+
 @dataclass
 class BuildResult:
     schedule: Schedule
     skipped: list[str]  # human-readable reasons a row was left out entirely
+    late_additions: list[str]  # human-readable notes on lessons outside submitted availability
+    # (student_id, day) keys of the late additions above -- H3 guarantees at most one lesson
+    # per student per day, so this pair alone identifies the Lesson in `schedule.lessons`.
+    late_addition_keys: set[tuple[str, int]]
 
 
 def build_manual_schedule(
@@ -193,6 +210,8 @@ def build_manual_schedule(
 ) -> BuildResult:
     lessons_by_day: dict[int, list[Lesson]] = {}
     skipped: list[str] = []
+    late_additions: list[str] = []
+    late_addition_keys: set[tuple[str, int]] = set()
     for manual_row in rows:
         student = students_by_name.get(manual_row.student_name.strip())
         if student is None:
@@ -217,6 +236,13 @@ def build_manual_schedule(
                 "not be resolved -- skipped, not counted on either side",
             )
             continue
+        if not _within_submitted_availability(manual_row, student):
+            late_additions.append(
+                f"row {manual_row.row} ({manual_row.student_name}): outside every window this "
+                "student submitted -- treated as a late addition, excluded from the lesson-"
+                "count comparison",
+            )
+            late_addition_keys.add((student.id, manual_row.day))
         lesson = Lesson(
             student_id=student.id, day=manual_row.day, start=manual_row.start,
             end=manual_row.end, lesson_type=lesson_type, pickup=pickup_loc, drop=drop_loc,
@@ -224,7 +250,10 @@ def build_manual_schedule(
         lessons_by_day.setdefault(manual_row.day, []).append(lesson)
     _infer_chained(lessons_by_day)
     all_lessons = tuple(lesson for lessons in lessons_by_day.values() for lesson in lessons)
-    return BuildResult(schedule=Schedule(all_lessons), skipped=skipped)
+    return BuildResult(
+        schedule=Schedule(all_lessons), skipped=skipped, late_additions=late_additions,
+        late_addition_keys=late_addition_keys,
+    )
 
 
 def _stats(schedule: Schedule, settings: Settings) -> ScheduleStats:
@@ -326,6 +355,16 @@ def main(argv: list[str] | None = None, *, provider=None, places=None) -> dict:
         for reason in built.skipped:
             print(f"  - {reason}")
         print()
+    if built.late_additions:
+        print(f"{len(built.late_additions)} late addition(s) (outside submitted availability):")
+        for note in built.late_additions:
+            print(f"  - {note}")
+        print(
+            "These are excluded from the lesson-count comparison below (the system never had "
+            "that availability to schedule against either) but still count toward the "
+            "compactness/idle/driving-alone/day-end picture -- they really happened.",
+        )
+        print()
 
     issues = validate(built.schedule, parsed, settings, travel_minutes=travel_minutes)
     _print_issues(issues, id_to_name)
@@ -337,7 +376,11 @@ def main(argv: list[str] | None = None, *, provider=None, places=None) -> dict:
         f"{len(system_result.unscheduled)} unscheduled",
     )
 
-    manual_stats = _stats(built.schedule, settings)
+    comparable_lessons = tuple(
+        lesson for lesson in built.schedule.lessons
+        if (lesson.student_id, lesson.day) not in built.late_addition_keys
+    )
+    manual_stats = _stats(Schedule(comparable_lessons), settings)
     system_stats = _stats(system_result.schedule, settings)
     _print_comparison(manual_stats, system_stats, id_to_name)
 
@@ -381,6 +424,7 @@ def main(argv: list[str] | None = None, *, provider=None, places=None) -> dict:
     return {
         "issues": issues, "manual_stats": manual_stats, "system_stats": system_stats,
         "hint_result": hint_result, "skipped": built.skipped,
+        "late_additions": built.late_additions,
     }
 
 

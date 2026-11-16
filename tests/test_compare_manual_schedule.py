@@ -132,3 +132,20 @@ def test_missing_column_in_manual_schedule_raises_a_clear_error(tmp_path):
 
     with pytest.raises(ValueError, match="missing column"):
         cms.read_manual_schedule(manual_path)
+
+
+def test_a_lesson_outside_submitted_availability_is_a_late_addition(tmp_path):
+    manual_path = tmp_path / "manual.xlsx"
+    # S001's only day-3 window starts at 08:00 -- 06:00-07:00 falls entirely outside it, so
+    # this is a late addition, not a rule violation to flag via validate().
+    _write_manual_schedule(manual_path, [
+        (_WEDNESDAY.isoformat(), "06:00", "07:00", "תלמיד 01", "שיעור וחצי", "בית", "בית"),
+    ])
+
+    result = cms.main(
+        ["--roster", str(FIXTURE), "--manual", str(manual_path), "--time-limit", "5"],
+        provider=_FakeProvider(), places={},
+    )
+
+    assert len(result["late_additions"]) == 1
+    assert result["manual_stats"].total_lessons == 0  # excluded from the count comparison
