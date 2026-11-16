@@ -1,10 +1,18 @@
 """Before/after measurement for the cost-aware objective (SPEC §6.2, added 2026-11-16).
 
 Runs the solver on one roster workbook under the legacy objective and three cost-aware
-profiles (mild/medium/strong), and reports, for each: lesson count, teaching minutes,
-zero-lesson students (with reasons), a histogram of students by lesson count, total minutes
-driving alone, total idle minutes, the sum of each used day's own end time across the week, and
-solve time per stage. Also prints one sample day side by side across all four runs.
+profiles (mild/medium/strong), and reports, for each: lesson count, teaching minutes, a
+histogram of students by lesson count (0/1/2/3+), zero-lesson students with reasons, total
+minutes driving alone, total idle minutes, each used day's own first start/last end, the
+cost-aware net score, status, and solve time per stage. Also:
+
+- A search-quality check (point 2 of the instructor's feedback): scores the legacy schedule
+  under each cost-aware profile's own formula and compares it with that profile's own result --
+  if legacy scores higher, the cost-aware search underperformed.
+- For each student dropped as NOT_WORTH_THE_COST in the medium profile: an estimate of what
+  their cheapest candidate would have cost (solo minutes, idle minutes, added day span) against
+  its value (student IDs only).
+- One sample day, side by side across all four runs.
 
 A one-off analysis tool (scripts/ convention), not part of the API. Needs GOOGLE_MAPS_API_KEY
 (or ORS_API_KEY + GEO_PROVIDER=ors) in .env, like the other scripts/ tools.
@@ -17,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,14 +34,21 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from scheduler.geo import GeoError  # noqa: E402
-from scheduler.models import DayHours, LessonType, Schedule, Settings  # noqa: E402
+from scheduler.models import DayHours, Lesson, LessonType, Settings  # noqa: E402
 from scheduler.parser import parse_workbook  # noqa: E402
 from scheduler.places import load_places  # noqa: E402
 from scheduler.providers import make_provider  # noqa: E402
 from scheduler.routing import build_location_for, build_travel_minutes  # noqa: E402
 from scheduler.rules import drive_minutes  # noqa: E402
 from scheduler.session import PLACES_FILE  # noqa: E402
-from scheduler.solver import build_candidates, solve  # noqa: E402
+from scheduler.solver import (  # noqa: E402
+    _OBJECTIVE_SCALE,
+    _build_result,
+    _solve_stage1,
+    _solve_stage2,
+    build_candidates,
+    cost_aware_score_from_lessons,
+)
 
 _DEFAULT_HOURS = {day: DayHours(7 * 60, 20 * 60) for day in range(5)}
 
@@ -61,50 +77,50 @@ PROFILES: dict[str, dict] = {
 @dataclass
 class Measurement:
     profile: str
+    settings: Settings
+    lessons: list[Lesson]
     total_lessons: int
     double_count: int
     standard_count: int
     teaching_minutes: int
     zero_lesson: list[tuple[str, str]]  # (student_id, reason)
-    students_by_lesson_count: Counter
+    students_by_lesson_count: dict[int, int]  # 0/1/2/3+ -> count
     solo_drive_minutes: float
     idle_minutes: float
-    day_end_sum: int
+    day_bounds: dict[int, tuple[int, int]]  # day -> (first_start, last_end)
+    net_score: int
     status: str
     tiers_completed: int
+    stage1_time: float
+    stage2_time: float
     deterministic_time_used: float
     largest_coefficient: int
-    sample_day_number: int
-    sample_day: list[str]
 
 
 def _largest_coefficient(settings: Settings) -> int:
     if settings.objective_mode != "cost_aware":
         return 0
-    from scheduler.solver import _OBJECTIVE_SCALE
     return round(_OBJECTIVE_SCALE * max(
         settings.solo_drive_cost_per_minute, settings.idle_cost_per_minute,
         settings.day_end_cost_per_minute,
     ))
 
 
-def _measure(
-    profile: str, schedule: Schedule, settings: Settings, travel_minutes, status: str,
-    tiers_completed: int, deterministic_time_used: float,
-    zero_lesson: list[tuple[str, str]], sample_day: int,
-) -> Measurement:
-    by_day: dict[int, list] = defaultdict(list)
-    for lesson in schedule.lessons:
+def _day_metrics(lessons: list[Lesson], settings: Settings, travel_minutes) -> tuple[
+    float, float, dict[int, tuple[int, int]],
+]:
+    by_day: dict[int, list[Lesson]] = defaultdict(list)
+    for lesson in lessons:
         by_day[lesson.day].append(lesson)
-    for lessons in by_day.values():
-        lessons.sort(key=lambda lesson: lesson.start)
+    for day_lessons in by_day.values():
+        day_lessons.sort(key=lambda lesson: lesson.start)
 
     solo_minutes = 0.0
     idle_minutes = 0.0
-    day_end_sum = 0
-    for lessons in by_day.values():
-        day_end_sum += lessons[-1].end
-        for previous, current in zip(lessons, lessons[1:], strict=False):
+    day_bounds: dict[int, tuple[int, int]] = {}
+    for day, day_lessons in by_day.items():
+        day_bounds[day] = (day_lessons[0].start, day_lessons[-1].end)
+        for previous, current in zip(day_lessons, day_lessons[1:], strict=False):
             if current.chained:
                 continue
             drive = drive_minutes(previous.drop, current.pickup, travel_minutes, settings)
@@ -112,35 +128,43 @@ def _measure(
                 continue
             solo_minutes += drive
             idle_minutes += max(0, current.start - previous.end - drive)
+    return solo_minutes, idle_minutes, day_bounds
 
+
+def _lesson_count_histogram(lessons: list[Lesson], all_student_ids: set[str]) -> dict[int, int]:
     counts: Counter = Counter()
-    for lesson in schedule.lessons:
+    for lesson in lessons:
         counts[lesson.student_id] += 1
-    students_by_lesson_count: Counter = Counter(counts.values())
+    histogram: Counter = Counter()
+    for student_id in all_student_ids:
+        n = counts.get(student_id, 0)
+        histogram[min(n, 3)] += 1
+    return dict(histogram)
 
-    double = [
-        lesson for lesson in schedule.lessons if lesson.lesson_type == LessonType.DOUBLE
-    ]
-    standard = [
-        lesson for lesson in schedule.lessons if lesson.lesson_type == LessonType.STANDARD
-    ]
-    teaching_minutes = sum(settings.minutes_for(lesson.lesson_type) for lesson in schedule.lessons)
 
-    sample = [
-        f"  {lesson.student_id}: {lesson.start}-{lesson.end} {lesson.lesson_type.value} "
-        f"{'chained' if lesson.chained else 'unchained'}"
-        for lesson in by_day.get(sample_day, [])
-    ]
-
+def _measure(
+    profile: str, settings: Settings, lessons: list[Lesson], travel_minutes, status: str,
+    tiers_completed: int, deterministic_time_used: float, stage1_time: float, stage2_time: float,
+    zero_lesson: list[tuple[str, str]], all_student_ids: set[str],
+    fairness_boost_by_student: dict[str, float] | None,
+) -> Measurement:
+    solo_minutes, idle_minutes, day_bounds = _day_metrics(lessons, settings, travel_minutes)
+    double = [lesson for lesson in lessons if lesson.lesson_type == LessonType.DOUBLE]
+    standard = [lesson for lesson in lessons if lesson.lesson_type == LessonType.STANDARD]
+    teaching_minutes = sum(settings.minutes_for(lesson.lesson_type) for lesson in lessons)
+    net_score = cost_aware_score_from_lessons(
+        tuple(lessons), settings, travel_minutes, fairness_boost_by_student,
+    )
     return Measurement(
-        profile=profile, total_lessons=len(schedule.lessons), double_count=len(double),
-        standard_count=len(standard), teaching_minutes=teaching_minutes, zero_lesson=zero_lesson,
-        students_by_lesson_count=students_by_lesson_count, solo_drive_minutes=solo_minutes,
-        idle_minutes=idle_minutes, day_end_sum=day_end_sum, status=status,
-        tiers_completed=tiers_completed,
+        profile=profile, settings=settings, lessons=lessons, total_lessons=len(lessons),
+        double_count=len(double), standard_count=len(standard), teaching_minutes=teaching_minutes,
+        zero_lesson=zero_lesson,
+        students_by_lesson_count=_lesson_count_histogram(lessons, all_student_ids),
+        solo_drive_minutes=solo_minutes, idle_minutes=idle_minutes, day_bounds=day_bounds,
+        net_score=net_score, status=status, tiers_completed=tiers_completed,
+        stage1_time=stage1_time, stage2_time=stage2_time,
         deterministic_time_used=deterministic_time_used,
-        largest_coefficient=_largest_coefficient(settings), sample_day_number=sample_day,
-        sample_day=sample,
+        largest_coefficient=_largest_coefficient(settings),
     )
 
 
@@ -148,20 +172,151 @@ def _print(measurement: Measurement) -> None:
     m = measurement
     zero_lesson_text = ", ".join(f"{sid}({reason})" for sid, reason in m.zero_lesson) or "none"
     counts_text = ", ".join(
-        f"{k} lesson(s): {v}" for k, v in sorted(m.students_by_lesson_count.items())
+        f"{'3+' if k == 3 else k} lesson(s): {v}"
+        for k, v in sorted(m.students_by_lesson_count.items())
+    )
+    day_bounds_text = ", ".join(
+        f"day {day}: {start}-{end}" for day, (start, end) in sorted(m.day_bounds.items())
     )
     print(f"\n=== {m.profile} ===")
-    print(f"status={m.status} tiers_completed={m.tiers_completed} "
-          f"det_time={m.deterministic_time_used:.1f}s largest_coef={m.largest_coefficient}")
+    print(f"status={m.status} tiers_completed={m.tiers_completed} net_score={m.net_score} "
+          f"largest_coef={m.largest_coefficient}")
+    print(f"stage1_time={m.stage1_time:.1f}s stage2_time={m.stage2_time:.1f}s "
+          f"det_time={m.deterministic_time_used:.1f}s")
     print(f"lessons={m.total_lessons} (DOUBLE={m.double_count}, STANDARD={m.standard_count}) "
           f"teaching_minutes={m.teaching_minutes}")
-    print(f"solo_drive_minutes={m.solo_drive_minutes:.0f} idle_minutes={m.idle_minutes:.0f} "
-          f"day_end_sum={m.day_end_sum}")
+    print(f"solo_drive_minutes={m.solo_drive_minutes:.0f} idle_minutes={m.idle_minutes:.0f}")
+    print(f"day first-start/last-end: {day_bounds_text}")
     print(f"zero_lesson_students={len(m.zero_lesson)}: {zero_lesson_text}")
     print(f"students_by_lesson_count: {counts_text}")
-    print(f"sample day {m.sample_day_number}:")
-    for line in m.sample_day:
-        print(line)
+
+
+def _print_search_quality_check(measurements: dict[str, Measurement], travel_minutes) -> None:
+    legacy = measurements["legacy"]
+    print("\n=== Search-quality check (point 2) ===")
+    for profile, m in measurements.items():
+        if profile == "legacy":
+            continue
+        legacy_score_here = cost_aware_score_from_lessons(
+            tuple(legacy.lessons), m.settings, travel_minutes, None,
+        )
+        verdict = "OK (cost-aware >= legacy)" if m.net_score >= legacy_score_here else \
+            "FAILING (legacy scores higher -- search underperformed)"
+        print(
+            f"{profile}: own net_score={m.net_score}, legacy schedule scored under {profile}'s "
+            f"formula={legacy_score_here} -> {verdict}",
+        )
+
+
+def _print_not_worth_the_cost_breakdown(
+    measurements: dict[str, Measurement], parsed, settings_template: Settings, travel_minutes,
+    location_for,
+) -> None:
+    medium = measurements.get("medium")
+    if medium is None:
+        return
+    dropped_ids = [sid for sid, reason in medium.zero_lesson if reason == "NOT_WORTH_THE_COST"]
+    print("\n=== NOT_WORTH_THE_COST breakdown, medium profile (point 5) ===")
+    if not dropped_ids:
+        print("none")
+        return
+    settings = medium.settings
+    by_day: dict[int, list[Lesson]] = defaultdict(list)
+    for lesson in medium.lessons:
+        by_day[lesson.day].append(lesson)
+    for day_lessons in by_day.values():
+        day_lessons.sort(key=lambda lesson: lesson.start)
+
+    candidates = build_candidates(
+        parsed, settings_template, location_for, lesson_types=(LessonType.STANDARD,),
+    )
+    by_student_candidates: dict[str, list] = defaultdict(list)
+    for candidate in candidates:
+        by_student_candidates[candidate.student_id].append(candidate)
+
+    for student_id in dropped_ids:
+        best = None  # (net_benefit, solo, idle, span_added, value)
+        for candidate in by_student_candidates.get(student_id, ()):
+            day_lessons = by_day.get(candidate.day, [])
+            value = candidate.duration
+            if not day_lessons:
+                solo, idle, span_added = 0.0, 0.0, candidate.duration
+            else:
+                last = day_lessons[-1]
+                drive = drive_minutes(last.drop, candidate.pickup, travel_minutes, settings)
+                solo = drive or 0.0
+                idle = 0.0  # best case: appended immediately after the required drive
+                span_added = candidate.duration + solo
+            cost = (
+                settings.solo_drive_cost_per_minute * solo
+                + settings.idle_cost_per_minute * idle
+                + settings.day_end_cost_per_minute * span_added
+            )
+            net = value - cost
+            if best is None or net > best[0]:
+                best = (net, solo, idle, span_added, value)
+        if best is None:
+            print(f"{student_id}: no STANDARD candidate at all")
+            continue
+        _net, solo, idle, span_added, value = best
+        print(
+            f"{student_id}: best-case estimate -- value={value:.0f}min, "
+            f"solo={solo:.0f}min, idle={idle:.0f}min, added_span={span_added:.0f}min "
+            f"(net={_net:.0f})",
+        )
+
+
+def _print_sample_day(measurements: dict[str, Measurement], sample_day: int) -> None:
+    print(f"\n=== Sample day {sample_day}, side by side (point 6) ===")
+    for profile, m in measurements.items():
+        print(f"\n-- {profile} --")
+        day_lessons = sorted(
+            (lesson for lesson in m.lessons if lesson.day == sample_day),
+            key=lambda lesson: lesson.start,
+        )
+        if not day_lessons:
+            print("  (no lessons this day)")
+            continue
+        previous = None
+        for lesson in day_lessons:
+            gap = f", gap={lesson.start - previous.end}min" if previous else ""
+            print(
+                f"  {lesson.student_id}: {lesson.start}-{lesson.end} {lesson.lesson_type.value} "
+                f"{lesson.pickup.place.value}->{lesson.drop.place.value} "
+                f"{'chained' if lesson.chained else 'unchained'}{gap}",
+            )
+            previous = lesson
+
+
+def _run_one(
+    profile: str, parsed, settings: Settings, travel_minutes, location_for,
+    all_student_ids: set[str],
+) -> Measurement:
+    t0 = time.monotonic()
+    stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = _solve_stage1(
+        parsed, settings, travel_minutes, location_for, (),
+    )
+    t1 = time.monotonic()
+    students_by_id = {student.id: student for student in parsed.students}
+    lessons, stage2_nonreproducible = _solve_stage2(
+        winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
+        students_by_id, None,
+    )
+    t2 = time.monotonic()
+    lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
+    result = _build_result(
+        lessons, parsed, settings, location_for, stage1_nodes,
+        stage1_result.tiers_completed, stage1_result.deterministic_time_used,
+        stage1_result.possibly_nonreproducible or stage2_nonreproducible or used_greedy_floor,
+        status="OPTIMAL" if stage1_result.all_optimal and not used_greedy_floor else "FEASIBLE",
+        objective_gap=stage1_result.worst_gap,
+    )
+    zero_lesson = [(u.student_id, u.reason) for u in result.unscheduled]
+    return _measure(
+        profile, settings, list(result.schedule.lessons), travel_minutes, result.status,
+        result.tiers_completed, stage1_result.deterministic_time_used, t1 - t0, t2 - t1,
+        zero_lesson, all_student_ids, None,
+    )
 
 
 def main(argv: list[str] | None = None, *, provider=None, places=None) -> dict[str, Measurement]:
@@ -183,23 +338,27 @@ def main(argv: list[str] | None = None, *, provider=None, places=None) -> dict[s
     if places is None:
         places = load_places(PLACES_FILE)
     week = build_location_for(provider, parsed.students, places)
-    candidates = build_candidates(parsed, Settings(working_hours=_DEFAULT_HOURS), week.location_for)
+    base_settings = Settings(working_hours=_DEFAULT_HOURS)
+    candidates = build_candidates(parsed, base_settings, week.location_for)
     travel_minutes = build_travel_minutes(provider, week, candidates)
+    all_student_ids = {student.id for student in parsed.students}
 
     results: dict[str, Measurement] = {}
     for profile, overrides in PROFILES.items():
         settings = Settings(
             working_hours=_DEFAULT_HOURS, solver_time_limit_seconds=args.time_limit, **overrides,
         )
-        result = solve(parsed, settings, travel_minutes, week.location_for)
-        zero_lesson = [(u.student_id, u.reason) for u in result.unscheduled]
-        measurement = _measure(
-            profile, result.schedule, settings, travel_minutes, result.status,
-            result.tiers_completed, result.deterministic_time_used, zero_lesson,
-            args.sample_day,
+        measurement = _run_one(
+            profile, parsed, settings, travel_minutes, week.location_for, all_student_ids,
         )
         results[profile] = measurement
         _print(measurement)
+
+    _print_search_quality_check(results, travel_minutes)
+    _print_not_worth_the_cost_breakdown(
+        results, parsed, base_settings, travel_minutes, week.location_for,
+    )
+    _print_sample_day(results, args.sample_day)
 
     return results
 
