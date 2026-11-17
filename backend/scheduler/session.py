@@ -109,6 +109,16 @@ class Session:
     solve_5050_error: str | None = None
     solve_5050_thread: threading.Thread | None = None
     solve_5050_started_at: float | None = None
+    # "ימים קומפקטיים" comparison (SPEC §6.2, added 2026-11-17): the cost-aware alternative to
+    # the current default schedule, same independent-comparison pattern as 50/50 above -- each
+    # compared against whatever `solve_result` was at *its own* start, never against each
+    # other, and never replacing `solve_result` until the instructor picks it
+    # (main.py's choose_compact_days).
+    solve_compact_status: str = "idle"  # idle | running | done | error
+    solve_compact_outcome: SolveResult | None = None
+    solve_compact_error: str | None = None
+    solve_compact_thread: threading.Thread | None = None
+    solve_compact_started_at: float | None = None
     # Visual design pass, 2026-11-13: True once a change that could affect the schedule
     # (requests, driving tests, working hours, an address fix) happens *after* the current
     # solve_result exists -- so Review never keeps showing a schedule that no longer reflects
@@ -170,6 +180,11 @@ class Session:
         self.solve_5050_error = None
         self.solve_5050_thread = None
         self.solve_5050_started_at = None
+        self.solve_compact_status = "idle"
+        self.solve_compact_outcome = None
+        self.solve_compact_error = None
+        self.solve_compact_thread = None
+        self.solve_compact_started_at = None
         self.schedule_outdated = False
         self.week_routing = None
         self.home_resolutions = {}

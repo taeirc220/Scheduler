@@ -2190,6 +2190,164 @@ def test_a_new_upload_resets_5050_state(monkeypatch):
     assert client.get("/api/review/5050-status").json()["status"] == "idle"
 
 
+# --- "ימים קומפקטיים" comparison (SPEC §6.2, added 2026-11-17) -----------------------------
+
+
+def _wait_for_compact_days(timeout=30):
+    deadline = time.monotonic() + timeout
+    status = client.get("/api/review/compact-days-status").json()
+    while status["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        status = client.get("/api/review/compact-days-status").json()
+    return status
+
+
+def test_try_compact_days_without_upload_reports_no_upload():
+    session.reset()
+    assert client.post("/api/review/try-compact-days").json() == {"error": "NO_UPLOAD"}
+
+
+def test_try_compact_days_without_a_solve_result_reports_no_solve_result():
+    _set_minimal_ready_session()
+    session.solve_result = None
+    assert client.post("/api/review/try-compact-days").json() == {"error": "NO_SOLVE_RESULT"}
+
+
+def test_compact_days_status_is_idle_by_default():
+    _set_minimal_ready_session()
+    assert client.get("/api/review/compact-days-status").json()["status"] == "idle"
+
+
+def test_try_compact_days_runs_and_returns_a_comparison(monkeypatch):
+    _solve_two_students(monkeypatch)
+
+    response = client.post("/api/review/try-compact-days")
+    assert response.json()["status"] in ("running", "done")
+    status = _wait_for_compact_days()
+
+    assert status["status"] == "done"
+    comparison = status["comparison"]
+    assert comparison["max_lessons"]["total_lessons"] >= 0
+    assert "zero_lesson_student_ids" in comparison["compact_days"]
+    assert "teaching_share" in comparison["compact_days"]
+    assert "solo_drive_minutes" in comparison["compact_days"]
+    assert "idle_minutes" in comparison["compact_days"]
+
+
+def test_try_compact_days_rejects_a_concurrent_run(monkeypatch):
+    _solve_two_students(monkeypatch)
+    session.solve_compact_status = "running"
+    response = client.post("/api/review/try-compact-days")
+    assert response.json()["error"] == "SOLVE_COMPACT_ALREADY_RUNNING"
+
+
+def test_choose_compact_days_without_a_result_is_400():
+    _set_minimal_ready_session()
+    response = client.post("/api/review/choose-compact-days")
+    assert response.status_code == 400
+    assert response.json()["detail"] == "NO_COMPACT_RESULT"
+
+
+def test_choose_compact_days_adopts_the_schedule_and_clears_the_attempt(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/review/try-compact-days")
+    _wait_for_compact_days()
+    original_lessons = client.get("/api/review").json()["lessons"]
+
+    response = client.post("/api/review/choose-compact-days")
+
+    assert response.status_code == 200
+    assert session.solve_compact_outcome is None
+    assert session.solve_compact_status == "idle"
+    # The adopted schedule is session.solve_result now -- review() reflects it directly, and
+    # the per-day metrics/export both read from the same session.solve_result (SPEC §6.2).
+    assert client.get("/api/review").json()["lessons"] == response.json()["lessons"]
+    assert original_lessons is not None  # sanity: there was something to compare against
+
+
+def test_a_new_upload_resets_compact_days_state(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/review/try-compact-days")
+    _wait_for_compact_days()
+
+    _upload_fixture()
+
+    assert client.get("/api/review/compact-days-status").json()["status"] == "idle"
+
+
+def test_choosing_compact_days_clears_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/review/try-compact-days")
+    _wait_for_compact_days()
+    session.schedule_outdated = True  # simulate a change made while the attempt was running
+
+    client.post("/api/review/choose-compact-days")
+
+    assert client.get("/api/review").json()["outdated"] is False
+
+
+def test_compact_days_respects_disabled_windows(monkeypatch):
+    # SPEC §6.2 condition 2: _effective_parsed()'s disabled-window removal must apply here too
+    # -- a student whose only window is disabled must stay unscheduled, not get a lesson from
+    # a window the instructor turned off.
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    client.post("/api/requests/S1/windows/0/toggle", json={"enabled": False})
+    client.post("/api/solve")
+    _wait_for_solve()
+
+    client.post("/api/review/try-compact-days")
+    _wait_for_compact_days()
+    client.post("/api/review/choose-compact-days")
+
+    lessons = client.get("/api/review").json()["lessons"]
+    assert all(lesson["student_id"] != "S1" for lesson in lessons)
+
+
+def test_compact_days_respects_lesson_type_mode(monkeypatch, tmp_path):
+    # SPEC §6.2 condition 2: _effective_parsed()'s lesson_type_mode overlay must apply here too.
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    client.post("/api/requests/S1/lesson-type", json={"mode": "STANDARD_ONLY"})
+    try:
+        client.post("/api/solve")
+        _wait_for_solve()
+
+        client.post("/api/review/try-compact-days")
+        _wait_for_compact_days()
+        client.post("/api/review/choose-compact-days")
+
+        lessons = client.get("/api/review").json()["lessons"]
+        s1_lessons = [lesson for lesson in lessons if lesson["student_id"] == "S1"]
+        assert all(lesson["lesson_type"] == "STANDARD" for lesson in s1_lessons)
+    finally:
+        # session.lesson_type_modes survives session.reset() by design (remembered across
+        # weeks) -- clear this test's own override so it can't leak into a later test.
+        client.post("/api/requests/S1/lesson-type", json={"mode": "AUTO"})
+
+
+def test_try_compact_days_respects_a_locked_lesson(monkeypatch):
+    # SPEC §6.2 condition 2: the comparison uses the same production inputs any other solve
+    # does -- a lesson the instructor already locked must still be locked in the result.
+    _solve_two_students(monkeypatch)
+    client.post("/api/review/lessons/0/lock", json={"locked": True})
+    locked_lesson = client.get("/api/review").json()["lessons"][0]
+
+    client.post("/api/review/try-compact-days")
+    _wait_for_compact_days()
+    client.post("/api/review/choose-compact-days")
+
+    lessons = client.get("/api/review").json()["lessons"]
+    matching = [
+        lesson for lesson in lessons if lesson["student_id"] == locked_lesson["student_id"]
+    ]
+    assert matching and matching[0]["locked"] is True
+    assert matching[0]["start"] == locked_lesson["start"]
+
+
 # --- Schedule outdated (visual design pass, 2026-11-13) --------------------------------------
 
 
@@ -2211,10 +2369,14 @@ def test_toggling_a_window_after_a_solve_marks_the_schedule_outdated(monkeypatch
     assert client.get("/api/review").json()["outdated"] is True
 
 
-def test_changing_lesson_type_mode_after_a_solve_marks_the_schedule_outdated(monkeypatch):
+def test_changing_lesson_type_mode_after_a_solve_marks_the_schedule_outdated(
+    monkeypatch, tmp_path,
+):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
     _solve_two_students(monkeypatch)
     client.post("/api/requests/S1/lesson-type", json={"mode": "DOUBLE_ONLY"})
     assert client.get("/api/review").json()["outdated"] is True
+    client.post("/api/requests/S1/lesson-type", json={"mode": "AUTO"})  # don't leak into later tests
 
 
 def test_changing_day_hours_after_a_solve_marks_the_schedule_outdated(monkeypatch):
