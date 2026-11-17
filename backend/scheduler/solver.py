@@ -59,12 +59,14 @@ _OBJECTIVE_SCALE = 100
 # idle); this one wasn't named, so it stays a minor tie-breaker-ish cost, not a new setting.
 _CHAIN_OVERAGE_COST_PER_MINUTE = 0.1
 
-# Internal experiment switch (SPEC §6.2, 2026-11-16), not a Settings field -- whether
-# cost_aware's stage 1 tries all three variants (unhinted/greedy-hinted/legacy-hinted) or only
-# the legacy-hinted one, skipping the other two (and the greedy baseline itself) entirely to
-# save time. Only ever flipped by a measurement script to validate the two give the same result
-# before this becomes the real default.
-_LEGACY_HINTED_ONLY = False
+# The cost-aware pass's own wall-clock safety net (SPEC §6.2, re-tuned 2026-11-17): tighter than
+# the generic 10x deterministic-time multiplier (`_WALL_CLOCK_SAFETY_MULTIPLIER`), so this one
+# pass can't itself run away, independent of how long the mandatory legacy solve before it took.
+# The pass always runs -- an earlier design skipped it once legacy alone had used too much of a
+# shared ceiling, which meant legacy's own ordinary wall-clock variance could silently skip the
+# cost-aware pass entirely on the real roster (measured: legacy took ~304s there, just under the
+# 300s ceiling then in use, leaving nothing for the pass that was supposed to always run).
+_COST_AWARE_PASS_WALL_CLOCK_CAP_SECONDS = 180.0
 
 
 def _scaled(value: float) -> int:
@@ -88,12 +90,12 @@ def cost_aware_score_from_lessons(
     """The cost-aware net-value score (SPEC §6.2) for an already-finalized `Lesson` tuple --
     each lesson's own duration (end - start) is its value, so this works for a STANDARD-only
     stage-1 schedule just as well as a full, possibly-DOUBLE-upgraded one. Used for: the
-    legacy-schedule hard floor (`_solve_stage1`'s best-of-three), and any script scoring an
-    arbitrary schedule under a given profile (e.g. a search-quality check comparing two
-    objective modes' results against the same formula). Not underscored, unlike this module's
-    other internals: scripts/ tools are meant to import this directly. Chain-leg overage is
-    approximated as 0, same as `_cost_aware_score` -- the lowest-weighted cost term, and not
-    worth a second full leg-time recomputation outside the model that actually optimises it."""
+    legacy-schedule hard floor cost_aware's single stage-1 pass warm-starts from (`solve()`),
+    and any script scoring an arbitrary schedule under a given profile (e.g. a search-quality
+    check comparing two objective modes' results against the same formula). Not underscored,
+    unlike this module's other internals: scripts/ tools are meant to import this directly.
+    Chain-leg overage is approximated as 0 here -- the lowest-weighted cost term, and not worth
+    a second full leg-time recomputation outside the model that actually optimises it."""
     boost_by_student = fairness_boost_by_student or {}
     by_day: dict[int, list[Lesson]] = defaultdict(list)
     real_lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
@@ -249,11 +251,57 @@ def _classify_option(
     )
 
 
+def _best_candidate_net_value(
+    student_id: str, stage1_nodes: list["_Node"], lessons: list[Lesson], settings: Settings,
+    travel_minutes: TravelMinutes, fairness_boost_by_student: dict[str, float] | None,
+) -> float:
+    """The highest net value (SPEC §6.2's formula: value minus solo-drive/idle/day-span cost)
+    among this zero-lesson student's own STANDARD candidates, each costed as if appended right
+    after the last already-scheduled lesson on its day (SPEC §7's NOT_WORTH_THE_COST vs
+    NO_FREE_SLOT split, 2026-11-17) -- the best realistic case for that student, not a full
+    re-optimisation of the day. `value` is the candidate's own duration, uninflated by fairness
+    decay/boost: as this student's first lesson (k=1), decay never applies, and the boost term
+    only ever scales value up, so omitting it is the conservative (harder-to-call-positive)
+    direction."""
+    by_day: dict[int, list[Lesson]] = defaultdict(list)
+    for lesson in lessons:
+        by_day[lesson.day].append(lesson)
+    for day_lessons in by_day.values():
+        day_lessons.sort(key=lambda lesson: lesson.start)
+
+    best_net = float("-inf")
+    for node in stage1_nodes:
+        if node.candidate.student_id != student_id:
+            continue
+        candidate = node.candidate
+        day_lessons = by_day.get(candidate.day, [])
+        value = candidate.duration
+        if not day_lessons:
+            solo, idle, span_added = 0.0, 0.0, float(candidate.duration)
+        else:
+            last = day_lessons[-1]
+            drive = drive_minutes(last.drop, candidate.pickup, travel_minutes, settings)
+            solo = drive or 0.0
+            idle = 0.0  # best case: appended immediately after the required drive
+            span_added = candidate.duration + solo
+        cost = (
+            settings.solo_drive_cost_per_minute * solo
+            + settings.idle_cost_per_minute * idle
+            + settings.day_end_cost_per_minute * span_added
+        )
+        best_net = max(best_net, value - cost)
+    return best_net
+
+
 def _unscheduled_reason_for_student(
     student: Student,
     settings: Settings,
     location_for: LocationFor,
     has_model_candidate: bool,
+    stage1_nodes: list["_Node"] | None = None,
+    lessons: list[Lesson] | None = None,
+    travel_minutes: TravelMinutes | None = None,
+    fairness_boost_by_student: dict[str, float] | None = None,
 ) -> tuple[str, str]:
     """The most specific SPEC §7 (reason, detail) for a student with zero scheduled lessons,
     checked in the documented order, across both lesson types (the solver picks the type now,
@@ -261,10 +309,17 @@ def _unscheduled_reason_for_student(
     non-empty for `PLACE_UNRESOLVED` (which place kind -- "mall" or "school")."""
     if has_model_candidate:
         if settings.objective_mode == "cost_aware":
-            # SPEC §6.2: under the cost-aware objective, every legal candidate's fate is a
-            # value-vs-cost decision, not a fairness-congestion one -- a candidate that existed
-            # but lost was never "crowded out" the way NO_FREE_SLOT implies, it just wasn't
-            # worth its driving/waiting/lateness cost.
+            # SPEC §6.2, split 2026-11-17: NOT_WORTH_THE_COST only when even this student's own
+            # best candidate's net value is non-positive -- a genuine value-vs-cost call. If the
+            # best candidate's net value is positive but it still couldn't fit alongside the
+            # others, that's capacity congestion, not a cost decision, so it gets legacy's own
+            # NO_FREE_SLOT instead (plain Hebrew, no cost framing).
+            net_value = _best_candidate_net_value(
+                student.id, stage1_nodes or [], lessons or [], settings, travel_minutes,
+                fairness_boost_by_student,
+            )
+            if net_value > 0:
+                return "NO_FREE_SLOT", ""
             return "NOT_WORTH_THE_COST", ""
         return "NO_FREE_SLOT", ""  # a schedulable candidate existed; it lost to higher-value ones
 
@@ -898,16 +953,24 @@ _WALL_CLOCK_SAFETY_MULTIPLIER = 10.0  # layer 2 of SPEC §11's time budget: a se
                                       # than its deterministic budget suggests.
 
 
-def _configure_determinism(solver: cp_model.CpSolver, max_deterministic_time: float) -> None:
+def _configure_determinism(
+    solver: cp_model.CpSolver, max_deterministic_time: float, wall_clock_cap: float | None = None,
+) -> None:
     """Fixed seed and a single worker, plus a deterministic time limit (SPEC §11): CP-SAT's
     `max_deterministic_time` counts internal work, not wall-clock seconds, so a time-limited
     solve gives the same result on any machine -- `max_time_in_seconds` would not. A wall-clock
     cap is set too, as a safety net only (see `_WALL_CLOCK_SAFETY_MULTIPLIER`): CP-SAT stops at
-    whichever of the two limits is hit first."""
+    whichever of the two limits is hit first. `wall_clock_cap`, if given, additionally lowers
+    that wall-clock limit below the multiplier's own result -- the deterministic budget itself
+    is untouched, so this only ever makes the wall-clock safety net tighter, never the real
+    (reproducible) search shorter."""
     solver.parameters.random_seed = 0
     solver.parameters.num_search_workers = 1
     solver.parameters.max_deterministic_time = max_deterministic_time
-    solver.parameters.max_time_in_seconds = max_deterministic_time * _WALL_CLOCK_SAFETY_MULTIPLIER
+    wall_time = max_deterministic_time * _WALL_CLOCK_SAFETY_MULTIPLIER
+    if wall_clock_cap is not None:
+        wall_time = min(wall_time, wall_clock_cap)
+    solver.parameters.max_time_in_seconds = wall_time
 
 
 def _tier_gap(solver: cp_model.CpSolver, status) -> float:
@@ -918,7 +981,9 @@ def _tier_gap(solver: cp_model.CpSolver, status) -> float:
     return abs(objective - bound) / max(1.0, abs(objective))
 
 
-def _hit_wall_clock_cap(solver: cp_model.CpSolver, allocated_deterministic: float) -> bool:
+def _hit_wall_clock_cap(
+    solver: cp_model.CpSolver, allocated_deterministic: float, wall_clock_cap: float | None = None,
+) -> bool:
     """True if this tier's wall-clock safety net, not its deterministic budget, was what
     actually stopped it (SPEC §11) -- a sign the result may not reproduce on a re-run."""
     try:
@@ -927,6 +992,8 @@ def _hit_wall_clock_cap(solver: cp_model.CpSolver, allocated_deterministic: floa
     except RuntimeError:
         return False  # no response to read from (e.g. Solve() itself was never really called)
     wall_cap = allocated_deterministic * _WALL_CLOCK_SAFETY_MULTIPLIER
+    if wall_clock_cap is not None:
+        wall_cap = min(wall_cap, wall_clock_cap)
     return wall_time >= wall_cap * 0.99 and deterministic_time < allocated_deterministic * 0.99
 
 
@@ -946,6 +1013,7 @@ def _run_tiers(
     tiers: tuple[tuple[cp_model.LinearExpr, bool, float | None], ...],
     total_budget: float,
     on_tier_done: Callable[[cp_model.CpSolver, int], None] | None = None,
+    wall_clock_cap: float | None = None,
 ) -> _TierRunResult:
     """Lexicographic tier staging shared by stage 1 and stage 2: solve a tier, pin it to be at
     least as good as what it achieved, hint the next tier with this tier's *complete* solution
@@ -974,13 +1042,13 @@ def _run_tiers(
             remaining = min(remaining, cap)
 
         solver = cp_model.CpSolver()
-        _configure_determinism(solver, remaining)
+        _configure_determinism(solver, remaining, wall_clock_cap=wall_clock_cap)
         if minimize:
             model.Minimize(objective)
         else:
             model.Maximize(objective)
         status = solver.Solve(model)
-        if _hit_wall_clock_cap(solver, remaining):
+        if _hit_wall_clock_cap(solver, remaining, wall_clock_cap=wall_clock_cap):
             possibly_nonreproducible = True
 
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -1055,57 +1123,6 @@ def _extract_schedule(
     return winning, chain_resolved
 
 
-def _cost_aware_score(
-    variant: "_Stage1FairnessResult", settings: Settings, travel_minutes: TravelMinutes,
-    fairness_boost_by_student: dict[str, float] | None,
-) -> tuple[int, int]:
-    """The cost-aware mode's equivalent of `score()` below: the same net-value formula
-    `_build_stage1_model` maximises (SPEC §6.2), recomputed in Python from a variant's own
-    winning/chain_resolved -- needed because greedy's own schedule (the "used_greedy_floor"
-    case) has no CP-SAT solver object to read a value off. Chain-leg overage is approximated
-    as 0 here (it's the lowest-weighted cost and this choice is only between two variants, not
-    the real optimisation, which does compute it exactly inside the model)."""
-    boost_by_student = fairness_boost_by_student or {}
-    by_day: dict[int, list[tuple[int, Candidate, int]]] = defaultdict(list)
-    for idx, cand, start in variant.winning:
-        by_day[cand.day].append((idx, cand, start))
-    for items in by_day.values():
-        items.sort(key=lambda item: item[2])
-
-    solo_minutes = 0.0
-    idle_minutes = 0.0
-    span_minutes = 0
-    for items in by_day.values():
-        span_minutes += items[-1][2] + items[-1][1].duration - items[0][2]
-        for pos, (idx, cand, start) in enumerate(items):
-            if pos == 0:
-                continue
-            prev_idx, prev_cand, prev_start = items[pos - 1]
-            if variant.chain_resolved.get((prev_idx, idx), False):
-                continue
-            drive = drive_minutes(prev_cand.drop, cand.pickup, travel_minutes, settings)
-            if drive is None:
-                continue
-            solo_minutes += drive
-            idle_minutes += max(0, start - (prev_start + prev_cand.duration) - drive)
-
-    rank_seen: dict[str, int] = defaultdict(int)
-    value = 0
-    for _idx, cand, _start in sorted(
-        variant.winning, key=lambda item: (item[1].student_id, item[1].day),
-    ):
-        rank_seen[cand.student_id] += 1
-        boost = min(boost_by_student.get(cand.student_id, 0.0), settings.fairness_boost_max)
-        value += _fairness_weight(settings, rank_seen[cand.student_id], boost)
-
-    cost = (
-        _scaled(settings.solo_drive_cost_per_minute) * solo_minutes
-        + _scaled(settings.idle_cost_per_minute) * idle_minutes
-        + _scaled(settings.day_end_cost_per_minute) * span_minutes
-    )
-    return (round(value - cost), len(variant.winning))
-
-
 def _solve_stage1(
     parsed: ParseResult,
     settings: Settings,
@@ -1114,6 +1131,9 @@ def _solve_stage1(
     locked_lessons: tuple[Lesson, ...],
     on_tier_done: Callable[[cp_model.CpSolver, list[_Node], int], None] | None = None,
     fairness_boost_by_student: dict[str, float] | None = None,
+    single_variant_hint: tuple[Lesson, ...] | None = None,
+    single_variant_floor: int | None = None,
+    single_variant_wall_clock_cap: float | None = None,
 ) -> tuple[
     _TierRunResult, list[tuple[int, Candidate, int]], dict[tuple[int, int], object], list[_Node],
     bool,
@@ -1135,14 +1155,20 @@ def _solve_stage1(
     # back at module level would be circular -- deferred here instead.
     from scheduler.greedy import greedy_solve
 
-    skip_greedy_variants = _LEGACY_HINTED_ONLY and settings.objective_mode == "cost_aware"
+    # `single_variant_hint` (SPEC §6.2, re-simplified 2026-11-16): warm-start a single
+    # fairness-tier run from the given schedule instead of the unhinted/greedy-hinted pair
+    # below -- used by `solve()`'s one cost-aware pass (hinted by the one legacy solve it
+    # already did, with `single_variant_floor` as that solve's own hard floor) and by the
+    # repair pass's short re-solves (no floor there -- it already checks its own before/after
+    # score).
+    fast_single_variant = single_variant_hint is not None
 
     _t0 = time.monotonic()
     standard_candidates = build_candidates(
         parsed, settings, location_for, lesson_types=(LessonType.STANDARD,),
     )
     _t1 = time.monotonic()
-    greedy_result = None if skip_greedy_variants else greedy_solve(
+    greedy_result = None if fast_single_variant else greedy_solve(
         parsed, settings, travel_minutes, location_for, locked_lessons,
     )
     _t2 = time.monotonic()
@@ -1162,7 +1188,10 @@ def _solve_stage1(
             )
 
         fairness_budget = settings.solver_time_limit_seconds * _FAIRNESS_VARIANT_BUDGET_SHARE
-        result = _run_tiers(model, ((tier_fairness, False, None),), fairness_budget)
+        result = _run_tiers(
+            model, ((tier_fairness, False, None),), fairness_budget,
+            wall_clock_cap=single_variant_wall_clock_cap if fast_single_variant else None,
+        )
 
         winning: list[tuple[int, Candidate, int]] = []
         chain_resolved: dict[tuple[int, int], bool] = {}
@@ -1191,7 +1220,7 @@ def _solve_stage1(
 
     unhinted: _Stage1FairnessResult | None = None
     hinted: _Stage1FairnessResult | None = None
-    if not skip_greedy_variants:
+    if not fast_single_variant:
         _t3 = time.monotonic()
         unhinted = run_fairness_tier(())
         _t4 = time.monotonic()
@@ -1200,38 +1229,6 @@ def _solve_stage1(
         logging.info(
             "stage 1 fairness tier: %.1fs unhinted (%d tiers), %.1fs hinted (%d tiers)",
             _t4 - _t3, unhinted.result.tiers_completed, _t5 - _t4, hinted.result.tiers_completed,
-        )
-
-    # Best-of-three (SPEC §6.2, 2026-11-16's search-quality fix): cost_aware also tries a
-    # legacy-hinted variant, with a hard floor that its own score (under cost_aware's formula)
-    # can never fall below legacy's own stage-1 schedule's score -- so the cost-aware result is
-    # never worse than legacy under its own formula, the same guarantee the greedy floor above
-    # already gives against greedy. The legacy sub-solve recurses into this same function with
-    # objective_mode="legacy" (which never recurses again, since that branch doesn't take this
-    # path) -- reusing legacy's own tested best-of-two rather than duplicating it.
-    legacy_hinted: _Stage1FairnessResult | None = None
-    legacy_sub_solve_time = 0.0
-    if settings.objective_mode == "cost_aware":
-        _t5a = time.monotonic()
-        legacy_settings = dataclass_replace(settings, objective_mode="legacy")
-        legacy_result, legacy_winning, legacy_chain_resolved, legacy_nodes, _ = _solve_stage1(
-            parsed, legacy_settings, travel_minutes, location_for, locked_lessons,
-        )
-        legacy_lessons = tuple(
-            _lessons_from_stage1(legacy_winning, legacy_chain_resolved, set()),
-        )
-        _t5b = time.monotonic()
-        legacy_sub_solve_time = _t5b - _t5a
-        cost_floor_value = cost_aware_score_from_lessons(
-            legacy_lessons, settings, travel_minutes, fairness_boost_by_student,
-        )
-        legacy_hinted = run_fairness_tier(legacy_lessons, cost_floor_value=cost_floor_value)
-        _t5c = time.monotonic()
-        logging.info(
-            "stage 1 legacy-hinted variant (search-quality fix): %.1fs legacy sub-solve "
-            "(%d lessons, floor=%d), %.1fs legacy-hinted (%d tiers)",
-            legacy_sub_solve_time, len(legacy_lessons), cost_floor_value, _t5c - _t5b,
-            legacy_hinted.result.tiers_completed,
         )
 
     def score(variant: _Stage1FairnessResult) -> tuple[int, int, float]:
@@ -1260,14 +1257,8 @@ def _solve_stage1(
         )
         return (fairness, len(variant.winning), -alone_minutes)
 
-    if settings.objective_mode == "cost_aware":
-        variants = (
-            [legacy_hinted] if skip_greedy_variants else [unhinted, hinted, legacy_hinted]
-        )
-        chosen = max(
-            variants,
-            key=lambda v: _cost_aware_score(v, settings, travel_minutes, fairness_boost_by_student),
-        )
+    if fast_single_variant:
+        chosen = run_fairness_tier(single_variant_hint, cost_floor_value=single_variant_floor)
     else:
         chosen = hinted if score(hinted) > score(unhinted) else unhinted
 
@@ -1280,7 +1271,7 @@ def _solve_stage1(
         winning, chain_resolved, nodes = chosen.winning, chosen.chain_resolved, chosen.nodes
     else:
         greedy_variants_time = (
-            0.0 if skip_greedy_variants
+            0.0 if fast_single_variant
             else unhinted.result.deterministic_time_used + hinted.result.deterministic_time_used
         )
         remaining_budget = max(
@@ -1306,7 +1297,10 @@ def _solve_stage1(
                 (chosen.tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
             )
         )
-        rest = _run_tiers(chosen.model, remaining_tiers, remaining_budget, wrapped)
+        rest = _run_tiers(
+            chosen.model, remaining_tiers, remaining_budget, wrapped,
+            wall_clock_cap=single_variant_wall_clock_cap if fast_single_variant else None,
+        )
         if rest.tiers_completed > 0:
             winning, chain_resolved = _extract_schedule(
                 rest.last_good_solver, chosen.nodes, chosen.pair_chain,
@@ -1338,18 +1332,14 @@ def _solve_stage1(
     # the real cost of this fix, and the caller (solve()'s `deterministic_time_used`) should
     # reflect it.
     skipped_rest = chosen.used_greedy_floor or chosen.result.tiers_completed == 0
-    legacy_variant_time = (
-        legacy_result.deterministic_time_used + legacy_hinted.result.deterministic_time_used
-        if legacy_hinted is not None else 0.0
-    )
     greedy_variants_time = (
-        0.0 if skip_greedy_variants
+        0.0 if fast_single_variant
         else unhinted.result.deterministic_time_used + hinted.result.deterministic_time_used
     )
     final_result = dataclass_replace(
         final_result,
         deterministic_time_used=(
-            greedy_variants_time + legacy_variant_time
+            greedy_variants_time
             + (0.0 if skipped_rest else final_result.deterministic_time_used)
         ),
     )
@@ -1625,6 +1615,7 @@ def solve(
     on_checkpoint: Callable[[SolveResult], None] | None = None,
     driving_tests: tuple[DrivingTest, ...] = (),
     fairness_boost_by_student: dict[str, float] | None = None,
+    single_variant_hint: tuple[Lesson, ...] | None = None,
 ) -> SolveResult:
     """The production solver (SPEC §7): stage 1 (STANDARD-only circuit, fairness then
     alone-driving/chain-overage/idle/tie-break, lexicographically) followed by stage 2 (DOUBLE
@@ -1639,7 +1630,24 @@ def solve(
     1 ever runs -- both students in a 2-student test share that one node, and never appear in
     the final schedule as a `Lesson` themselves (filtered out below); the caller still has the
     original `DrivingTest` objects (day/time/students) for display, which is all the detail a
-    driving test needs."""
+    driving test needs.
+
+    For `objective_mode == "cost_aware"` with no `single_variant_hint` (the normal top-level
+    call), this runs exactly one legacy solve (stage 1 + 2, inlined below rather than a
+    recursive call) and reuses it three ways: as cost-aware stage 1's warm-start hint, as its
+    hard floor, and as the final safety comparison -- so cost-aware's own result is never worse
+    than legacy's under its own formula, at the cost of exactly one extra solve on top of
+    legacy's, never more (SPEC §6.2, re-simplified 2026-11-16 after the previous best-of-three
+    design -- a nested legacy sub-solve inside stage 1, plus a second separate top-level legacy
+    `solve()` call for the safety net -- was measured to blow up to over 20 minutes on the real
+    roster). The cost-aware pass always runs after legacy, regardless of how long legacy itself
+    took; `_COST_AWARE_PASS_WALL_CLOCK_CAP_SECONDS` bounds its own wall-clock safety net so one
+    slow pass can't run away on its own (SPEC §6.2, re-tuned 2026-11-17).
+
+    `single_variant_hint`, when given directly (bypassing the above), is for
+    `repair_cost_aware_result`'s own short, bounded re-solves: stage 1 warm-starts from it and
+    runs no legacy solve of its own at all -- the repair pass already compares its own
+    before/after score, so it needs neither a floor nor a safety net here."""
     parsed = _parsed_without_test_followups(parsed, driving_tests)
     students_by_id = {s.id: s for s in parsed.students}
 
@@ -1670,68 +1678,210 @@ def solve(
             ],
             parsed, settings, location_for, nodes,
             tier_index + 1, 0.0, False, driving_tests=driving_tests,
+            travel_minutes=travel_minutes, fairness_boost_by_student=fairness_boost_by_student,
         )
         on_checkpoint(provisional)
 
-    stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = _solve_stage1(
-        parsed, settings, travel_minutes, location_for, all_locked,
-        on_tier_done=stage1_checkpoint, fairness_boost_by_student=fairness_boost_by_student,
-    )
-    if stage1_result.tiers_completed == 0 and not winning:
-        # Unlike stage 2, there is no earlier result to fall back to here -- and this means
-        # even the greedy floor found nothing, i.e. truly no student has any schedulable
-        # candidate at all.
-        raise RuntimeError("stage 1 (fairness tier) found no schedule at all")
-
-    _stage1_done = time.monotonic()
-    lessons, stage2_nonreproducible = _solve_stage2(
-        winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
-        students_by_id, fairness_boost_by_student,
-    )
-    lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
-    _stage2_done = time.monotonic()
-    logging.info(
-        "solve() total: %.1fs stage 1 (incl. setup), %.1fs stage 2, %.1fs overall",
-        _stage1_done - _solve_start, _stage2_done - _stage1_done, _stage2_done - _solve_start,
-    )
-
-    result = _build_result(
-        lessons, parsed, settings, location_for, stage1_nodes,
-        stage1_result.tiers_completed, stage1_result.deterministic_time_used,
-        stage1_result.possibly_nonreproducible or stage2_nonreproducible or used_greedy_floor,
-        status="OPTIMAL" if stage1_result.all_optimal and not used_greedy_floor else "FEASIBLE",
-        objective_gap=stage1_result.worst_gap, driving_tests=driving_tests,
-    )
-
-    # Top-level safety net (SPEC §6.2, 2026-11-16's search-quality fix, point 3): the stage-1
-    # floor only guarantees cost_aware's STANDARD-only schedule scores at least as well as
-    # legacy's own STANDARD-only one -- it says nothing about either side's stage 2 (DOUBLE
-    # upgrade) choices, which can move the two full schedules' relative scores either way
-    # (measured: legacy's own stage 2 upgrades, chosen to maximise legacy's value-only
-    # objective, happened to also score better under a mild cost-aware profile than that
-    # profile's own full result). So the two *full* schedules are compared here too, after
-    # stage 2 -- if legacy's own full result still scores higher under this run's own formula,
-    # it stands in verbatim, guaranteeing "never worse than legacy" end to end, not just at
-    # stage 1. `fairness_boost_by_student=None` here (not this run's own, computed once already
-    # at module entry for the sub-call above) is irrelevant for legacy's own solve either way.
-    if settings.objective_mode == "cost_aware":
+    if settings.objective_mode == "cost_aware" and single_variant_hint is None:
+        # The one legacy solve (SPEC §6.2): stage 1 + 2, inlined directly rather than a
+        # recursive `solve()` call, so it can be reused below for the hint, the floor, and the
+        # final comparison without ever running a second time.
         legacy_settings = dataclass_replace(settings, objective_mode="legacy")
-        legacy_result = solve(
-            parsed, legacy_settings, travel_minutes, location_for, locked_lessons,
-            driving_tests=driving_tests,
+        _legacy_start = time.monotonic()
+        (
+            legacy_stage1_result, legacy_winning, legacy_chain_resolved, legacy_nodes,
+            legacy_used_floor,
+        ) = _solve_stage1(parsed, legacy_settings, travel_minutes, location_for, all_locked)
+        if legacy_stage1_result.tiers_completed == 0 and not legacy_winning:
+            raise RuntimeError("stage 1 (fairness tier) found no schedule at all")
+        legacy_stage1_lessons = tuple(
+            _lessons_from_stage1(legacy_winning, legacy_chain_resolved, set()),
         )
+        legacy_lessons, legacy_stage2_nonreproducible = _solve_stage2(
+            legacy_winning, legacy_chain_resolved, legacy_nodes, legacy_settings, travel_minutes,
+            location_for, students_by_id, None,
+        )
+        legacy_lessons = [
+            lesson for lesson in legacy_lessons if lesson.lesson_type != LessonType.TEST
+        ]
+        legacy_result = _build_result(
+            legacy_lessons, parsed, legacy_settings, location_for, legacy_nodes,
+            legacy_stage1_result.tiers_completed, legacy_stage1_result.deterministic_time_used,
+            legacy_stage1_result.possibly_nonreproducible or legacy_stage2_nonreproducible
+            or legacy_used_floor,
+            status="OPTIMAL" if legacy_stage1_result.all_optimal and not legacy_used_floor
+            else "FEASIBLE",
+            objective_gap=legacy_stage1_result.worst_gap, driving_tests=driving_tests,
+        )
+        _legacy_done = time.monotonic()
+        logging.info(
+            "solve() cost_aware: %.1fs for the one legacy solve", _legacy_done - _legacy_start,
+            extra={"metric": "legacy_solve_time", "value": _legacy_done - _legacy_start},
+        )
+
+        # The cost-aware pass always gets its turn (SPEC §6.2, re-tuned 2026-11-17 after the
+        # ceiling-gated version let legacy's own wall-clock variance silently skip it on the
+        # real file): its own deterministic budget is `settings.solver_time_limit_seconds`,
+        # never reduced by how long the mandatory legacy solve above took, and its wall-clock
+        # safety net is capped at `_COST_AWARE_PASS_WALL_CLOCK_CAP_SECONDS` (tighter than the
+        # generic 10x multiplier) so one slow pass can't itself run away. The result can still
+        # never score worse than legacy's, both via the in-model floor and the comparison below.
+        floor_value = cost_aware_score_from_lessons(
+            legacy_stage1_lessons, settings, travel_minutes, fairness_boost_by_student,
+        )
+        stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = (
+            _solve_stage1(
+                parsed, settings, travel_minutes, location_for, all_locked,
+                on_tier_done=stage1_checkpoint,
+                fairness_boost_by_student=fairness_boost_by_student,
+                single_variant_hint=legacy_stage1_lessons, single_variant_floor=floor_value,
+                single_variant_wall_clock_cap=_COST_AWARE_PASS_WALL_CLOCK_CAP_SECONDS,
+            )
+        )
+        lessons, stage2_nonreproducible = _solve_stage2(
+            winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
+            students_by_id, fairness_boost_by_student,
+        )
+        lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
+        cost_aware_result = _build_result(
+            lessons, parsed, settings, location_for, stage1_nodes,
+            stage1_result.tiers_completed, stage1_result.deterministic_time_used,
+            stage1_result.possibly_nonreproducible or stage2_nonreproducible
+            or used_greedy_floor,
+            status="OPTIMAL" if stage1_result.all_optimal and not used_greedy_floor
+            else "FEASIBLE",
+            objective_gap=stage1_result.worst_gap, driving_tests=driving_tests,
+            travel_minutes=travel_minutes, fairness_boost_by_student=fairness_boost_by_student,
+        )
+        _cost_aware_pass_time = time.monotonic() - _legacy_done
+        logging.info(
+            "solve() cost_aware: %.1fs for the cost-aware pass (stage 1 + 2)",
+            _cost_aware_pass_time,
+            extra={"metric": "cost_aware_pass_time", "value": _cost_aware_pass_time},
+        )
+
         cost_aware_net_score = cost_aware_score_from_lessons(
-            tuple(result.schedule.lessons), settings, travel_minutes, fairness_boost_by_student,
+            tuple(cost_aware_result.schedule.lessons), settings, travel_minutes,
+            fairness_boost_by_student,
         )
         legacy_net_score = cost_aware_score_from_lessons(
             tuple(legacy_result.schedule.lessons), settings, travel_minutes,
             fairness_boost_by_student,
         )
-        if legacy_net_score > cost_aware_net_score:
-            result = legacy_result
+        result = legacy_result if legacy_net_score > cost_aware_net_score else cost_aware_result
+    else:
+        stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = _solve_stage1(
+            parsed, settings, travel_minutes, location_for, all_locked,
+            on_tier_done=stage1_checkpoint, fairness_boost_by_student=fairness_boost_by_student,
+            single_variant_hint=single_variant_hint,
+        )
+        if stage1_result.tiers_completed == 0 and not winning:
+            # Unlike stage 2, there is no earlier result to fall back to here -- and this means
+            # even the greedy floor found nothing, i.e. truly no student has any schedulable
+            # candidate at all.
+            raise RuntimeError("stage 1 (fairness tier) found no schedule at all")
+
+        _stage1_done = time.monotonic()
+        lessons, stage2_nonreproducible = _solve_stage2(
+            winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
+            students_by_id, fairness_boost_by_student,
+        )
+        lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
+        _stage2_done = time.monotonic()
+        logging.info(
+            "solve() total: %.1fs stage 1 (incl. setup), %.1fs stage 2, %.1fs overall",
+            _stage1_done - _solve_start, _stage2_done - _stage1_done, _stage2_done - _solve_start,
+            extra={"metric": "simple_path_timings", "value": {
+                "stage1_time": _stage1_done - _solve_start,
+                "stage2_time": _stage2_done - _stage1_done,
+                "overall_time": _stage2_done - _solve_start,
+            }},
+        )
+
+        result = _build_result(
+            lessons, parsed, settings, location_for, stage1_nodes,
+            stage1_result.tiers_completed, stage1_result.deterministic_time_used,
+            stage1_result.possibly_nonreproducible or stage2_nonreproducible or used_greedy_floor,
+            status="OPTIMAL" if stage1_result.all_optimal and not used_greedy_floor else "FEASIBLE",
+            objective_gap=stage1_result.worst_gap, driving_tests=driving_tests,
+            travel_minutes=travel_minutes, fairness_boost_by_student=fairness_boost_by_student,
+        )
 
     if on_checkpoint is not None:
         on_checkpoint(result)
+    return result
+
+
+def compact_days_pass(
+    parsed: ParseResult,
+    settings: Settings,
+    travel_minutes: TravelMinutes,
+    location_for: LocationFor,
+    baseline_result: SolveResult,
+    locked_lessons: tuple[Lesson, ...] = (),
+    driving_tests: tuple[DrivingTest, ...] = (),
+    fairness_boost_by_student: dict[str, float] | None = None,
+) -> SolveResult:
+    """The "ימים קומפקטיים" comparison (SPEC §6.2, added 2026-11-17): a cost-aware alternative
+    to an *already-computed* default schedule (`baseline_result`, normally `session.solve_result`
+    -- the "מקסימום שיעורים" column), reusing it directly as the warm-start hint and the only
+    safety-net comparison, never running a second legacy solve. Runs exactly: the cost-aware
+    stage-1 pass (no in-model floor -- the score comparison below is the real guard, the same
+    pattern `repair_cost_aware_result` already uses), stage 2, and the capped repair pass for
+    any student it drops as NOT_WORTH_THE_COST. `settings.objective_mode` must be
+    `"cost_aware"`. Takes the same production inputs any other solve does -- `locked_lessons`
+    (H4) and `driving_tests` (SPEC §6.x) -- so a comparison run against an already-partially-
+    locked or already-tested week behaves exactly like a normal solve would."""
+    if settings.objective_mode != "cost_aware":
+        raise ValueError("compact_days_pass requires objective_mode='cost_aware'")
+
+    parsed = _parsed_without_test_followups(parsed, driving_tests)
+    students_by_id = {s.id: s for s in parsed.students}
+    test_lessons: list[Lesson] = []
+    for test in driving_tests:
+        first_student = students_by_id.get(test.student_ids[0])
+        mall = location_for(first_student, Place.MALL) if first_student else None
+        if mall is None:
+            raise RuntimeError("driving test: mall location unresolved")
+        test_lessons.append(_test_lesson(test, settings, mall))
+    all_locked = locked_lessons + tuple(test_lessons)
+
+    baseline_lessons = tuple(baseline_result.schedule.lessons)
+    stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = _solve_stage1(
+        parsed, settings, travel_minutes, location_for, all_locked,
+        fairness_boost_by_student=fairness_boost_by_student,
+        single_variant_hint=baseline_lessons,
+        single_variant_wall_clock_cap=_COST_AWARE_PASS_WALL_CLOCK_CAP_SECONDS,
+    )
+    lessons, stage2_nonreproducible = _solve_stage2(
+        winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
+        students_by_id, fairness_boost_by_student,
+    )
+    lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
+    cost_aware_result = _build_result(
+        lessons, parsed, settings, location_for, stage1_nodes,
+        stage1_result.tiers_completed, stage1_result.deterministic_time_used,
+        stage1_result.possibly_nonreproducible or stage2_nonreproducible or used_greedy_floor,
+        status="OPTIMAL" if stage1_result.all_optimal and not used_greedy_floor else "FEASIBLE",
+        objective_gap=stage1_result.worst_gap, driving_tests=driving_tests,
+        travel_minutes=travel_minutes, fairness_boost_by_student=fairness_boost_by_student,
+    )
+
+    cost_aware_score = cost_aware_score_from_lessons(
+        tuple(cost_aware_result.schedule.lessons), settings, travel_minutes,
+        fairness_boost_by_student,
+    )
+    baseline_score = cost_aware_score_from_lessons(
+        baseline_lessons, settings, travel_minutes, fairness_boost_by_student,
+    )
+    result = baseline_result if baseline_score > cost_aware_score else cost_aware_result
+
+    if result is cost_aware_result:
+        result = repair_cost_aware_result(
+            result, parsed, settings, travel_minutes, location_for,
+            locked_lessons=locked_lessons, driving_tests=driving_tests,
+            fairness_boost_by_student=fairness_boost_by_student,
+        )
     return result
 
 
@@ -1744,19 +1894,31 @@ def repair_cost_aware_result(
     locked_lessons: tuple[Lesson, ...] = (),
     driving_tests: tuple[DrivingTest, ...] = (),
     fairness_boost_by_student: dict[str, float] | None = None,
-    repair_time_limit_seconds: int = 20,
+    repair_time_limit_seconds: int = 8,
+    max_repair_attempts: int = 5,
+    max_total_repair_seconds: float = 90.0,
 ) -> SolveResult:
-    """SPEC §6.2 repair pass (added 2026-11-16): for each zero-lesson student reported
+    """SPEC §6.2 repair pass (added 2026-11-16, re-budgeted the same day after it was measured
+    to blow up to hours on real data -- see below): for each zero-lesson student reported
     NOT_WORTH_THE_COST whose cheapest STANDARD candidate would still have positive net value
     under this run's own cost-aware formula, force that one lesson in (as an extra locked
-    lesson, SPEC H4) and re-solve briefly with the current result as a starting point; keep the
+    lesson, SPEC H4) and re-solve briefly, warm-started from the current schedule; keep the
     repaired result only if its net score actually improves on the original. A no-op outside
     `objective_mode == "cost_aware"`.
 
     Distinguishes a genuine search gap (the repair finds a better schedule -- the original
     solve just didn't look hard enough) from a real capacity conflict (the repair can't beat
     the original, because giving that student a lesson genuinely costs more elsewhere than it
-    themselves are worth, e.g. the only slot available displaces an already-chained sequence)."""
+    themselves are worth, e.g. the only slot available displaces an already-chained sequence).
+
+    Each attempt calls `solve()` with `single_variant_hint` set, so it runs exactly one short,
+    warm-started fairness-tier search and no legacy solve of its own at all (not best-of-three
+    plus a nested legacy sub-solve plus a top-level legacy safety net, which is what the first
+    version of this function did -- each attempt was then several full solves deep, and
+    measured to run for hours on the real roster). `max_repair_attempts` and
+    `max_total_repair_seconds` cap the worst case explicitly: at most that many dropped students
+    are tried, and the loop stops (keeping whatever it already found) once the wall-clock budget
+    is spent."""
     if settings.objective_mode != "cost_aware":
         return result
 
@@ -1775,12 +1937,19 @@ def repair_cost_aware_result(
         settings, solver_time_limit_seconds=repair_time_limit_seconds,
     )
 
+    started = time.monotonic()
+    attempts = 0
     for item in result.unscheduled:
         if item.reason != "NOT_WORTH_THE_COST":
             continue
+        if attempts >= max_repair_attempts:
+            break
+        if time.monotonic() - started >= max_total_repair_seconds:
+            break
         options = by_student.get(item.student_id, ())
         if not options:
             continue
+        attempts += 1
         # The cheapest-looking option: earliest day, earliest start -- not a guarantee of the
         # true optimum (that's what re-solving is for), just a reasonable single pick so this
         # stays a "brief" repair (one extra solve per dropped student, not one per option).
@@ -1794,6 +1963,7 @@ def repair_cost_aware_result(
             parsed, repair_settings, travel_minutes, location_for,
             locked_lessons=locked_lessons + (forced,), driving_tests=driving_tests,
             fairness_boost_by_student=fairness_boost_by_student,
+            single_variant_hint=tuple(best_result.schedule.lessons),
         )
         repaired_score = cost_aware_score_from_lessons(
             tuple(repaired.schedule.lessons), settings, travel_minutes, fairness_boost_by_student,
@@ -1817,12 +1987,16 @@ def _build_result(
     status: str = "FEASIBLE",
     objective_gap: float = 0.0,
     driving_tests: tuple[DrivingTest, ...] = (),
+    travel_minutes: TravelMinutes | None = None,
+    fairness_boost_by_student: dict[str, float] | None = None,
 ) -> SolveResult:
     """The schedule and unscheduled report (SPEC §7: a student is unscheduled only if they end
     up with zero lessons, across either type). SPEC §6.x: a driving-test student with zero
     *regular* lessons this week is never given an ordinary unscheduled reason -- "no lesson
     because of a test" isn't a scheduling failure, so it gets its own `HAS_TEST` reason instead,
-    for the caller to render as "טסט השבוע" rather than a failure message."""
+    for the caller to render as "טסט השבוע" rather than a failure message. `travel_minutes` is
+    only needed for cost_aware's own NOT_WORTH_THE_COST vs NO_FREE_SLOT split (SPEC §7,
+    2026-11-17); omit it for legacy, where that split never triggers."""
     scheduled_student_ids = {lesson.student_id for lesson in lessons}
     node_student_ids = {n.candidate.student_id for n in stage1_nodes}
     test_student_ids = {sid for test in driving_tests for sid in test.student_ids}
@@ -1836,7 +2010,8 @@ def _build_result(
             continue
         has_model_candidate = student.id in node_student_ids
         reason, detail = _unscheduled_reason_for_student(
-            student, settings, location_for, has_model_candidate,
+            student, settings, location_for, has_model_candidate, stage1_nodes, lessons,
+            travel_minutes, fairness_boost_by_student,
         )
         unscheduled.append(Unscheduled(student.id, reason, detail))
 
