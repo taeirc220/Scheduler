@@ -226,6 +226,7 @@ export interface StudentRequest {
   name: string
   special_requests: string | null
   lesson_type_mode: LessonTypeMode
+  must_schedule: boolean
   windows: RequestWindow[]
 }
 
@@ -245,6 +246,17 @@ export function setLessonTypeMode(
     method: 'POST',
     headers: jsonHeaders,
     body: JSON.stringify({ mode }),
+  }).then(asJsonOrError<StudentRequest>)
+}
+
+export function setMustSchedule(
+  studentId: string,
+  mustSchedule: boolean,
+): Promise<ApiResult<StudentRequest>> {
+  return fetch(`/api/requests/${studentId}/must-schedule`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ must_schedule: mustSchedule }),
   }).then(asJsonOrError<StudentRequest>)
 }
 
@@ -436,6 +448,7 @@ export interface UnscheduledItem {
   student_id: string
   reason: string
   detail: string
+  must_schedule: boolean
 }
 
 // Per-day and weekly compactness metrics (SPEC §6.2 item 3, added 2026-11-16): first lesson

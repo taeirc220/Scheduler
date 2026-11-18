@@ -114,6 +114,12 @@ class Student:
     home_address: str | None = None
     school_text: str | None = None
     lesson_type_mode: LessonTypeMode = LessonTypeMode.AUTO
+    # "חובה לשבץ" (SPEC §6.2, added 2026-11-18): session-only, never remembered across weeks
+    # (unlike lesson_type_mode) -- applied fresh from session.must_schedule_students on every
+    # solve via _effective_parsed(). Modelled as the solver's own highest-priority objective
+    # tier, above the fairness tier, never a hard constraint, so a solve can never fail outright
+    # over it -- a forced student who truly can't be placed is just unscheduled, with a reason.
+    must_schedule: bool = False
 
     @property
     def options(self) -> tuple[Option, ...]:

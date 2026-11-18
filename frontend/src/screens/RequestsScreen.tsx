@@ -2,6 +2,7 @@ import { useState } from 'react'
 import {
   isError,
   setLessonTypeMode,
+  setMustSchedule,
   toggleWindow,
   type LessonTypeMode,
   type RequestsList,
@@ -137,6 +138,44 @@ function LessonTypeModeSelect({
   )
 }
 
+function MustScheduleToggle({
+  student,
+  onChange,
+}: {
+  student: StudentRequest
+  onChange: (updated: StudentRequest) => void
+}) {
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function handleToggle(checked: boolean) {
+    setBusy(true)
+    setError('')
+    const result = await setMustSchedule(student.id, checked)
+    if (isError(result)) {
+      setError(result.error)
+    } else {
+      onChange(result)
+    }
+    setBusy(false)
+  }
+
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontWeight: 400 }}>
+        <input
+          type="checkbox"
+          disabled={busy}
+          checked={student.must_schedule}
+          onChange={(event) => void handleToggle(event.target.checked)}
+        />
+        חובה לשבץ
+      </label>
+      {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
+    </span>
+  )
+}
+
 function StudentRow({
   student,
   onChange,
@@ -165,11 +204,14 @@ function StudentRow({
         <td>
           <LessonTypeModeSelect student={student} onChange={onChange} />
         </td>
+        <td>
+          <MustScheduleToggle student={student} onChange={onChange} />
+        </td>
       </tr>
       {expanded && (
         <tr>
           <td></td>
-          <td colSpan={4}>
+          <td colSpan={5}>
             <WindowToggleList student={student} onChange={onChange} />
           </td>
         </tr>
@@ -204,6 +246,7 @@ function RequestsScreen({ requests, onChange, onContinue, onBack }: RequestsScre
             <th>בקשה מיוחדת</th>
             <th>זמינות</th>
             <th>סוג שיעור</th>
+            <th>חובה לשבץ</th>
           </tr>
         </thead>
         <tbody>

@@ -493,7 +493,11 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
 
   // SPEC §6.x: a driving-test student with no regular lessons isn't a scheduling failure --
   // named in the tests section instead, never counted here (SPEC §6.6's banner included).
-  const failures = review.unscheduled.filter((item) => item.reason !== 'HAS_TEST')
+  // "חובה לשבץ" (SPEC §6.2) failures surface first -- the forced student the instructor most
+  // needs to notice and act on, not buried in an alphabetical/solve-order list.
+  const failures = [...review.unscheduled]
+    .filter((item) => item.reason !== 'HAS_TEST')
+    .sort((a, b) => Number(b.must_schedule) - Number(a.must_schedule))
 
   return (
     <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -741,6 +745,9 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
           <ul style={{ margin: 0, paddingInlineStart: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
             {failures.map((item) => (
               <li key={item.student_id}>
+                {item.must_schedule && (
+                  <strong style={{ color: 'var(--color-danger)' }}>⚠ חובה לשבץ -- לא שובץ: </strong>
+                )}
                 <StudentName id={item.student_id} names={studentNames} showId /> --{' '}
                 {reasonLabel(item.reason)}
                 {item.detail && ` (${item.detail})`}

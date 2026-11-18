@@ -247,6 +247,40 @@ def test_a_student_never_seen_before_defaults_to_auto(monkeypatch, tmp_path):
     assert all(s["lesson_type_mode"] == "AUTO" for s in body["students"])
 
 
+def test_requests_default_to_not_must_schedule():
+    _upload_fixture()
+    body = client.get("/api/requests").json()
+    assert all(s["must_schedule"] is False for s in body["students"])
+
+
+def test_set_must_schedule_round_trips():
+    _upload_fixture()
+    response = client.post("/api/requests/S001/must-schedule", json={"must_schedule": True})
+    assert response.json()["must_schedule"] is True
+    assert client.get("/api/requests").json()["students"][0]["must_schedule"] is True
+
+    back_off = client.post("/api/requests/S001/must-schedule", json={"must_schedule": False})
+    assert back_off.json()["must_schedule"] is False
+
+
+def test_set_must_schedule_unknown_student_is_404():
+    _upload_fixture()
+    response = client.post("/api/requests/NOPE/must-schedule", json={"must_schedule": True})
+    assert response.status_code == 404
+
+
+def test_a_new_upload_clears_must_schedule():
+    # Unlike lesson_type_mode, "חובה לשבץ" (SPEC §6.2) is this run's own input, not a
+    # weeks-long student trait -- a fresh upload must start with none set, never carried over.
+    _upload_fixture()
+    client.post("/api/requests/S001/must-schedule", json={"must_schedule": True})
+
+    _upload_fixture()  # fresh "next week" upload
+
+    body = client.get("/api/requests").json()
+    assert all(s["must_schedule"] is False for s in body["students"])
+
+
 def test_working_hours_start_with_sun_thu_defaults_no_blocks_and_unconfirmed():
     session.reset()
     body = client.get("/api/working-hours").json()
@@ -804,6 +838,63 @@ def test_school_resolution_in_a_solve_uses_the_places_list(monkeypatch, tmp_path
     assert status["result"]["unscheduled_count"] == 0  # PLACE_UNRESOLVED would appear otherwise
 
 
+class _FakeProviderNoTravel(_FakeProvider):
+    """Zero travel time everywhere -- so two students who want the exact same single slot are
+    in genuine, unavoidable conflict (SPEC §6.2's must-schedule tier test below), not just
+    separated by an avoidable drive."""
+
+    def matrix_rect(self, origins, destinations):
+        durations = [[0.0 for _ in destinations] for _ in origins]
+        return MatrixResult(durations_s=durations, distances_m=None,
+                            snapped_m=[None] * len(origins), elapsed_s=0.0)
+
+
+def test_must_schedule_wins_a_shared_slot_through_the_full_solve_api(monkeypatch):
+    """End-to-end: two students who both want the exact same single 60-minute slot (so only one
+    can ever be scheduled). Marking the loser "חובה לשבץ" through the Requests screen's own
+    endpoint must flip the outcome, confirmed through the real upload -> requests -> solve ->
+    review path, not just the solver's own unit test."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+
+    def shared_slot_session():
+        session.reset()
+        session.places = {}
+        session.parsed = ParseResult(
+            students=[
+                Student(id="S1", name="A", row=2,
+                        windows=(Window(day=0, start=480, end=540, places=(Place.HOME,)),),
+                        home_address="address a"),
+                Student(id="S2", name="B", row=3,
+                        windows=(Window(day=0, start=480, end=540, places=(Place.HOME,)),),
+                        home_address="address b"),
+            ],
+            issues=[],
+        )
+        session.validation_acknowledged = True
+        session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
+        session.working_hours_confirmed = True
+        session.driving_tests_confirmed = True
+
+    shared_slot_session()
+    client.post("/api/solve")
+    baseline = _wait_for_solve()
+    assert baseline["result"]["scheduled_count"] == 1
+    baseline_winner = client.get("/api/review").json()["lessons"][0]["student_id"]
+    loser_id = "S2" if baseline_winner == "S1" else "S1"
+
+    shared_slot_session()  # same input, must_schedule is session-only -- set it fresh
+    client.post(f"/api/requests/{loser_id}/must-schedule", json={"must_schedule": True})
+    client.post("/api/solve")
+    forced = _wait_for_solve()
+
+    assert forced["result"]["scheduled_count"] == 1
+    after = client.get("/api/review").json()
+    assert after["lessons"][0]["student_id"] == loser_id
+    # the other student (not forced) is the one left unscheduled now, not the forced one
+    assert [u["student_id"] for u in after["unscheduled"]] == [baseline_winner]
+
+
 # --- Review edits (SPEC §8) -------------------------------------------------------------------
 
 
@@ -1075,7 +1166,7 @@ def test_resolve_after_narrowing_hours_past_a_locked_lesson_is_blocked_not_shown
     locked lesson's own hard-coded domain ignores the new hours (H4 holding it exactly, with no
     H6 re-check), so the result violates H6 -- and must be refused outright, not shown."""
     _solve_two_students(monkeypatch)
-    locked = client.post("/api/review/lessons/0/lock", json={"locked": True}).json()["lessons"][0]
+    client.post("/api/review/lessons/0/lock", json={"locked": True})
 
     hours_response = client.post(
         "/api/working-hours/days/0", json={"earliest_start": 0, "latest_end": 400},

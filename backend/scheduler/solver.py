@@ -548,27 +548,38 @@ def _build_stage1_model(
     greedy_lessons: tuple[Lesson, ...] = (),
     fairness_boost_by_student: dict[str, float] | None = None,
     cost_floor_value: int | None = None,
+    must_schedule_student_ids: frozenset[str] = frozenset(),
 ) -> tuple[
     cp_model.CpModel, list[_Node], cp_model.LinearExpr, cp_model.LinearExpr,
-    cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
+    cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
     dict[tuple[int, int], object], int, list[tuple[int, Candidate, int]],
     dict[tuple[int, int], bool], dict[str, int], int, int,
 ]:
     """Stage 1's model: per-day circuit (H2, H4, H6; H5 via candidate generation), H3 (at most
     one lesson a day, no other cap -- SPEC §6.3), and the combined fairness tier plus
     alone-driving/chain-overage/idle/tie-break expressions. Returns `(model, nodes,
-    tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain, greedy_floor_value,
-    greedy_winning, greedy_chain_resolved, max_days_by_student, max_k, num_students)` --
-    `pair_chain` records, for every (i, j) pair an adjacency arc was built for, whether being
-    adjacent means chained (`True`/`False` if only one mode was structurally possible, else the
-    `chained`/`both` BoolVar to read after solving) -- stage 2 keeps this fixed rather than
-    re-deciding it. If `greedy_lessons` is given (non-empty), the model also gets a hard
-    constraint that `tier_fairness` can never fall below its own score (`greedy_floor_value`),
-    plus a hint from it to help CP-SAT find at least that good a point quickly; an empty
-    `greedy_lessons` (the default) builds the model with no greedy involvement at all -- SPEC
-    §6.2's fragility fix runs this twice, once each way, and keeps the better result (see
-    `_solve_stage1`), since the greedy hint was measured to pull CP-SAT's own time-limited
-    search toward a worse point on some inputs even as it rescues others."""
+    tier_must_schedule, tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain,
+    greedy_floor_value, greedy_winning, greedy_chain_resolved, max_days_by_student, max_k,
+    num_students)` -- `pair_chain` records, for every (i, j) pair an adjacency arc was built
+    for, whether being adjacent means chained (`True`/`False` if only one mode was structurally
+    possible, else the `chained`/`both` BoolVar to read after solving) -- stage 2 keeps this
+    fixed rather than re-deciding it. If `greedy_lessons` is given (non-empty), the model also
+    gets a hard constraint that `tier_fairness` can never fall below its own score
+    (`greedy_floor_value`), plus a hint from it to help CP-SAT find at least that good a point
+    quickly; an empty `greedy_lessons` (the default) builds the model with no greedy involvement
+    at all -- SPEC §6.2's fragility fix runs this twice, once each way, and keeps the better
+    result (see `_solve_stage1`), since the greedy hint was measured to pull CP-SAT's own
+    time-limited search toward a worse point on some inputs even as it rescues others.
+
+    `tier_must_schedule` ("חובה לשבץ", SPEC §6.2, added 2026-11-18): the sum, over
+    `must_schedule_student_ids`, of each such student's own first-lesson staircase boolean
+    (`y[s,1]` from the fairness/cost-aware staircase below -- reused directly, not a separate
+    variable, since it already means exactly "this student has >=1 lesson this week" at any
+    optimum). The caller runs this as its own tier, strictly before `tier_fairness`, so a forced
+    student's first lesson outranks even another student's first lesson -- the solver's own
+    highest-priority objective, never a hard constraint, so a forced student with no genuinely
+    feasible candidate at all just stays unscheduled with the ordinary §7 reason instead of
+    making the whole solve infeasible."""
     model = cp_model.CpModel()
     nodes: list[_Node] = []
     by_day: dict[int, list[int]] = defaultdict(list)
@@ -870,6 +881,7 @@ def _build_stage1_model(
         # instead of the fairness-staircase one.
         boost_by_student = fairness_boost_by_student or {}
         value_terms = []
+        first_lesson_y: dict[str, cp_model.IntVar] = {}
         for student_num, (sid, indices) in enumerate(by_student.items()):
             n_s = sum(nodes[i].scheduled for i in indices)
             boost = min(boost_by_student.get(sid, 0.0), settings.fairness_boost_max)
@@ -883,6 +895,7 @@ def _build_stage1_model(
                 ys.append(y)
                 prev_y = y
             model.Add(sum(ys) <= n_s)
+            first_lesson_y[sid] = ys[0]
         cost_terms = (
             [_scaled(settings.solo_drive_cost_per_minute) * term for term in tier2_terms]
             + [_scaled(settings.idle_cost_per_minute) * term for term in tier4_terms]
@@ -895,6 +908,7 @@ def _build_stage1_model(
             model.Add(tier_fairness >= cost_floor_value)
     else:
         fairness_terms = []
+        first_lesson_y: dict[str, cp_model.IntVar] = {}
         for student_num, (sid, indices) in enumerate(by_student.items()):
             n_s = sum(nodes[i].scheduled for i in indices)
             ys = []
@@ -907,6 +921,7 @@ def _build_stage1_model(
                 ys.append(y)
                 prev_y = y
             model.Add(sum(ys) <= n_s)
+            first_lesson_y[sid] = ys[0]
         tier_fairness = sum(fairness_terms) if fairness_terms else 0
 
         # SPEC §6.2's fragility fix: one extra candidate-complete student must never make the
@@ -927,8 +942,12 @@ def _build_stage1_model(
             model.Add(tier_fairness >= greedy_floor_value)
     greedy_winning, greedy_chain_resolved = _schedule_from_greedy(greedy_lessons, nodes)
 
+    tier_must_schedule = sum(
+        first_lesson_y[sid] for sid in must_schedule_student_ids if sid in first_lesson_y
+    )
+
     return (
-        model, nodes, tier_fairness,
+        model, nodes, tier_must_schedule, tier_fairness,
         sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier_tiebreak, pair_chain,
         greedy_floor_value, greedy_winning, greedy_chain_resolved,
         max_days_by_student, max_k, num_students,
@@ -1192,19 +1211,29 @@ def _solve_stage1(
         _t1 - _t0, len(standard_candidates), _t2 - _t1,
     )
 
+    must_schedule_ids = frozenset(s.id for s in parsed.students if s.must_schedule)
+
     def run_fairness_tier(
         greedy_lessons: tuple[Lesson, ...], cost_floor_value: int | None = None,
     ) -> _Stage1FairnessResult:
-        model, nodes, tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain, \
-            greedy_floor_value, greedy_winning, greedy_chain_resolved, max_days_by_student, \
-            max_k, num_students = _build_stage1_model(
+        model, nodes, tier_must_schedule, tier_fairness, tier2, tier3, tier4, tier_tiebreak, \
+            pair_chain, greedy_floor_value, greedy_winning, greedy_chain_resolved, \
+            max_days_by_student, max_k, num_students = _build_stage1_model(
                 standard_candidates, settings, travel_minutes, locked_lessons, greedy_lessons,
-                fairness_boost_by_student, cost_floor_value,
+                fairness_boost_by_student, cost_floor_value, must_schedule_ids,
             )
 
         fairness_budget = settings.solver_time_limit_seconds * _FAIRNESS_VARIANT_BUDGET_SHARE
+        # "חובה לשבץ" (SPEC §6.2): its own tier, strictly ahead of tier_fairness -- the solver's
+        # highest-priority objective, never a hard constraint. Only added when at least one
+        # student is actually forced: an extra no-op tier would still cost a whole extra
+        # Solve() call on every ordinary run, for nothing.
+        fairness_tiers = (
+            ((tier_must_schedule, False, None), (tier_fairness, False, None))
+            if must_schedule_ids else ((tier_fairness, False, None),)
+        )
         result = _run_tiers(
-            model, ((tier_fairness, False, None),), fairness_budget,
+            model, fairness_tiers, fairness_budget,
             wall_clock_cap=single_variant_wall_clock_cap if fast_single_variant else None,
         )
 

@@ -86,6 +86,11 @@ class Session:
     # has every window enabled, so this only needs to hold what's been turned off. The solver
     # decides lesson count and type itself (§6.3); there is no per-student request count.
     disabled_windows: set[tuple[str, int]] = field(default_factory=set)  # (student_id, index)
+    # "חובה לשבץ" (SPEC §6.2, added 2026-11-18): a per-student "must schedule" toggle on the
+    # Requests screen. Unlike lesson_type_modes below, this is this run's own input, not a
+    # weeks-long student trait -- starts empty each week and is cleared by reset(), never
+    # persisted to disk.
+    must_schedule_students: set[str] = field(default_factory=set)  # student_id
     # Per-student lesson-type override (SPEC §5.1/§6.3). A student with no entry here is AUTO
     # (the solver decides freely). Set on the Requests screen; remembered across weeks by
     # student ID only (2026-11-11 -- matches how the instructor actually works: a student stays
@@ -175,6 +180,7 @@ class Session:
         self.parsed = None
         self.validation_acknowledged = False
         self.disabled_windows = set()
+        self.must_schedule_students = set()
         self.blocked_ranges = {}
         self.working_hours_confirmed = False
         self.driving_tests = []

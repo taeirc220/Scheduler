@@ -61,10 +61,10 @@ def _settings(**overrides):
     return Settings(**base)
 
 
-def _student(student_id, windows, lesson_type_mode=LessonTypeMode.AUTO):
+def _student(student_id, windows, lesson_type_mode=LessonTypeMode.AUTO, must_schedule=False):
     return Student(
         id=student_id, name="t", row=2, windows=tuple(windows),
-        lesson_type_mode=lesson_type_mode,
+        lesson_type_mode=lesson_type_mode, must_schedule=must_schedule,
     )
 
 
@@ -342,6 +342,44 @@ def test_h4_locked_double_lesson_is_kept_exactly():
         _parsed(student), _settings(), _fixed_travel(0), locations, locked_lessons=(locked,),
     )
     assert result.schedule.lessons == (locked,)
+
+
+def test_must_schedule_wins_a_shared_slot_over_the_ordinary_tie_break():
+    # S1 and S2 offer the exact same single slot -- only one can ever be scheduled. Without
+    # must_schedule, the ordinary deterministic tie-break picks one of them (confirmed below,
+    # not assumed); S2.must_schedule=True must flip the outcome to S2 specifically, since
+    # "חובה לשבץ" (SPEC §6.2) outranks even the fairness tier, not just the tie-break.
+    student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 540, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+
+    baseline = solve(_parsed(student1, student2), _settings(), _fixed_travel(0), locations)
+    assert len(baseline.schedule.lessons) == 1
+    baseline_winner = baseline.schedule.lessons[0].student_id
+    loser_id = "S2" if baseline_winner == "S1" else "S1"
+
+    forced = _student(loser_id, [Window(0, 480, 540, (HOME,))], must_schedule=True)
+    other = student1 if loser_id == "S2" else student2
+    result = solve(_parsed(other, forced), _settings(), _fixed_travel(0), locations)
+
+    assert len(result.schedule.lessons) == 1
+    assert result.schedule.lessons[0].student_id == loser_id
+
+
+def test_must_schedule_is_soft_never_blocks_the_solve():
+    # A forced student with zero candidates at all (no verified location) must not make the
+    # whole solve fail -- they simply end up unscheduled, with the ordinary §7 reason, while
+    # everyone else is scheduled normally.
+    forced = _student("S1", [Window(0, 480, 540, (HOME,))], must_schedule=True)
+    other = _student("S2", [Window(0, 480, 540, (HOME,))])
+    locations = _locations({("S2", HOME): _verified(HOME, ":S2")})  # S1's home never resolves
+
+    result = solve(_parsed(forced, other), _settings(), _fixed_travel(0), locations)
+
+    assert [lesson.student_id for lesson in result.schedule.lessons] == ["S2"]
+    assert [u.student_id for u in result.unscheduled] == ["S1"]
 
 
 def test_h6_candidate_outside_working_hours_is_never_scheduled():
@@ -889,8 +927,8 @@ def test_stage1_fairness_floor_matches_greedy_and_is_enforced():
     candidates = build_candidates(
         parsed, settings, locations, lesson_types=(LessonType.STANDARD,),
     )
-    model, _nodes, tier_fairness, *_rest, greedy_floor_value, greedy_winning, _chain, \
-        _max_days_by_student, _max_k, _num_students = (
+    model, _nodes, _tier_must_schedule, tier_fairness, *_rest, greedy_floor_value, \
+        greedy_winning, _chain, _max_days_by_student, _max_k, _num_students = (
             scheduler.solver._build_stage1_model(
                 candidates, settings, travel, (), greedy_result.schedule.lessons,
             )
@@ -1214,9 +1252,9 @@ def test_a_test_node_never_offers_a_chained_arc_even_when_chaining_would_otherwi
     test_lesson = scheduler.solver._test_lesson(test, settings, mall)
 
     (
-        _model, nodes, _tier_fairness, _tier2, _tier3, _tier4, _tier_tiebreak, pair_chain,
-        _greedy_floor_value, _greedy_winning, _greedy_chain_resolved, _max_days_by_student,
-        _max_k, _num_students,
+        _model, nodes, _tier_must_schedule, _tier_fairness, _tier2, _tier3, _tier4,
+        _tier_tiebreak, pair_chain, _greedy_floor_value, _greedy_winning,
+        _greedy_chain_resolved, _max_days_by_student, _max_k, _num_students,
     ) = scheduler.solver._build_stage1_model(
         candidates, settings, _fixed_travel(0), (test_lesson,),
     )

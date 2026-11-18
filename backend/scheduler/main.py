@@ -249,6 +249,7 @@ def _student_requests_dict(student) -> dict:
         "lesson_type_mode": session.lesson_type_modes.get(
             student.id, LessonTypeMode.AUTO,
         ).value,
+        "must_schedule": student.id in session.must_schedule_students,
         "windows": [
             {
                 "index": index, "day": w.day, "start": w.start, "end": w.end,
@@ -307,6 +308,26 @@ def set_lesson_type_mode(student_id: str, body: SetLessonTypeMode) -> dict:
     else:
         session.lesson_type_modes[student_id] = body.mode
     save_lesson_type_modes(LESSON_TYPE_MODES_FILE, session.lesson_type_modes)
+    _mark_schedule_outdated()
+    return _student_requests_dict(student)
+
+
+class SetMustSchedule(BaseModel):
+    must_schedule: bool
+
+
+@app.post("/api/requests/{student_id}/must-schedule")
+def set_must_schedule(student_id: str, body: SetMustSchedule) -> dict:
+    """"חובה לשבץ" (SPEC §6.2): forces the solver to treat this student's own first lesson as
+    its highest-priority objective, above the fairness tier -- never a hard constraint, so a
+    solve can never fail outright over it; a forced student who truly can't be placed is simply
+    unscheduled, with a clear reason (§7). Session-only, unlike lesson_type_mode: starts unset
+    each week and is never persisted to disk."""
+    student = _find_student(student_id)
+    if body.must_schedule:
+        session.must_schedule_students.add(student_id)
+    else:
+        session.must_schedule_students.discard(student_id)
     _mark_schedule_outdated()
     return _student_requests_dict(student)
 
@@ -597,6 +618,7 @@ def _effective_parsed() -> ParseResult:
                 if (s.id, index) not in session.disabled_windows
             ),
             lesson_type_mode=session.lesson_type_modes.get(s.id, LessonTypeMode.AUTO),
+            must_schedule=s.id in session.must_schedule_students,
         )
         for s in session.parsed.students
     ]
@@ -883,7 +905,10 @@ def _lesson_dict(lesson: Lesson, places_by_id: dict[str, PlaceEntry]) -> dict:
 
 
 def _unscheduled_dict(item: Unscheduled) -> dict:
-    return {"student_id": item.student_id, "reason": item.reason, "detail": item.detail}
+    return {
+        "student_id": item.student_id, "reason": item.reason, "detail": item.detail,
+        "must_schedule": item.student_id in session.must_schedule_students,
+    }
 
 
 def _day_metrics_dict(day: DayMetrics) -> dict:
