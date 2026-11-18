@@ -29,7 +29,6 @@ from scheduler.models import (
     Schedule,
     Settings,
     Severity,
-    SolveResult,
     Unscheduled,
     WorkingRange,
     drop_place_for,
@@ -58,10 +57,11 @@ from scheduler.session import (
     FAIRNESS_STATE_FILE,
     LESSON_TYPE_MODES_FILE,
     PLACES_FILE,
+    default_settings_overrides,
     next_sunday,
     session,
 )
-from scheduler.solver import Candidate, build_candidates, compact_days_pass
+from scheduler.solver import Candidate, build_candidates
 from scheduler.solver import solve as solve_schedule
 
 # Loaded here, not just by the one-off scripts under scripts/ (each of which calls this
@@ -739,53 +739,14 @@ def _run_solve_5050(
         session.solve_5050_status = "error"
 
 
-# The one calibrated cost-aware profile approved for production use (SPEC §6.2's
-# measurement/calibration work, 2026-11-16/17) -- "light": the other example profiles
-# (medium/strong) were deliberately not carried into the product, since solve time on the real
-# roster was measured to grow steeply with the cost weights.
-_COMPACT_DAYS_SETTINGS_OVERRIDES = {
-    "objective_mode": "cost_aware", "solo_drive_cost_per_minute": 1.0,
-    "idle_cost_per_minute": 0.15, "day_end_cost_per_minute": 0.05,
-}
-
-
-def _run_solve_compact(
-    parsed: ParseResult, settings: Settings, places: dict,
-    locked_lessons: tuple[Lesson, ...], week_routing: WeekRouting | None,
-    driving_tests: tuple[DrivingTest, ...], baseline_result: SolveResult,
-) -> None:
-    """SPEC §6.2: the "ימים קומפקטיים" comparison, as a separate background job from the main
-    solve -- never replaces `session.solve_result` on its own (choose_compact_days does that,
-    only if the instructor picks it). Reuses `baseline_result` (`session.solve_result` at the
-    moment this job started) as the warm-start hint and the only safety-net comparison, so this
-    never re-solves the default schedule from scratch."""
-    try:
-        week, travel_minutes = _prepare_week_and_travel(
-            parsed, settings, places, week_routing, driving_tests,
-        )
-        fairness_boost_by_student = boost_for(
-            session.fairness_state, settings.fairness_boost_per_missed_week,
-        )
-        result = compact_days_pass(
-            parsed, settings, travel_minutes, week.location_for, baseline_result,
-            locked_lessons=locked_lessons, driving_tests=driving_tests,
-            fairness_boost_by_student=fairness_boost_by_student,
-        )
-        _log_any_rule_violations(result.schedule, parsed, settings, travel_minutes)
-        session.solve_compact_outcome = result
-        session.solve_compact_status = "done"
-    except GeoError as exc:
-        session.solve_compact_error = exc.category
-        session.solve_compact_status = "error"
-    except Exception:
-        logging.exception("compact_days_pass() failed unexpectedly")
-        session.solve_compact_error = "SOLVE_FAILED"
-        session.solve_compact_status = "error"
-
-
 def _build_solve_inputs() -> tuple[ParseResult, Settings, dict]:
+    """Shared by the main solve and the 50/50 comparison (SPEC §6.2's condition 4: 50/50 must
+    compare against the same objective as the default solve, so this is the one place that
+    decides it, for both)."""
     parsed = _effective_parsed()
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = Settings(
+        working_hours=_effective_working_hours(), **default_settings_overrides(),
+    )
     places = dict(session.places)
     return parsed, settings, places
 
@@ -825,33 +786,6 @@ def _start_solve_5050_thread(locked_lessons: tuple[Lesson, ...]) -> None:
         daemon=True,
     )
     session.solve_5050_thread.start()
-
-
-def _start_solve_compact_thread(locked_lessons: tuple[Lesson, ...]) -> None:
-    """`session.solve_result` at this exact moment becomes the comparison's baseline (SPEC
-    §6.2) -- fixed here, not re-read later, so a schedule change *while* this job is running
-    never retroactively changes what it was measured against."""
-    week_routing = session.week_routing
-    parsed = _effective_parsed()
-    settings = Settings(
-        working_hours=_effective_working_hours(), **_COMPACT_DAYS_SETTINGS_OVERRIDES,
-    )
-    places = dict(session.places)
-    driving_tests = tuple(session.driving_tests)
-    baseline_result = session.solve_result
-    session.solve_compact_status = "running"
-    session.solve_compact_error = None
-    session.solve_compact_outcome = None
-    session.solve_compact_started_at = time.monotonic()
-    session.solve_compact_thread = threading.Thread(
-        target=_run_solve_compact,
-        args=(
-            parsed, settings, places, locked_lessons, week_routing, driving_tests,
-            baseline_result,
-        ),
-        daemon=True,
-    )
-    session.solve_compact_thread.start()
 
 
 @app.post("/api/solve")
@@ -1423,108 +1357,6 @@ def choose_5050() -> dict:
     session.solve_wall_seconds = None  # measured against a different job; don't show a stale number
     session.solve_5050_status = "idle"
     session.solve_5050_outcome = None
-    session.schedule_outdated = False  # adopted just now, against the same current inputs
-    return review()
-
-
-# --- "ימים קומפקטיים" comparison (SPEC §6.2, added 2026-11-17) -----------------------------
-
-
-def _compact_metrics_dict(result: SolveResult, settings: Settings, travel_minutes) -> dict:
-    """Lessons, students with no lesson (IDs; the frontend resolves names, same as 50/50's own
-    `zero_lesson_student_ids`), teaching minutes, minutes driving alone, idle minutes, and
-    teaching share -- the numbers the instructor picks between (SPEC §6.2). `travel_minutes` of
-    `None` (no week_routing yet) means solo/idle/teaching_share can't be computed."""
-    week_metrics = (
-        compute_week_metrics(result.schedule, settings, travel_minutes)
-        if travel_minutes is not None else None
-    )
-    total_teaching = week_metrics.total_teaching_minutes if week_metrics else None
-    total_solo = week_metrics.total_solo_drive_minutes if week_metrics else None
-    total_idle = week_metrics.total_idle_minutes if week_metrics else None
-    total_all = (
-        total_teaching + total_solo + total_idle
-        if week_metrics is not None else None
-    )
-    return {
-        "total_lessons": len(result.schedule.lessons),
-        "total_teaching_minutes": total_teaching,
-        "solo_drive_minutes": total_solo,
-        "idle_minutes": total_idle,
-        "teaching_share": (total_teaching / total_all) if total_all else None,
-        "zero_lesson_student_ids": tuple(
-            item.student_id for item in result.unscheduled if item.reason != "HAS_TEST"
-        ),
-    }
-
-
-def _solve_compact_status_dict() -> dict:
-    elapsed = (
-        time.monotonic() - session.solve_compact_started_at
-        if session.solve_compact_started_at is not None else None
-    )
-    body: dict = {"status": session.solve_compact_status, "elapsed_seconds": elapsed}
-    outcome: SolveResult | None = session.solve_compact_outcome
-    if session.solve_compact_status == "done" and outcome is not None:
-        settings = Settings(
-            working_hours=_effective_working_hours(), **_COMPACT_DAYS_SETTINGS_OVERRIDES,
-        )
-        travel_minutes = (
-            session.week_routing.travel_minutes if session.week_routing is not None else None
-        )
-        body["comparison"] = {
-            "max_lessons": (
-                _compact_metrics_dict(session.solve_result, settings, travel_minutes)
-                if session.solve_result is not None else None
-            ),
-            "compact_days": _compact_metrics_dict(outcome, settings, travel_minutes),
-        }
-    if session.solve_compact_status == "error":
-        body["error"] = session.solve_compact_error
-    return body
-
-
-@app.post("/api/review/try-compact-days")
-def try_compact_days() -> dict:
-    """SPEC §6.2: an optional comparison, never the default -- runs in the background
-    alongside (never instead of) the main solve job, reusing its current result as the
-    baseline ("מקסימום שיעורים") and warm-start hint, against the same locked lessons, working
-    hours/blocked ranges, and driving tests as the current schedule (never a second legacy
-    solve)."""
-    if session.parsed is None:
-        return {"error": "NO_UPLOAD"}
-    if session.solve_result is None:
-        return {"error": "NO_SOLVE_RESULT"}
-    if session.solve_compact_status == "running":
-        return {"error": "SOLVE_COMPACT_ALREADY_RUNNING", **_solve_compact_status_dict()}
-
-    locked_lessons = tuple(
-        lesson for lesson in session.solve_result.schedule.lessons if lesson.locked
-    )
-    _start_solve_compact_thread(locked_lessons)
-    return _solve_compact_status_dict()
-
-
-@app.get("/api/review/compact-days-status")
-def solve_compact_status() -> dict:
-    return _solve_compact_status_dict()
-
-
-@app.post("/api/review/choose-compact-days")
-def choose_compact_days() -> dict:
-    """SPEC §6.2: the instructor picked the "ימים קומפקטיים" schedule over the current one --
-    it becomes the schedule for Review and export (so the per-day metrics, the export, and
-    schedule_outdated tracking all follow from `session.solve_result` exactly as they do after
-    any other solve); the comparison itself is cleared. The fairness counter is untouched here
-    -- it only ever updates at export, regardless of which schedule was chosen."""
-    if session.parsed is None:
-        return {"error": "NO_UPLOAD"}
-    if session.solve_compact_outcome is None:
-        raise HTTPException(status_code=400, detail="NO_COMPACT_RESULT")
-    session.solve_result = session.solve_compact_outcome
-    session.solve_wall_seconds = None  # measured against a different job; don't show a stale number
-    session.solve_compact_status = "idle"
-    session.solve_compact_outcome = None
     session.schedule_outdated = False  # adopted just now, against the same current inputs
     return review()
 

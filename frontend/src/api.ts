@@ -579,41 +579,6 @@ export function choose5050(): Promise<ApiResult<ReviewData>> {
   return fetch('/api/review/choose-5050', { method: 'POST' }).then(asJsonOrError<ReviewData>)
 }
 
-export interface CompactDaysMetrics {
-  total_lessons: number
-  total_teaching_minutes: number | null
-  solo_drive_minutes: number | null
-  idle_minutes: number | null
-  teaching_share: number | null
-  zero_lesson_student_ids: string[]
-}
-
-export interface CompactDaysComparison {
-  max_lessons: CompactDaysMetrics | null
-  compact_days: CompactDaysMetrics
-}
-
-export interface CompactDaysStatus {
-  status: string // idle | running | done | error
-  elapsed_seconds: number | null
-  comparison?: CompactDaysComparison
-  error?: string
-}
-
-export function tryCompactDays(): Promise<ApiResult<CompactDaysStatus>> {
-  return fetch('/api/review/try-compact-days', { method: 'POST' })
-    .then(asJsonOrError<CompactDaysStatus>)
-}
-
-export function getCompactDaysStatus(): Promise<CompactDaysStatus> {
-  return fetch('/api/review/compact-days-status').then(asJson<CompactDaysStatus>)
-}
-
-export function chooseCompactDays(): Promise<ApiResult<ReviewData>> {
-  return fetch('/api/review/choose-compact-days', { method: 'POST' })
-    .then(asJsonOrError<ReviewData>)
-}
-
 export interface AddLessonBody {
   student_id: string
   lesson_type: string

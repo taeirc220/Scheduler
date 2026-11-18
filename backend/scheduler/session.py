@@ -49,6 +49,26 @@ LESSON_TYPE_MODES_FILE = Path(os.environ.get(
     Path(__file__).resolve().parents[2] / "data" / "lesson_type_modes.json",
 ))
 
+# The production objective (SPEC §6.2, default changed 2026-11-18): "cost_aware" with the
+# "light" profile -- the one calibrated profile approved for production use (medium/strong
+# were deliberately not carried in; solve time on the real week was measured to grow steeply
+# with the cost weights). The legacy objective stays available only via this env var, never a
+# screen the instructor sees -- an ops-level fallback, not a day-to-day choice.
+OBJECTIVE_MODE = os.environ.get("OBJECTIVE_MODE", "cost_aware")
+LIGHT_PROFILE_OVERRIDES = {
+    "solo_drive_cost_per_minute": 1.0, "idle_cost_per_minute": 0.15,
+    "day_end_cost_per_minute": 0.05,
+}
+
+
+def default_settings_overrides() -> dict:
+    """The objective_mode (and, for cost_aware, the cost weights) every solve -- the main one
+    and the 50/50 comparison alike, since both build their Settings from this same function --
+    uses by default (SPEC §6.2)."""
+    if OBJECTIVE_MODE == "cost_aware":
+        return {"objective_mode": "cost_aware", **LIGHT_PROFILE_OVERRIDES}
+    return {"objective_mode": OBJECTIVE_MODE}
+
 # Cross-week fairness rotation state (SPEC §6.2, added 2026-11-16): ID-only and non-personal
 # (a student ID and a missed-week count), same persistence basis as the two files above.
 FAIRNESS_STATE_FILE = Path(os.environ.get(
@@ -109,16 +129,6 @@ class Session:
     solve_5050_error: str | None = None
     solve_5050_thread: threading.Thread | None = None
     solve_5050_started_at: float | None = None
-    # "ימים קומפקטיים" comparison (SPEC §6.2, added 2026-11-17): the cost-aware alternative to
-    # the current default schedule, same independent-comparison pattern as 50/50 above -- each
-    # compared against whatever `solve_result` was at *its own* start, never against each
-    # other, and never replacing `solve_result` until the instructor picks it
-    # (main.py's choose_compact_days).
-    solve_compact_status: str = "idle"  # idle | running | done | error
-    solve_compact_outcome: SolveResult | None = None
-    solve_compact_error: str | None = None
-    solve_compact_thread: threading.Thread | None = None
-    solve_compact_started_at: float | None = None
     # Visual design pass, 2026-11-13: True once a change that could affect the schedule
     # (requests, driving tests, working hours, an address fix) happens *after* the current
     # solve_result exists -- so Review never keeps showing a schedule that no longer reflects
@@ -180,11 +190,6 @@ class Session:
         self.solve_5050_error = None
         self.solve_5050_thread = None
         self.solve_5050_started_at = None
-        self.solve_compact_status = "idle"
-        self.solve_compact_outcome = None
-        self.solve_compact_error = None
-        self.solve_compact_thread = None
-        self.solve_compact_started_at = None
         self.schedule_outdated = False
         self.week_routing = None
         self.home_resolutions = {}

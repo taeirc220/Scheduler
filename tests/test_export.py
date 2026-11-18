@@ -251,6 +251,19 @@ def test_unscheduled_sheet_translates_reason_and_detail():
     assert rows == [("דנה", "מקום (קניון או בית ספר) לא זוהה ברשימת המקומות", "בית ספר")]
 
 
+def test_unscheduled_sheet_translates_not_worth_the_cost():
+    # SPEC §6.2: the cost-aware objective's own reason must get plain Hebrew in the export too,
+    # not fall back to the raw code (the gap this test guards against).
+    student = _student("S1", "דנה", [Window(0, 480, 540, (Place.HOME,))])
+    sheets = _basic_export(
+        [], [student], unscheduled=[Unscheduled(student_id="S1", reason="NOT_WORTH_THE_COST")],
+    )
+    rows = _unscheduled_failure_rows(sheets["לא שובצו"])
+    assert rows[0][1] == (
+        "נמצאה אפשרות, אבל הנסיעה וההמתנה שהיא גוררת לא הצדיקו את השיעור הזה"
+    )
+
+
 def test_unscheduled_sheet_has_a_bold_summary_note_above_the_header_when_there_are_failures():
     student = _student("S1", "דנה", [])
     sheets = _basic_export(

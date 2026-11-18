@@ -4,11 +4,9 @@ import {
   addLesson,
   changeLessonType,
   choose5050,
-  chooseCompactDays,
   deleteLesson,
   exportWorkbook,
   get5050Status,
-  getCompactDaysStatus,
   getReview,
   getWorkingHours,
   isError,
@@ -17,8 +15,6 @@ import {
   resolvePartial,
   swapLessons,
   try5050,
-  tryCompactDays,
-  type CompactDaysComparison,
   type FiftyFiftyComparison,
   type ReviewData,
   type ReviewLesson,
@@ -367,11 +363,6 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
   const [fiftyFiftyComparison, setFiftyFiftyComparison] = useState<FiftyFiftyComparison | null>(
     null,
   )
-  const [compactDaysBusy, setCompactDaysBusy] = useState(false)
-  const [compactDaysError, setCompactDaysError] = useState('')
-  const [compactDaysComparison, setCompactDaysComparison] = useState<CompactDaysComparison | null>(
-    null,
-  )
 
   useEffect(() => {
     getReview()
@@ -481,55 +472,6 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
     setFiftyFiftyComparison(null)
   }
 
-  async function handleTryCompactDays() {
-    setCompactDaysBusy(true)
-    setCompactDaysError('')
-    setCompactDaysComparison(null)
-    try {
-      const started = await tryCompactDays()
-      if (isError(started)) {
-        setCompactDaysError(started.error)
-        return
-      }
-      let status = started
-      for (let i = 0; i < 300 && status.status === 'running'; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 300))
-        status = await getCompactDaysStatus()
-      }
-      if (status.status === 'error') {
-        setCompactDaysError(status.error ?? 'תקלה בהרצת השוואת ימים קומפקטיים')
-      } else if (status.status === 'done' && status.comparison) {
-        setCompactDaysComparison(status.comparison)
-      }
-    } catch {
-      setCompactDaysError('תקלת תקשורת עם השרת')
-    } finally {
-      setCompactDaysBusy(false)
-    }
-  }
-
-  async function handleChooseCompactDays() {
-    setCompactDaysBusy(true)
-    setCompactDaysError('')
-    try {
-      const result = await chooseCompactDays()
-      if (isError(result)) {
-        setCompactDaysError(result.error)
-        return
-      }
-      setReview(result)
-      setCompactDaysComparison(null)
-    } catch {
-      setCompactDaysError('תקלת תקשורת עם השרת')
-    } finally {
-      setCompactDaysBusy(false)
-    }
-  }
-
-  function handleKeepCurrentInsteadOfCompactDays() {
-    setCompactDaysComparison(null)
-  }
-
   if (loadError) {
     return <p role="alert">לא ניתן לטעון את השיבוץ: {loadError}</p>
   }
@@ -570,7 +512,6 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
       {actionError && <p role="alert" className="banner banner-danger">{actionError}</p>}
       {exportError && <p role="alert" className="banner banner-danger">לא ניתן לייצא: {exportError}</p>}
       {fiftyFiftyError && <p role="alert" className="banner banner-danger">{fiftyFiftyError}</p>}
-      {compactDaysError && <p role="alert" className="banner banner-danger">{compactDaysError}</p>}
 
       {review.outdated && (
         <div className="banner banner-warning">
@@ -617,18 +558,11 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
         <button type="button" className="btn btn-secondary" disabled={fiftyFiftyBusy} onClick={() => void handleTry5050()}>
           {fiftyFiftyBusy ? 'מריץ…' : 'נסה חלוקה של חצי חצי'}
         </button>
-        <button type="button" className="btn btn-secondary" disabled={compactDaysBusy} onClick={() => void handleTryCompactDays()}>
-          {compactDaysBusy ? 'מריץ…' : 'נסה ימים קומפקטיים'}
-        </button>
       </div>
 
       {fiftyFiftyComparison && (
         <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <h3 style={{ fontSize: 16, fontWeight: 700 }}>השוואה: שיבוץ נוכחי לעומת חצי חצי</h3>
-          <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-muted)' }}>
-            ההשוואה הזו וההשוואה של ימים קומפקטיים הן כל אחת לעומת השיבוץ הנוכחי בנפרד -- בחירה
-            באחת מהן מחליפה את השיבוץ הנוכחי; אין אפשרות לשלב ביניהן בשלב זה.
-          </p>
           <table className="app-table">
             <thead>
               <tr><th></th><th>נוכחי</th><th>חצי חצי</th></tr>
@@ -685,69 +619,6 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
               בחר בחלוקת חצי חצי
             </button>
             <button type="button" className="btn btn-text btn-sm" disabled={fiftyFiftyBusy} onClick={handleKeepCurrent}>
-              השאר את השיבוץ הנוכחי
-            </button>
-          </div>
-        </section>
-      )}
-
-      {compactDaysComparison && (
-        <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <h3 style={{ fontSize: 16, fontWeight: 700 }}>השוואה: מקסימום שיעורים לעומת ימים קומפקטיים</h3>
-          <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-muted)' }}>
-            ההשוואה הזו וההשוואה של חצי חצי הן כל אחת לעומת השיבוץ הנוכחי בנפרד -- בחירה באחת
-            מהן מחליפה את השיבוץ הנוכחי; אין אפשרות לשלב ביניהן בשלב זה.
-          </p>
-          <table className="app-table">
-            <thead>
-              <tr><th></th><th>מקסימום שיעורים</th><th>ימים קומפקטיים</th></tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>שיעורים בסך הכל</td>
-                <td>{compactDaysComparison.max_lessons?.total_lessons ?? '--'}</td>
-                <td>{compactDaysComparison.compact_days.total_lessons}</td>
-              </tr>
-              <tr>
-                <td>דקות הוראה בסך הכל</td>
-                <td>{compactDaysComparison.max_lessons?.total_teaching_minutes ?? '--'}</td>
-                <td>{compactDaysComparison.compact_days.total_teaching_minutes ?? '--'}</td>
-              </tr>
-              <tr>
-                <td>דקות נסיעה לבד</td>
-                <td>{compactDaysComparison.max_lessons?.solo_drive_minutes ?? '--'}</td>
-                <td>{compactDaysComparison.compact_days.solo_drive_minutes ?? '--'}</td>
-              </tr>
-              <tr>
-                <td>דקות המתנה</td>
-                <td>{compactDaysComparison.max_lessons?.idle_minutes ?? '--'}</td>
-                <td>{compactDaysComparison.compact_days.idle_minutes ?? '--'}</td>
-              </tr>
-              <tr>
-                <td>אחוז זמן בהוראה</td>
-                <td>{formatRatio(compactDaysComparison.max_lessons?.teaching_share ?? null)}</td>
-                <td>{formatRatio(compactDaysComparison.compact_days.teaching_share)}</td>
-              </tr>
-              <tr>
-                <td>תלמידים ללא שיעור</td>
-                <td>
-                  {(compactDaysComparison.max_lessons?.zero_lesson_student_ids ?? [])
-                    .map((id) => studentLabel(id, studentNames[id]))
-                    .join(', ') || 'אין'}
-                </td>
-                <td>
-                  {compactDaysComparison.compact_days.zero_lesson_student_ids
-                    .map((id) => studentLabel(id, studentNames[id]))
-                    .join(', ') || 'אין'}
-                </td>
-              </tr>
-            </tbody>
-          </table>
-          <div style={{ display: 'flex', gap: 10 }}>
-            <button type="button" className="btn btn-primary btn-sm" disabled={compactDaysBusy} onClick={() => void handleChooseCompactDays()}>
-              בחר בימים קומפקטיים
-            </button>
-            <button type="button" className="btn btn-text btn-sm" disabled={compactDaysBusy} onClick={handleKeepCurrentInsteadOfCompactDays}>
               השאר את השיבוץ הנוכחי
             </button>
           </div>
