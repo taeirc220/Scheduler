@@ -438,12 +438,34 @@ export interface UnscheduledItem {
   detail: string
 }
 
+// Per-day and weekly compactness metrics (SPEC §6.2 item 3, added 2026-11-16): first lesson
+// start, last lesson end, teaching minutes, idle minutes, minutes driving alone, and the share
+// of the day spent teaching -- shown so the instructor can judge a schedule directly, under
+// either objective mode.
+export interface DayMetrics {
+  day: number
+  first_start: number
+  last_end: number
+  teaching_minutes: number
+  idle_minutes: number
+  solo_drive_minutes: number
+  teaching_share: number | null // null only for a degenerate zero-span day, never a real one
+}
+
+export interface WeekMetrics {
+  days: DayMetrics[] // only days with >=1 lesson, sorted by day
+  total_teaching_minutes: number
+  total_idle_minutes: number
+  total_solo_drive_minutes: number
+}
+
 export interface ReviewData extends SolveResultSummary {
   partial: boolean
   lessons: ReviewLesson[]
   unscheduled: UnscheduledItem[]
   driving_tests: DrivingTest[]
   outdated: boolean
+  week_metrics: WeekMetrics
 }
 
 // Plain-string error codes the edit endpoints raise directly (main.py), outside rules.validate()

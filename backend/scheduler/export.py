@@ -13,6 +13,7 @@ from openpyxl.worksheet.page import PageMargins
 from openpyxl.worksheet.pagebreak import Break
 from openpyxl.worksheet.worksheet import Worksheet
 
+from scheduler.day_metrics import WeekMetrics, compute_week_metrics
 from scheduler.models import (
     DAY_HEADERS,
     DrivingTest,
@@ -46,6 +47,9 @@ _REASON_LABELS = {
     "LOCATION_UNVERIFIED": "מיקום לא אומת",
     "OUTSIDE_WORKING_HOURS": "כל האפשרויות יוצאות משעות העבודה",
     "NO_FREE_SLOT": "לא נמצא מקום פנוי -- האפשרויות הפנויות הלכו לשיעורים בעלי ערך גבוה יותר",
+    # SPEC §6.2 (2026-11-16): the cost-aware objective's own version of NO_FREE_SLOT -- a legal
+    # slot existed, but its driving/waiting/lateness cost outweighed the lesson's own value.
+    "NOT_WORTH_THE_COST": "נמצאה אפשרות, אבל הנסיעה וההמתנה שהיא גוררת לא הצדיקו את השיעור הזה",
 }
 _DETAIL_LABELS = {"mall": "קניון", "school": "בית ספר"}
 
@@ -367,6 +371,31 @@ def _print_view_sheet(
 _STATUS_LABELS = {"OPTIMAL": "אופטימלי (הוכח שאין טוב יותר)", "FEASIBLE": "תקין"}
 
 
+def _day_metrics_sheet(workbook: Workbook, metrics: WeekMetrics) -> None:
+    """Per-day compactness metrics (SPEC §6.2 item 3, added 2026-11-16): first lesson start,
+    last lesson end, teaching minutes, idle minutes, minutes driving alone, and the share of
+    the day spent teaching -- so the instructor can judge a schedule directly, under either
+    objective mode, not just by eyeballing the weekly sheet."""
+    sheet = workbook.create_sheet("מדדי יום")
+    _write_header(sheet, (
+        "יום", "תחילת היום", "סיום היום", "דקות הוראה", "דקות המתנה", "דקות נסיעה לבד",
+        "אחוז הוראה מהיום",
+    ))
+    for day in metrics.days:
+        share = f"{round(day.teaching_share * 100)}%" if day.teaching_share is not None else ""
+        sheet.append((
+            DAY_HEADERS[day.day].removeprefix("יום "), _format_time(day.first_start),
+            _format_time(day.last_end), day.teaching_minutes, day.idle_minutes,
+            day.solo_drive_minutes, share,
+        ))
+    sheet.append((
+        "סך הכל", "", "", metrics.total_teaching_minutes, metrics.total_idle_minutes,
+        metrics.total_solo_drive_minutes, "",
+    ))
+    for cell in sheet[sheet.max_row]:
+        cell.font = Font(bold=True)
+
+
 def _run_details_sheet(
     workbook: Workbook, result: SolveResult, settings: Settings, week_start: date,
     deterministic_time_used: float, wall_seconds: float | None,
@@ -450,6 +479,7 @@ def build_workbook(
         workbook, result.schedule, settings, week_start, parsed.students, places_by_id,
         driving_tests,
     )
+    _day_metrics_sheet(workbook, compute_week_metrics(result.schedule, settings, travel_minutes))
     _run_details_sheet(
         workbook, result, settings, week_start, deterministic_time_used, wall_seconds,
         home_resolutions, students_by_id, generated_at,

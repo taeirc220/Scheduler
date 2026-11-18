@@ -10,6 +10,8 @@ from fastapi import FastAPI, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, model_validator
 
 from scheduler import export
+from scheduler.day_metrics import DayMetrics, WeekMetrics, compute_week_metrics
+from scheduler.fairness_state import boost_for, save_fairness_state, update_after_export
 from scheduler.fifty_fifty import FiftyFiftyResult, schedule_metrics, solve_5050
 from scheduler.geo import GeoError
 from scheduler.geo_quality import is_pickable_result, normalize, precision_label
@@ -51,7 +53,14 @@ from scheduler.routing import (
     week_routing_from_resolutions,
 )
 from scheduler.rules import TravelMinutes, drive_minutes, validate
-from scheduler.session import LESSON_TYPE_MODES_FILE, PLACES_FILE, next_sunday, session
+from scheduler.session import (
+    FAIRNESS_STATE_FILE,
+    LESSON_TYPE_MODES_FILE,
+    PLACES_FILE,
+    default_settings_overrides,
+    next_sunday,
+    session,
+)
 from scheduler.solver import Candidate, build_candidates
 from scheduler.solver import solve as solve_schedule
 
@@ -673,10 +682,15 @@ def _run_solve(
         # on_checkpoint (SPEC §12 M4 scope note, layer 3): published after every completed
         # tier, so GET /api/review can serve the latest checkpoint while this is still running,
         # and a killed job still leaves the last good schedule in the session, not nothing.
+        # fairness_boost_by_student (SPEC §6.2) is harmless to pass even under the legacy
+        # objective -- it's only read when objective_mode is "cost_aware".
+        fairness_boost_by_student = boost_for(
+            session.fairness_state, settings.fairness_boost_per_missed_week,
+        )
         session.solve_result = solve_schedule(
             parsed, settings, travel_minutes, week.location_for, locked_lessons,
             on_checkpoint=lambda checkpoint: setattr(session, "solve_result", checkpoint),
-            driving_tests=driving_tests,
+            driving_tests=driving_tests, fairness_boost_by_student=fairness_boost_by_student,
         )
         _log_any_rule_violations(session.solve_result.schedule, parsed, settings, travel_minutes)
         session.solve_status = "done"
@@ -726,8 +740,13 @@ def _run_solve_5050(
 
 
 def _build_solve_inputs() -> tuple[ParseResult, Settings, dict]:
+    """Shared by the main solve and the 50/50 comparison (SPEC §6.2's condition 4: 50/50 must
+    compare against the same objective as the default solve, so this is the one place that
+    decides it, for both)."""
     parsed = _effective_parsed()
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = Settings(
+        working_hours=_effective_working_hours(), **default_settings_overrides(),
+    )
     places = dict(session.places)
     return parsed, settings, places
 
@@ -850,6 +869,23 @@ def _unscheduled_dict(item: Unscheduled) -> dict:
     return {"student_id": item.student_id, "reason": item.reason, "detail": item.detail}
 
 
+def _day_metrics_dict(day: DayMetrics) -> dict:
+    return {
+        "day": day.day, "first_start": day.first_start, "last_end": day.last_end,
+        "teaching_minutes": day.teaching_minutes, "idle_minutes": day.idle_minutes,
+        "solo_drive_minutes": day.solo_drive_minutes, "teaching_share": day.teaching_share,
+    }
+
+
+def _week_metrics_dict(metrics: WeekMetrics) -> dict:
+    return {
+        "days": [_day_metrics_dict(day) for day in metrics.days],
+        "total_teaching_minutes": metrics.total_teaching_minutes,
+        "total_idle_minutes": metrics.total_idle_minutes,
+        "total_solo_drive_minutes": metrics.total_solo_drive_minutes,
+    }
+
+
 @app.get("/api/review")
 def review() -> dict:
     """SPEC §2 step 6: the solved week. Also serves the latest checkpoint while a solve is
@@ -861,6 +897,7 @@ def review() -> dict:
     result = session.solve_result
     settings = Settings(working_hours=_effective_working_hours())
     places_by_id = {entry.place_id: entry for entry in session.places.values()}
+    travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
     return {
         **_solve_result_dict(),
         "partial": session.solve_status == "running",
@@ -871,6 +908,9 @@ def review() -> dict:
             for index, test in enumerate(session.driving_tests)
         ],
         "outdated": session.schedule_outdated,
+        "week_metrics": _week_metrics_dict(
+            compute_week_metrics(result.schedule, settings, travel_minutes),
+        ),
     }
 
 
@@ -885,6 +925,21 @@ def export_workbook() -> Response:
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else (
         lambda origin, destination: None
     )
+
+    # Cross-week fairness rotation (SPEC §6.2, added 2026-11-16): counted once per week, at
+    # export, keyed by week_start -- re-exporting the same week's workbook is a no-op
+    # (update_after_export returns the same state unchanged). A test-only student (SPEC §6.5)
+    # counts as missed here too, same as the fairness objective itself never treating a test as
+    # a real lesson.
+    scheduled_student_ids = {
+        lesson.student_id for lesson in session.solve_result.schedule.lessons
+    }
+    session.fairness_state = update_after_export(
+        session.fairness_state, week_start.isoformat(),
+        all_student_ids={student.id for student in session.parsed.students},
+        scheduled_student_ids=scheduled_student_ids,
+    )
+    save_fairness_state(FAIRNESS_STATE_FILE, session.fairness_state)
     data = export.build_workbook(
         session.parsed,
         session.solve_result,
@@ -1326,7 +1381,10 @@ class AddLesson(BaseModel):
 def add_lesson(body: AddLesson) -> dict:
     """SPEC §8 "add a lesson from the unscheduled list": the instructor picks which pickup
     place and when; everything else (A1/A2's required drop-off, H1/H2/H5/H6...) is derived and
-    then re-checked by validate(), same as any other edit."""
+    then re-checked by validate(), same as any other edit. Locked automatically (SPEC §6.2,
+    2026-11-16): a lesson the instructor deliberately added back is kept on every later
+    re-solve regardless of the cost-aware objective's own cost/value weighing, exactly like
+    any other H4 lock -- never silently dropped again as "not worth it.\""""
     schedule = _get_schedule()
     student = _find_student(body.student_id)
     required_drop = drop_place_for(body.lesson_type, body.pickup)
@@ -1341,7 +1399,7 @@ def add_lesson(body: AddLesson) -> dict:
     duration = settings.minutes_for(body.lesson_type)
     new_lesson = Lesson(
         student_id=student.id, day=body.day, start=body.start, end=body.start + duration,
-        lesson_type=body.lesson_type, pickup=pickup_location, drop=drop_location,
+        lesson_type=body.lesson_type, pickup=pickup_location, drop=drop_location, locked=True,
     )
     _reject_if_invalid(_apply_edit((*schedule.lessons, new_lesson)))
     return review()

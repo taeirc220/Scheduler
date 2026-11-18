@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 import scheduler.main as main_module
+from scheduler.fairness_state import FairnessState
 from scheduler.geo import GeoError, GeoResult, MatrixResult
 from scheduler.geo_quality import Verdict, normalize
 from scheduler.lesson_type_prefs import load_lesson_type_modes
@@ -674,6 +675,30 @@ def test_review_after_a_solve_lists_lessons_and_unscheduled_and_is_not_partial(m
     assert "deterministic_time_used" in body
 
 
+def test_review_includes_week_metrics(monkeypatch):
+    # SPEC §6.2 item 3 (2026-11-16): per-day and weekly compactness metrics, so the instructor
+    # can judge the schedule directly on the Review screen.
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    body = client.get("/api/review").json()
+
+    metrics = body["week_metrics"]
+    assert set(metrics) == {
+        "days", "total_teaching_minutes", "total_idle_minutes", "total_solo_drive_minutes",
+    }
+    assert len(metrics["days"]) == 1  # both students share day 0 in this fixture
+    day = metrics["days"][0]
+    assert set(day) == {
+        "day", "first_start", "last_end", "teaching_minutes", "idle_minutes",
+        "solo_drive_minutes", "teaching_share",
+    }
+    assert day["teaching_minutes"] == metrics["total_teaching_minutes"]
+
+
 def test_review_lesson_labels_show_the_specific_schools_name(monkeypatch):
     _solve_school_student_and_home_student(monkeypatch)
     body = client.get("/api/review").json()
@@ -1116,6 +1141,25 @@ def test_add_lesson_succeeds_for_a_day_freed_up_by_a_delete(monkeypatch):
     assert len(response.json()["lessons"]) == 2
     added = next(lesson for lesson in response.json()["lessons"] if lesson["day"] == 1)
     assert (added["start"], added["pickup"], added["drop"]) == (480, "HOME", "HOME")
+
+
+def test_add_lesson_is_locked_automatically(monkeypatch):
+    # SPEC §6.2 (2026-11-16): a lesson the instructor adds back by hand is always kept
+    # regardless of cost -- enforced the same way as any other H4 lock, by being locked
+    # automatically on creation.
+    _solve_one_student_two_windows(monkeypatch)
+    lessons = client.get("/api/review").json()["lessons"]
+    day1_index = next(i for i, lesson in enumerate(lessons) if lesson["day"] == 1)
+    client.delete(f"/api/review/lessons/{day1_index}")
+
+    response = client.post(
+        "/api/review/add",
+        json={"student_id": "S1", "lesson_type": "STANDARD", "day": 1, "start": 480,
+             "pickup": "HOME"},
+    )
+
+    added = next(lesson for lesson in response.json()["lessons"] if lesson["day"] == 1)
+    assert added["locked"] is True
 
 
 def test_add_lesson_for_unknown_student_is_404(monkeypatch):
@@ -1769,11 +1813,52 @@ def test_export_without_a_solve_result_is_400():
     assert response.status_code == 400
 
 
-def test_export_returns_an_xlsx_workbook_named_with_the_week_start(monkeypatch):
+def _solve_two_students_with_no_places(monkeypatch):
+    # _set_minimal_ready_session() deliberately leaves session.places and
+    # session.lesson_type_modes as-is (SPEC §5.2/§6.3: both survive a reset, remembered across
+    # weeks) -- cleared here so neither an unresolvable mall-drop nor a leftover DOUBLE_ONLY
+    # mode from an earlier test run can make a student unschedulable in a test that needs both
+    # students scheduled as STANDARD.
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    session.places = {}
+    session.lesson_type_modes = {}
+    client.post("/api/solve")
+    _wait_for_solve()
+
+
+def test_export_updates_the_fairness_state_keyed_by_week_start(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "FAIRNESS_STATE_FILE", tmp_path / "fairness.json")
+    session.fairness_state = FairnessState()
+    _solve_two_students_with_no_places(monkeypatch)
+    week_start = client.get("/api/working-hours").json()["week_start"]
+
+    client.get("/api/export")
+
+    assert session.fairness_state.last_counted_week_start == week_start
+    assert session.fairness_state.consecutive_missed_weeks.get("S1") == 0
+    assert session.fairness_state.consecutive_missed_weeks.get("S2") == 0
+
+
+def test_exporting_the_same_week_twice_does_not_double_count(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "FAIRNESS_STATE_FILE", tmp_path / "fairness.json")
+    session.fairness_state = FairnessState()
+    _solve_two_students_with_no_places(monkeypatch)
+
+    client.get("/api/export")
+    first = dict(session.fairness_state.consecutive_missed_weeks)
+    client.get("/api/export")
+
+    assert session.fairness_state.consecutive_missed_weeks == first
+
+
+def test_export_returns_an_xlsx_workbook_named_with_the_week_start(monkeypatch, tmp_path):
     import io
 
     from openpyxl import load_workbook
 
+    monkeypatch.setattr(main_module, "FAIRNESS_STATE_FILE", tmp_path / "fairness.json")
     _solve_two_students(monkeypatch)
     week_start = client.get("/api/working-hours").json()["week_start"]
 
@@ -1786,7 +1871,7 @@ def test_export_returns_an_xlsx_workbook_named_with_the_week_start(monkeypatch):
     assert f"schedule_{week_start}.xlsx" in response.headers["content-disposition"]
     workbook = load_workbook(io.BytesIO(response.content))
     assert set(workbook.sheetnames) == {
-        'לו"ז שבועי', "לפי תלמיד", "לא שובצו", "תצוגה להדפסה", "הודעות", "פרטי הרצה",
+        'לו"ז שבועי', "לפי תלמיד", "לא שובצו", "תצוגה להדפסה", "הודעות", "מדדי יום", "פרטי הרצה",
     }
 
 
@@ -2126,10 +2211,15 @@ def test_toggling_a_window_after_a_solve_marks_the_schedule_outdated(monkeypatch
     assert client.get("/api/review").json()["outdated"] is True
 
 
-def test_changing_lesson_type_mode_after_a_solve_marks_the_schedule_outdated(monkeypatch):
+def test_changing_lesson_type_mode_after_a_solve_marks_the_schedule_outdated(
+    monkeypatch, tmp_path,
+):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
     _solve_two_students(monkeypatch)
     client.post("/api/requests/S1/lesson-type", json={"mode": "DOUBLE_ONLY"})
     assert client.get("/api/review").json()["outdated"] is True
+    # Reset to AUTO so this doesn't leak into a later test via the shared in-memory dict.
+    client.post("/api/requests/S1/lesson-type", json={"mode": "AUTO"})
 
 
 def test_changing_day_hours_after_a_solve_marks_the_schedule_outdated(monkeypatch):

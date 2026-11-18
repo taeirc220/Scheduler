@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
+from scheduler.fairness_state import FairnessState, load_fairness_state
 from scheduler.fifty_fifty import FiftyFiftyResult
 from scheduler.lesson_type_prefs import load_lesson_type_modes
 from scheduler.models import DrivingTest, LessonTypeMode, ParseResult, SolveResult, WorkingRange
@@ -48,6 +49,34 @@ LESSON_TYPE_MODES_FILE = Path(os.environ.get(
     Path(__file__).resolve().parents[2] / "data" / "lesson_type_modes.json",
 ))
 
+# The production objective (SPEC §6.2, default reverted 2026-11-18): "legacy". The "cost_aware"
+# ("light" profile) objective remains in the code as an experimental, opt-in-only setting via
+# this env var -- never a screen the instructor sees. On the real roster's real file (107
+# candidates), its warm-started stage-1 pass does not reach FEASIBLE within its wall-clock cap
+# even after fixing the hint/floor formula mismatch (see `cost_aware_score_from_lessons`'s
+# docstring), so it isn't ready for day-to-day use; see SPEC §6.2's "Known limits" note.
+OBJECTIVE_MODE = os.environ.get("OBJECTIVE_MODE", "legacy")
+LIGHT_PROFILE_OVERRIDES = {
+    "solo_drive_cost_per_minute": 1.0, "idle_cost_per_minute": 0.15,
+    "day_end_cost_per_minute": 0.05,
+}
+
+
+def default_settings_overrides() -> dict:
+    """The objective_mode (and, for cost_aware, the cost weights) every solve -- the main one
+    and the 50/50 comparison alike, since both build their Settings from this same function --
+    uses by default (SPEC §6.2)."""
+    if OBJECTIVE_MODE == "cost_aware":
+        return {"objective_mode": "cost_aware", **LIGHT_PROFILE_OVERRIDES}
+    return {"objective_mode": OBJECTIVE_MODE}
+
+# Cross-week fairness rotation state (SPEC §6.2, added 2026-11-16): ID-only and non-personal
+# (a student ID and a missed-week count), same persistence basis as the two files above.
+FAIRNESS_STATE_FILE = Path(os.environ.get(
+    "FAIRNESS_STATE_FILE",
+    Path(__file__).resolve().parents[2] / "data" / "schedule_fairness_state.json",
+))
+
 
 @dataclass
 class Session:
@@ -66,6 +95,12 @@ class Session:
     # upload state below.
     lesson_type_modes: dict[str, LessonTypeMode] = field(
         default_factory=lambda: load_lesson_type_modes(LESSON_TYPE_MODES_FILE),
+    )
+    # Cross-week fairness rotation state (SPEC §6.2, added 2026-11-16): like
+    # lesson_type_modes above, loaded at startup, saved on every change, and NOT cleared by
+    # reset() -- it tracks missed weeks across uploads, not this week's own input.
+    fairness_state: FairnessState = field(
+        default_factory=lambda: load_fairness_state(FAIRNESS_STATE_FILE),
     )
     # Working hours (SPEC §5.1): a default week (Sun-Thu) and the Friday toggle/hours are the
     # instructor's own settings, not the upload's -- they survive a fresh upload ("pre-filled

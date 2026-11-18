@@ -683,6 +683,40 @@ def test_no_free_slot_reason():
     assert result.unscheduled[0].reason == "NO_FREE_SLOT"
 
 
+def test_no_free_slot_reason_when_best_option_has_positive_net_value():
+    # SPEC §7, split 2026-11-17: both students want the exact same zero-travel slot, so the
+    # loser's best candidate has a clearly positive net value (duration minus zero cost) -- this
+    # is pure time-overlap scarcity, not a cost decision, so it gets legacy's own NO_FREE_SLOT.
+    student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 540, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    settings = _settings(objective_mode="cost_aware")
+    result = solve(_parsed(student1, student2), settings, _fixed_travel(0), locations)
+    assert len(result.unscheduled) == 1
+    assert result.unscheduled[0].reason == "NO_FREE_SLOT"
+
+
+def test_not_worth_the_cost_reason_when_best_option_has_non_positive_net_value():
+    # SPEC §7, split 2026-11-17: the second student's only real candidate costs far more (a
+    # 400-minute solo drive) than it's worth -- a genuine value-vs-cost call, so it keeps
+    # NOT_WORTH_THE_COST.
+    s1 = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    s2 = _student("S2", [Window(0, 0, 1440, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{HOME.value}:S2"): 400,
+        (f"{HOME.value}:S2", f"{HOME.value}:S1"): 400,
+    })
+    settings = _settings(objective_mode="cost_aware")
+    result = solve(_parsed(s1, s2), settings, travel, locations)
+    assert len(result.unscheduled) == 1
+    assert result.unscheduled[0].reason == "NOT_WORTH_THE_COST"
+
+
 def test_fully_scheduled_student_has_no_unscheduled_entry():
     student = _student("S1", [Window(0, 480, 600, (HOME,))])
     locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
@@ -1261,3 +1295,150 @@ def test_parsed_without_test_followups_is_a_no_op_with_no_tests():
     student = _student("S1", [Window(0, 480, 540, (HOME,))])
     parsed = _parsed(student)
     assert scheduler.solver._parsed_without_test_followups(parsed, ()) is parsed
+
+
+# --- Cost-aware objective (SPEC §6.2, added 2026-11-16) -------------------------------------
+
+
+def test_cost_aware_drops_a_lesson_whose_solo_drive_outweighs_its_value():
+    s1 = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    s2 = _student("S2", [Window(0, 0, 1440, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{HOME.value}:S2"): 400,
+        (f"{HOME.value}:S2", f"{HOME.value}:S1"): 400,
+    })
+    settings = _settings(objective_mode="cost_aware")
+    result = solve(_parsed(s1, s2), settings, travel, locations)
+    assert len(result.schedule.lessons) == 1  # the 2nd student is only reachable via a 400-
+                                               # minute solo drive, worth far less than one lesson
+
+
+def test_cost_aware_keeps_a_lesson_whose_solo_drive_is_cheap():
+    s1 = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    s2 = _student("S2", [Window(0, 0, 1440, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{HOME.value}:S2"): 5,
+        (f"{HOME.value}:S2", f"{HOME.value}:S1"): 5,
+    })
+    settings = _settings(objective_mode="cost_aware")
+    result = solve(_parsed(s1, s2), settings, travel, locations)
+    assert len(result.schedule.lessons) == 2  # a 5-minute solo drive is cheap -- worth it
+
+
+def test_legacy_mode_keeps_both_students_regardless_of_solo_drive_cost():
+    # Contrast with the cost-aware test above: legacy's objective has no notion of cost at all,
+    # so the same expensive-drive scenario still schedules everyone it can (unchanged
+    # behaviour -- this is the regression check that legacy mode wasn't touched).
+    s1 = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    s2 = _student("S2", [Window(0, 0, 1440, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{HOME.value}:S2"): 400,
+        (f"{HOME.value}:S2", f"{HOME.value}:S1"): 400,
+    })
+    result = solve(_parsed(s1, s2), _settings(), travel, locations)
+    assert len(result.schedule.lessons) == 2
+
+
+def test_cost_aware_prefers_a_first_lesson_for_someone_over_a_second_for_someone_else():
+    # SPEC §6.2: "everyone gets a first lesson before anyone gets a second". Day 0 has plenty
+    # of working time and only S1 offers it (a trivial 1st lesson for S1, no competition). Day 1
+    # has exactly 60 minutes of working time -- room for exactly one STANDARD lesson -- and
+    # both S1 and S2 offer it: S1's as a 2nd lesson, S2's as a 1st. With equal, zero travel
+    # everywhere, S2's 1st (full value) must outweigh S1's 2nd (decayed value), so S2 gets
+    # day 1's only slot and S1 stays at one lesson total.
+    s1 = _student("S1", [Window(0, 0, 1440, (HOME,)), Window(1, 0, 60, (HOME,))])
+    s2 = _student("S2", [Window(1, 0, 60, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    settings = _settings(
+        objective_mode="cost_aware",
+        working_hours={0: DayHours(0, 1440), 1: DayHours(0, 60)},
+    )
+    result = solve(_parsed(s1, s2), settings, _fixed_travel(0), locations)
+    counts = {}
+    for lesson in result.schedule.lessons:
+        counts[lesson.student_id] = counts.get(lesson.student_id, 0) + 1
+    assert counts.get("S1") == 1
+    assert counts.get("S2") == 1
+
+
+def test_cost_aware_result_is_never_worse_than_legacy_under_its_own_formula():
+    # SPEC §6.2 (2026-11-16 search-quality fix): best-of-three adds legacy's own schedule as a
+    # hinted variant with a hard floor, so the cost-aware result can never score worse (under
+    # its own formula) than legacy's own schedule would -- checked end to end (after stage 2),
+    # not just at stage 1.
+    from scheduler.solver import cost_aware_score_from_lessons
+
+    s1 = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    s2 = _student("S2", [Window(0, 0, 1440, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{HOME.value}:S2"): 50,
+        (f"{HOME.value}:S2", f"{HOME.value}:S1"): 50,
+    })
+    cost_aware_settings = _settings(objective_mode="cost_aware")
+    legacy_result = solve(_parsed(s1, s2), _settings(), travel, locations)
+    cost_aware_result = solve(_parsed(s1, s2), cost_aware_settings, travel, locations)
+
+    legacy_score = cost_aware_score_from_lessons(
+        tuple(legacy_result.schedule.lessons), cost_aware_settings, travel, None,
+    )
+    cost_aware_score = cost_aware_score_from_lessons(
+        tuple(cost_aware_result.schedule.lessons), cost_aware_settings, travel, None,
+    )
+    assert cost_aware_score >= legacy_score
+
+
+# --- Cost-aware repair pass (SPEC §6.2, added 2026-11-16) -----------------------------------
+
+
+def test_repair_pass_is_a_no_op_for_legacy_mode():
+    from scheduler.solver import repair_cost_aware_result
+
+    s1 = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    settings = _settings()  # legacy
+    result = solve(_parsed(s1), settings, _fixed_travel(0), locations)
+
+    repaired = repair_cost_aware_result(
+        result, _parsed(s1), settings, _fixed_travel(0), locations,
+    )
+    assert repaired is result
+
+
+def test_repair_pass_never_makes_the_result_worse():
+    from scheduler.solver import cost_aware_score_from_lessons, repair_cost_aware_result
+
+    s1 = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    s2 = _student("S2", [Window(0, 0, 1440, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{HOME.value}:S2"): 400,
+        (f"{HOME.value}:S2", f"{HOME.value}:S1"): 400,
+    })
+    settings = _settings(objective_mode="cost_aware")
+    parsed = _parsed(s1, s2)
+    result = solve(parsed, settings, travel, locations)
+    before_score = cost_aware_score_from_lessons(
+        tuple(result.schedule.lessons), settings, travel, None,
+    )
+
+    repaired = repair_cost_aware_result(result, parsed, settings, travel, locations)
+    after_score = cost_aware_score_from_lessons(
+        tuple(repaired.schedule.lessons), settings, travel, None,
+    )
+    assert after_score >= before_score

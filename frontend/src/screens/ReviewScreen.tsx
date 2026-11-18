@@ -625,6 +625,15 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
         </section>
       )}
 
+      <section className="card">
+        <h3 style={{ fontSize: 16, fontWeight: 700, margin: '0 0 10px' }}>סך הכל השבוע</h3>
+        <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', fontSize: 14 }}>
+          <span>הוראה: {review.week_metrics.total_teaching_minutes} דק&apos;</span>
+          <span>המתנה: {review.week_metrics.total_idle_minutes} דק&apos;</span>
+          <span>נסיעה לבד: {review.week_metrics.total_solo_drive_minutes} דק&apos;</span>
+        </div>
+      </section>
+
       {review.driving_tests.length > 0 && (
         <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <h3 style={{ fontSize: 16, fontWeight: 700 }}>טסטים השבוע</h3>
@@ -668,9 +677,24 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
 
       {[...byDay.entries()]
         .sort(([a], [b]) => a - b)
-        .map(([day, entries]) => (
+        .map(([day, entries]) => {
+          const dayMetrics = review.week_metrics.days.find((d) => d.day === day)
+          return (
           <section key={day} className="card" style={{ padding: 0, overflow: 'hidden' }}>
-            <h3 style={{ fontSize: 16, fontWeight: 700, padding: '16px 18px 0' }}>יום {DAY_LABELS[day]}</h3>
+            <div style={{ padding: '16px 18px 0', display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <h3 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>יום {DAY_LABELS[day]}</h3>
+              {dayMetrics && (
+                <span style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
+                  <TimeRange start={dayMetrics.first_start} end={dayMetrics.last_end} />
+                  {' · '}הוראה: {dayMetrics.teaching_minutes} דק&apos;
+                  {' · '}המתנה: {dayMetrics.idle_minutes} דק&apos;
+                  {' · '}נסיעה לבד: {dayMetrics.solo_drive_minutes} דק&apos;
+                  {dayMetrics.teaching_share !== null && (
+                    <>{' · '}{Math.round(dayMetrics.teaching_share * 100)}% מהיום בהוראה</>
+                  )}
+                </span>
+              )}
+            </div>
             <table className="app-table" style={{ marginTop: 8 }}>
               <thead>
                 <tr>
@@ -707,7 +731,8 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
               </tbody>
             </table>
           </section>
-        ))}
+          )
+        })}
 
       {failures.length > 0 && (
         <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
