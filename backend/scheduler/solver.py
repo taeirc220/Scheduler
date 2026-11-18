@@ -94,8 +94,18 @@ def cost_aware_score_from_lessons(
     and any script scoring an arbitrary schedule under a given profile (e.g. a search-quality
     check comparing two objective modes' results against the same formula). Not underscored,
     unlike this module's other internals: scripts/ tools are meant to import this directly.
-    Chain-leg overage is approximated as 0 here -- the lowest-weighted cost term, and not worth
-    a second full leg-time recomputation outside the model that actually optimises it."""
+
+    Must match `_build_stage1_model`'s in-model `tier_fairness` expression exactly, term for
+    term (2026-11-18 bugfix): when this score becomes `cost_floor_value`, it's wired into a hard
+    `tier_fairness >= cost_floor_value` constraint that the warm-start hint itself must satisfy.
+    An earlier version approximated chain-leg overage as 0 here (the lowest-weighted cost term,
+    saving a second full leg-time recomputation outside the model) -- but that makes the floor
+    systematically *higher* than what the in-model expression can ever assign to that same
+    schedule whenever it has any chained leg over `transfer_target_minutes`, which the real
+    roster's legacy schedule always does: the floor became unreachable, CP-SAT's warm-started
+    search could never even validate the hint as FEASIBLE, and the pass silently fell back to
+    the floor's own (lower-valued) schedule every time. Confirmed on the real file: the same
+    21-lesson schedule scored 86795 in-model vs. 92825 by this function pre-fix."""
     boost_by_student = fairness_boost_by_student or {}
     by_day: dict[int, list[Lesson]] = defaultdict(list)
     real_lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
@@ -106,11 +116,15 @@ def cost_aware_score_from_lessons(
 
     solo_minutes = 0.0
     idle_minutes = 0.0
+    chain_overage_minutes = 0.0
     span_minutes = 0
     for day_lessons in by_day.values():
         span_minutes += day_lessons[-1].end - day_lessons[0].start
         for previous, current in zip(day_lessons, day_lessons[1:], strict=False):
             if current.chained:
+                leg = drive_minutes(current.pickup, previous.drop, travel_minutes, settings)
+                if leg is not None:
+                    chain_overage_minutes += max(0, leg - settings.transfer_target_minutes)
                 continue
             drive = drive_minutes(previous.drop, current.pickup, travel_minutes, settings)
             if drive is None:
@@ -129,6 +143,7 @@ def cost_aware_score_from_lessons(
     cost = (
         _scaled(settings.solo_drive_cost_per_minute) * solo_minutes
         + _scaled(settings.idle_cost_per_minute) * idle_minutes
+        + _scaled(_CHAIN_OVERAGE_COST_PER_MINUTE) * chain_overage_minutes
         + _scaled(settings.day_end_cost_per_minute) * span_minutes
     )
     return round(value - cost)

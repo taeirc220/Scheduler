@@ -49,12 +49,13 @@ LESSON_TYPE_MODES_FILE = Path(os.environ.get(
     Path(__file__).resolve().parents[2] / "data" / "lesson_type_modes.json",
 ))
 
-# The production objective (SPEC §6.2, default changed 2026-11-18): "cost_aware" with the
-# "light" profile -- the one calibrated profile approved for production use (medium/strong
-# were deliberately not carried in; solve time on the real week was measured to grow steeply
-# with the cost weights). The legacy objective stays available only via this env var, never a
-# screen the instructor sees -- an ops-level fallback, not a day-to-day choice.
-OBJECTIVE_MODE = os.environ.get("OBJECTIVE_MODE", "cost_aware")
+# The production objective (SPEC §6.2, default reverted 2026-11-18): "legacy". The "cost_aware"
+# ("light" profile) objective remains in the code as an experimental, opt-in-only setting via
+# this env var -- never a screen the instructor sees. On the real roster's real file (107
+# candidates), its warm-started stage-1 pass does not reach FEASIBLE within its wall-clock cap
+# even after fixing the hint/floor formula mismatch (see `cost_aware_score_from_lessons`'s
+# docstring), so it isn't ready for day-to-day use; see SPEC §6.2's "Known limits" note.
+OBJECTIVE_MODE = os.environ.get("OBJECTIVE_MODE", "legacy")
 LIGHT_PROFILE_OVERRIDES = {
     "solo_drive_cost_per_minute": 1.0, "idle_cost_per_minute": 0.15,
     "day_end_cost_per_minute": 0.05,

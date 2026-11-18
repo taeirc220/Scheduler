@@ -80,7 +80,7 @@ function SolveScreen({ onDone }: SolveScreenProps) {
       <section className="card" style={{ maxWidth: 560, display: 'flex', flexDirection: 'column', gap: 14 }}>
         <h2 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>שיבוץ</h2>
         <p style={{ color: 'var(--color-text-muted)' }}>
-          ההגדרות אושרו. השיבוץ עשוי לקחת כ-7 דקות על שבוע אמיתי -- אפשר להשאיר אותו רץ ולחזור
+          ההגדרות אושרו. השיבוץ עשוי לקחת כ-8 דקות על שבוע אמיתי -- אפשר להשאיר אותו רץ ולחזור
           מאוחר יותר, אין צורך להישאר על המסך הזה.
         </p>
         <div>
@@ -110,7 +110,7 @@ function SolveScreen({ onDone }: SolveScreenProps) {
       <h2 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>שיבוץ</h2>
       <p role="status" style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0 }}>
         <ClockIcon />
-        מבצע שיבוץ… זה יכול לקחת כ-7 דקות על שבוע אמיתי, אפשר להשאיר את הדף הזה פתוח ברקע.
+        מבצע שיבוץ… זה יכול לקחת כ-8 דקות על שבוע אמיתי, אפשר להשאיר את הדף הזה פתוח ברקע.
       </p>
       <ProgressBar elapsedSeconds={status.elapsed_seconds} ceilingSeconds={status.ceiling_seconds} />
       {status.elapsed_seconds !== null && (
