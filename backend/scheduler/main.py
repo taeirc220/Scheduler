@@ -650,6 +650,35 @@ def _schedule_has_rule_violations(
     return bool(errors)
 
 
+def _split_locked_lessons_by_hours(
+    locked_lessons: tuple[Lesson, ...], parsed: ParseResult, settings: Settings,
+    travel_minutes: TravelMinutes | None,
+) -> tuple[tuple[Lesson, ...], tuple[str, ...]]:
+    """SPEC §8 resolve_partial (2026-11-19 instructor report): a locked lesson (H4) is held at
+    its own exact start with no re-check against the day's working hours, so if the instructor
+    narrows a day's hours (or adds a blocked range) after locking a lesson that was legal under
+    the old hours, carrying it forward unchanged into a partial re-solve would reproduce that
+    now-illegal lesson exactly. Auto-unlocks it instead (dropped from the locked set entirely,
+    so the re-solve is free to decide that student's day like any other unlocked candidate) --
+    only for `H6_OUTSIDE_HOURS` specifically; any other violation among the locked lessons is
+    left alone, for `_schedule_has_rule_violations`'s own final gate to catch as before. Returns
+    `(kept, auto_unlocked_student_ids)`."""
+    if not locked_lessons:
+        return locked_lessons, ()
+    issues = validate(Schedule(locked_lessons), parsed, settings, travel_minutes)
+    outside_hours = {
+        issue.student_id for issue in issues
+        if issue.severity == Severity.ERROR and issue.code == "H6_OUTSIDE_HOURS"
+        and issue.student_id is not None
+    }
+    if not outside_hours:
+        return locked_lessons, ()
+    kept = tuple(
+        lesson for lesson in locked_lessons if lesson.student_id not in outside_hours
+    )
+    return kept, tuple(sorted(outside_hours))
+
+
 def _prepare_week_and_travel(
     parsed: ParseResult, settings: Settings, places: dict,
     week_routing: WeekRouting | None, driving_tests: tuple[DrivingTest, ...],
@@ -850,6 +879,7 @@ def start_solve() -> dict:
         return {"error": "SOLVE_ALREADY_RUNNING", **_solve_status_dict()}
 
     session.solve_result = None  # a fresh solve, not a re-solve: no stale result to keep around
+    session.auto_unlocked_students = ()  # no locks carried over from a prior resolve, either
     _start_solve_thread()
     return _solve_status_dict()
 
@@ -950,6 +980,7 @@ def review() -> dict:
             for index, test in enumerate(session.driving_tests)
         ],
         "outdated": session.schedule_outdated,
+        "auto_unlocked_students": list(session.auto_unlocked_students),
         "week_metrics": _week_metrics_dict(
             compute_week_metrics(result.schedule, settings, travel_minutes),
         ),
@@ -1308,7 +1339,9 @@ def delete_lesson(index: int) -> dict:
 @app.post("/api/review/resolve")
 def resolve_partial() -> dict:
     """SPEC §8 re-solve: locked lessons held exactly, the rest re-optimised -- reuses
-    session.week_routing, so anything already resolved costs no further provider calls."""
+    session.week_routing, so anything already resolved costs no further provider calls. A
+    locked lesson that no longer fits the day's current working hours is auto-unlocked first
+    (2026-11-19, see `_split_locked_lessons_by_hours`), not carried forward unchanged."""
     if session.parsed is None:
         return {"error": "NO_UPLOAD"}
     if session.solve_result is None:
@@ -1316,9 +1349,15 @@ def resolve_partial() -> dict:
     if session.solve_status == "running":
         return {"error": "SOLVE_ALREADY_RUNNING", **_solve_status_dict()}
 
-    locked_lessons = tuple(
+    all_locked = tuple(
         lesson for lesson in session.solve_result.schedule.lessons if lesson.locked
     )
+    settings = Settings(working_hours=_effective_working_hours())
+    travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
+    locked_lessons, auto_unlocked = _split_locked_lessons_by_hours(
+        all_locked, _effective_parsed(), settings, travel_minutes,
+    )
+    session.auto_unlocked_students = auto_unlocked
     _start_solve_thread(locked_lessons=locked_lessons)
     return _solve_status_dict()
 

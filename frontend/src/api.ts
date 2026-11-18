@@ -478,6 +478,7 @@ export interface ReviewData extends SolveResultSummary {
   unscheduled: UnscheduledItem[]
   driving_tests: DrivingTest[]
   outdated: boolean
+  auto_unlocked_students: string[]
   week_metrics: WeekMetrics
 }
 

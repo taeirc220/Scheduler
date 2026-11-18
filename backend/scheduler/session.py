@@ -162,6 +162,13 @@ class Session:
     # "elapsed_seconds" needs it live) and gets reset on the next solve's own start.
     solve_wall_seconds: float | None = None
     solve_thread: threading.Thread | None = None
+    # SPEC §8 resolve_partial, 2026-11-19 (instructor report): a locked lesson (H4) that no
+    # longer fits the day's current working hours (H6) -- e.g. narrowed after it was locked --
+    # is auto-unlocked before the re-solve rather than carried forward unchanged. Holds the
+    # student IDs auto-unlocked by the most recent resolve_partial call, for the Review
+    # screen's own Hebrew note; set fresh (possibly to `()`) on every resolve_partial call and
+    # on a plain fresh solve, so a stale note never lingers from an earlier one.
+    auto_unlocked_students: tuple[str, ...] = ()
     # This week's resolved locations/drive times (SPEC §9, M3.5), kept so a review-screen edit
     # that adds a lesson, or a partial re-solve, can reuse it with zero further provider calls
     # instead of re-geocoding. Tied to this week's parsed students -- cleared on a fresh upload.
@@ -192,6 +199,7 @@ class Session:
         self.solve_started_at = None
         self.solve_wall_seconds = None
         self.solve_thread = None
+        self.auto_unlocked_students = ()
         self.solve_5050_status = "idle"
         self.solve_5050_outcome = None
         self.solve_5050_error = None

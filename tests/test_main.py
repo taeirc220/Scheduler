@@ -487,6 +487,44 @@ def _set_minimal_ready_session():
     session.driving_tests_confirmed = True
 
 
+def test_narrowing_sunday_hours_before_the_first_solve_is_respected(monkeypatch):
+    """End-to-end instructor report (2026-11-19): a fresh upload, with Sunday's hours narrowed
+    through the real Working Hours endpoints -- "first lesson starts no earlier than" 07:45 and
+    "last lesson ends no later than" 12:30 -- confirmed, *before* ever solving (no locked
+    lessons involved at all, unlike the H4/H6 interaction found and fixed separately). Every
+    Sunday lesson in the result must respect both bounds."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _upload_fixture()
+    assert client.post("/api/validation/acknowledge").status_code == 200
+
+    earliest_745, latest_1230 = 7 * 60 + 45, 12 * 60 + 30
+    hours_response = client.post(
+        "/api/working-hours/days/0",
+        json={"earliest_start": earliest_745, "latest_end": latest_1230},
+    )
+    assert hours_response.status_code == 200
+    assert hours_response.json()["defaults"]["0"] == {
+        "earliest_start": earliest_745, "latest_end": latest_1230,
+    }
+    confirm_response = client.post("/api/working-hours/confirm")
+    assert confirm_response.status_code == 200
+    assert confirm_response.json()["confirmed"] is True
+    session.driving_tests_confirmed = True
+
+    client.post("/api/solve")
+    status = _wait_for_solve(timeout=300)  # the full 25-student fixture, not the 2-student mock
+    assert status["status"] == "done"
+
+    sunday_lessons = [
+        lesson for lesson in client.get("/api/review").json()["lessons"] if lesson["day"] == 0
+    ]
+    assert sunday_lessons  # the fixture does offer Sunday availability -- a real exercise
+    for lesson in sunday_lessons:
+        assert lesson["start"] >= earliest_745
+        assert lesson["end"] <= latest_1230
+
+
 def _wait_for_solve(timeout=30):
     deadline = time.monotonic() + timeout
     status = client.get("/api/solve/status").json()
@@ -1159,14 +1197,18 @@ def test_resolve_keeps_a_locked_lesson_exactly(monkeypatch):
     )
 
 
-def test_resolve_after_narrowing_hours_past_a_locked_lesson_is_blocked_not_shown(monkeypatch):
-    """End-to-end instructor report (2026-11-18): lock a lesson, then narrow its day's working
-    hours (and add a blocked range covering it too) so the locked lesson no longer fits, then
-    trigger a partial re-solve exactly as the Working Hours screen -> re-solve flow does. The
-    locked lesson's own hard-coded domain ignores the new hours (H4 holding it exactly, with no
-    H6 re-check), so the result violates H6 -- and must be refused outright, not shown."""
+def test_resolve_after_narrowing_hours_past_a_locked_lesson_auto_unlocks_it(monkeypatch):
+    """End-to-end instructor report (2026-11-18, revised 2026-11-19): lock a lesson, then narrow
+    its day's working hours (and add a blocked range covering it too) so the locked lesson no
+    longer fits, then trigger a partial re-solve exactly as the Working Hours screen -> re-solve
+    flow does. The locked lesson's own hard-coded domain ignores the new hours (H4 holding it
+    exactly, with no H6 re-check) -- auto-unlocked before the re-solve instead of either
+    reproducing the violation or refusing the whole result (2026-11-18's first fix): the resolve
+    must still succeed, the auto-unlocked student must be named, and the final schedule must
+    respect the new hours for everyone, including that student if they're still scheduled at
+    all."""
     _solve_two_students(monkeypatch)
-    client.post("/api/review/lessons/0/lock", json={"locked": True})
+    locked = client.post("/api/review/lessons/0/lock", json={"locked": True}).json()["lessons"][0]
 
     hours_response = client.post(
         "/api/working-hours/days/0", json={"earliest_start": 0, "latest_end": 400},
@@ -1181,10 +1223,17 @@ def test_resolve_after_narrowing_hours_past_a_locked_lesson_is_blocked_not_shown
     client.post("/api/review/resolve")
     status = _wait_for_solve()
 
-    assert status["status"] == "error"
-    assert status["error"] == "SCHEDULE_RULE_VIOLATION"
-    assert client.get("/api/review").json() == {"error": "NO_SOLVE_RESULT"}
-    assert client.get("/api/export").status_code == 400
+    assert status["status"] == "done"
+    after = client.get("/api/review").json()
+    assert after["auto_unlocked_students"] == [locked["student_id"]]
+    for lesson in after["lessons"]:
+        assert 0 <= lesson["start"] and lesson["end"] <= 400
+    # the auto-unlocked student is no longer forced to keep their old (now-illegal) lock
+    unlocked_now = next(
+        (lesson for lesson in after["lessons"] if lesson["student_id"] == locked["student_id"]),
+        None,
+    )
+    assert unlocked_now is None or unlocked_now["locked"] is False
 
 
 def test_resolve_reuses_week_routing_with_no_further_geocode_calls(monkeypatch):

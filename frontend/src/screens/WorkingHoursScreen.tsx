@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   confirmWorkingHours,
   getWorkingHours,
@@ -83,10 +83,11 @@ function DayHoursDisplay({ hours, blocked }: { hours: DayHours | null; blocked: 
  * before earliest) is caught before even calling `save`, so the typed value is never discarded
  * for it either. */
 function DayHoursInputs({
-  hours, save,
+  hours, save, registerPending,
 }: {
   hours: DayHours
   save: (hours: DayHours) => Promise<string | null>
+  registerPending: (pending: Promise<unknown>) => void
 }) {
   const [draft, setDraft] = useState(hours)
   const [error, setError] = useState('')
@@ -99,7 +100,14 @@ function DayHoursInputs({
     }
     setError('')
     setSaving(true)
-    const message = await save(draft)
+    // Registered *before* awaiting, so a blur this same tick (confirm flushing the active
+    // field, see handleConfirm) can await it instead of racing it (instructor report,
+    // 2026-11-18: a field's own save and a confirm click fired close together with no ordering
+    // guarantee between the two requests, so confirm could reach the server first and lock in
+    // whichever hours happened to still be saved at that moment).
+    const pending = save(draft)
+    registerPending(pending)
+    const message = await pending
     setSaving(false)
     if (message) setError(message)
   }
@@ -139,11 +147,12 @@ function DayHoursInputs({
 
 /** Same local-draft-until-blur pattern as `DayHoursInputs`, for one blocked range. */
 function BlockedRangeInputs({
-  range, onSave, onRemove,
+  range, onSave, onRemove, registerPending,
 }: {
   range: WorkingHoursRange
   onSave: (range: WorkingHoursRange) => Promise<string | null>
   onRemove: () => void
+  registerPending: (pending: Promise<unknown>) => void
 }) {
   const [draft, setDraft] = useState(range)
   const [error, setError] = useState('')
@@ -156,7 +165,9 @@ function BlockedRangeInputs({
     }
     setError('')
     setSaving(true)
-    const message = await onSave(draft)
+    const pending = onSave(draft)
+    registerPending(pending)
+    const message = await pending
     setSaving(false)
     if (message) setError(message)
   }
@@ -237,6 +248,13 @@ function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
   const [loadError, setLoadError] = useState('')
   const [error, setError] = useState('')
   const [confirming, setConfirming] = useState(false)
+  // Every field's own save, registered the moment it starts (DayHoursInputs/BlockedRangeInputs'
+  // own `commit`) and awaited by handleConfirm before it sends the confirm request itself --
+  // so confirm can never race a field's own in-flight save (see handleConfirm).
+  const pendingSavesRef = useRef<Promise<unknown>[]>([])
+  const registerPending = (pending: Promise<unknown>) => {
+    pendingSavesRef.current.push(pending)
+  }
 
   useEffect(() => {
     getWorkingHours()
@@ -341,6 +359,16 @@ function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
     setConfirming(true)
     setError('')
     try {
+      // Flush whatever field the instructor is still actively editing -- blur fires its own
+      // commit() synchronously (registering its save below, before this function's own next
+      // line runs), so a value just typed and not yet tabbed/clicked away from is never lost
+      // to -- or raced by -- the confirm request about to follow (instructor report,
+      // 2026-11-18: narrowing Sunday's hours right before confirming could still solve against
+      // the old, wider hours).
+      (document.activeElement as HTMLElement | null)?.blur()
+      await Promise.all(pendingSavesRef.current)
+      pendingSavesRef.current = []
+
       const result = await confirmWorkingHours()
       if (isError(result)) {
         setError(result.error)
@@ -382,6 +410,7 @@ function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
             <DayHoursInputs
               hours={summary.defaults[String(day)] ?? { earliest_start: 0, latest_end: 0 }}
               save={(hours) => saveDayHours(day, hours)}
+              registerPending={registerPending}
             />
             <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
               {blocks[day].map((range, index) => (
@@ -390,6 +419,7 @@ function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
                   range={range}
                   onSave={(updated) => saveBlockRange(day, index, updated)}
                   onRemove={() => removeBlock(day, index)}
+                  registerPending={registerPending}
                 />
               ))}
             </ul>
@@ -413,7 +443,9 @@ function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
           </label>
           {summary.friday_enabled && (
             <>
-              <DayHoursInputs hours={fridayHours} save={saveFridayHours} />
+              <DayHoursInputs
+                hours={fridayHours} save={saveFridayHours} registerPending={registerPending}
+              />
               <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
                 {blocks[FRIDAY].map((range, index) => (
                   <BlockedRangeInputs
@@ -421,6 +453,7 @@ function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
                     range={range}
                     onSave={(updated) => saveBlockRange(FRIDAY, index, updated)}
                     onRemove={() => removeBlock(FRIDAY, index)}
+                    registerPending={registerPending}
                   />
                 ))}
               </ul>

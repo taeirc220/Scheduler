@@ -518,6 +518,16 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
       {exportError && <p role="alert" className="banner banner-danger">לא ניתן לייצא: {exportError}</p>}
       {fiftyFiftyError && <p role="alert" className="banner banner-danger">{fiftyFiftyError}</p>}
 
+      {review.auto_unlocked_students.length > 0 && (
+        <p role="alert" className="banner banner-warning">
+          <WarningIcon />
+          שיעורים נעולים נפתחו אוטומטית כי הם לא מתאימים לשעות העבודה הנוכחיות:{' '}
+          {review.auto_unlocked_students
+            .map((id) => studentLabel(id, studentNames[id]))
+            .join(', ')}
+        </p>
+      )}
+
       {review.outdated && (
         <div className="banner banner-warning">
           <WarningIcon />
