@@ -27,6 +27,7 @@ import {
 import { DAY_LABELS, LESSON_TYPE_LABELS, PLACE_LABELS, minutesToTimeInput, studentLabel, timeInputToMinutes } from '../labels'
 import { reasonLabel } from '../reasonLabels'
 import { ruleIssueLabel } from '../ruleIssueLabels'
+import { solveErrorMessage } from '../solveErrorLabels'
 import StudentName from '../StudentName'
 import TimeRange from '../TimeRange'
 
@@ -439,7 +440,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
         status = await get5050Status()
       }
       if (status.status === 'error') {
-        setFiftyFiftyError(status.error ?? 'תקלה בהרצת חלוקת חצי חצי')
+        setFiftyFiftyError(status.error ? solveErrorMessage(status.error) : 'תקלה בהרצת חלוקת חצי חצי')
       } else if (status.status === 'done' && status.comparison) {
         setFiftyFiftyComparison(status.comparison)
       }

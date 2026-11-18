@@ -603,17 +603,21 @@ def _effective_parsed() -> ParseResult:
     return ParseResult(students=students, issues=session.parsed.issues)
 
 
-def _log_any_rule_violations(
+def _schedule_has_rule_violations(
     schedule: Schedule, parsed: ParseResult, settings: Settings,
     travel_minutes: TravelMinutes | None,
-) -> None:
+) -> bool:
     """A final safety net, not a second rule implementation (CLAUDE.md): the solver trusts its
-    own constraints by construction and never calls validate() on its own output, so this is
-    the one place that actually checks a fresh solve's result the same way every edit already
-    is. Only logs (codes and student IDs, never names/addresses/times -- same privacy rule as
-    the exception handler just below); it does not change or reject the schedule, since a
-    violation here would mean the solver's own modelling has a bug to fix, not something the UI
-    should silently paper over."""
+    own constraints by construction and never calls validate() on its own output -- but one
+    known gap does let a solved result violate a hard rule regardless: a locked lesson (H4) is
+    held at its own exact start with no re-check against the day's working hours (H6), so if the
+    instructor narrows a day's hours (or adds a blocked range) after locking a lesson that was
+    legal under the old hours, a later partial re-solve (SPEC §8 resolve_partial) keeps it
+    exactly, now outside the new hours (found 2026-11-18, instructor report). This is the one
+    place that actually checks a solve's result the same way every manual edit already is, and
+    the caller must refuse the result outright (never show it in Review or export) when this
+    returns True -- logging alone, as it used to, let an instructor-facing H6 violation through
+    silently."""
     issues = validate(schedule, parsed, settings, travel_minutes)
     errors = [i for i in issues if i.severity == Severity.ERROR]
     if errors:
@@ -621,6 +625,7 @@ def _log_any_rule_violations(
             "solve() produced a schedule with %d rule violation(s): %s",
             len(errors), sorted({i.code for i in errors}),
         )
+    return bool(errors)
 
 
 def _prepare_week_and_travel(
@@ -692,7 +697,13 @@ def _run_solve(
             on_checkpoint=lambda checkpoint: setattr(session, "solve_result", checkpoint),
             driving_tests=driving_tests, fairness_boost_by_student=fairness_boost_by_student,
         )
-        _log_any_rule_violations(session.solve_result.schedule, parsed, settings, travel_minutes)
+        if _schedule_has_rule_violations(
+            session.solve_result.schedule, parsed, settings, travel_minutes,
+        ):
+            session.solve_result = None
+            session.solve_error = "SCHEDULE_RULE_VIOLATION"
+            session.solve_status = "error"
+            return
         session.solve_status = "done"
         session.solve_wall_seconds = (
             time.monotonic() - session.solve_started_at
@@ -727,7 +738,13 @@ def _run_solve_5050(
             parsed, settings, travel_minutes, week.location_for, locked_lessons,
             driving_tests=driving_tests,
         )
-        _log_any_rule_violations(outcome.result.schedule, parsed, settings, travel_minutes)
+        if _schedule_has_rule_violations(
+            outcome.result.schedule, parsed, settings, travel_minutes,
+        ):
+            session.solve_5050_outcome = None
+            session.solve_5050_error = "SCHEDULE_RULE_VIOLATION"
+            session.solve_5050_status = "error"
+            return
         session.solve_5050_outcome = outcome
         session.solve_5050_status = "done"
     except GeoError as exc:

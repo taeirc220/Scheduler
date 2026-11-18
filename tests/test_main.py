@@ -521,12 +521,13 @@ def test_solve_without_a_provider_key_reports_a_category_not_an_exception_messag
     assert status["error"] == "NO_KEY"
 
 
-def test_a_solve_result_that_violates_a_rule_is_logged_as_a_safety_net(monkeypatch, caplog):
-    """SPEC's investigation of a reported out-of-window lesson (§6.1 H1): the solver itself
-    never calls validate() on its own output (it trusts its own constraints by construction),
-    so this is the one check that would actually catch a solver bug producing an illegal
-    schedule -- a deliberately broken result (ends after the student's only window) must be
-    logged, not silently accepted without a trace."""
+def test_a_solve_result_that_violates_a_rule_is_blocked_not_shown(monkeypatch, caplog):
+    """A known gap lets a solved result violate a hard rule despite the solver's own
+    constraints: a locked lesson (H4) is held at its exact start with no re-check against the
+    day's working hours (H6), so a schedule that was legal when locked can become illegal after
+    the instructor narrows that day's hours and triggers a partial re-solve (instructor report,
+    2026-11-18). A deliberately broken result (ends after the student's only window) must be
+    logged AND refused outright -- never shown in Review or exported -- not just logged."""
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
     _set_minimal_ready_session()  # S1's only window is day 0, 480-600
@@ -546,11 +547,13 @@ def test_a_solve_result_that_violates_a_rule_is_logged_as_a_safety_net(monkeypat
     import logging as logging_module
     with caplog.at_level(logging_module.ERROR):
         client.post("/api/solve")
-        _wait_for_solve()
+        status = _wait_for_solve()
 
     assert any("rule violation" in record.message for record in caplog.records)
-    # still surfaced, not silently dropped -- the safety net only logs, never rewrites the result
-    assert client.get("/api/review").json()["lessons"][0]["end"] == 700
+    assert status["status"] == "error"
+    assert status["error"] == "SCHEDULE_RULE_VIOLATION"
+    # refused outright, not shown to the instructor and not exportable
+    assert client.get("/api/review").json() == {"error": "NO_SOLVE_RESULT"}
 
 
 def test_solve_failure_reports_a_safe_category_never_the_exception_type_or_message(monkeypatch):
@@ -1063,6 +1066,34 @@ def test_resolve_keeps_a_locked_lesson_exactly(monkeypatch):
     assert (match["day"], match["start"], match["locked"]) == (
         locked["day"], locked["start"], True,
     )
+
+
+def test_resolve_after_narrowing_hours_past_a_locked_lesson_is_blocked_not_shown(monkeypatch):
+    """End-to-end instructor report (2026-11-18): lock a lesson, then narrow its day's working
+    hours (and add a blocked range covering it too) so the locked lesson no longer fits, then
+    trigger a partial re-solve exactly as the Working Hours screen -> re-solve flow does. The
+    locked lesson's own hard-coded domain ignores the new hours (H4 holding it exactly, with no
+    H6 re-check), so the result violates H6 -- and must be refused outright, not shown."""
+    _solve_two_students(monkeypatch)
+    locked = client.post("/api/review/lessons/0/lock", json={"locked": True}).json()["lessons"][0]
+
+    hours_response = client.post(
+        "/api/working-hours/days/0", json={"earliest_start": 0, "latest_end": 400},
+    )
+    assert hours_response.status_code == 200
+    blocks_response = client.post(
+        "/api/working-hours/blocks", json={"blocks": {"0": [{"start": 0, "end": 400}]}},
+    )
+    assert blocks_response.status_code == 200
+    assert client.post("/api/working-hours/confirm").status_code == 200
+
+    client.post("/api/review/resolve")
+    status = _wait_for_solve()
+
+    assert status["status"] == "error"
+    assert status["error"] == "SCHEDULE_RULE_VIOLATION"
+    assert client.get("/api/review").json() == {"error": "NO_SOLVE_RESULT"}
+    assert client.get("/api/export").status_code == 400
 
 
 def test_resolve_reuses_week_routing_with_no_further_geocode_calls(monkeypatch):
