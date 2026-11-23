@@ -1381,7 +1381,10 @@ def _solve_5050_status_dict() -> dict:
         time.monotonic() - session.solve_5050_started_at
         if session.solve_5050_started_at is not None else None
     )
-    body: dict = {"status": session.solve_5050_status, "elapsed_seconds": elapsed}
+    body: dict = {
+        "status": session.solve_5050_status, "elapsed_seconds": elapsed,
+        "ceiling_seconds": SOLVE_WALL_CLOCK_CEILING_SECONDS,
+    }
     outcome: FiftyFiftyResult | None = session.solve_5050_outcome
     if session.solve_5050_status == "done" and outcome is not None:
         parsed = _effective_parsed()

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { useEffect } from 'react'
 import {
   addLesson,
@@ -8,6 +8,7 @@ import {
   exportWorkbook,
   get5050Status,
   getReview,
+  getSolveStatus,
   getWorkingHours,
   isError,
   lockLesson,
@@ -16,8 +17,10 @@ import {
   swapLessons,
   try5050,
   type FiftyFiftyComparison,
+  type FiftyFiftyStatus,
   type ReviewData,
   type ReviewLesson,
+  type SolveStatus,
   type StudentRequest,
 } from '../api'
 import {
@@ -25,6 +28,7 @@ import {
   WarningIcon,
 } from '../Icon'
 import { DAY_LABELS, LESSON_TYPE_LABELS, PLACE_LABELS, minutesToTimeInput, studentLabel, timeInputToMinutes } from '../labels'
+import ProgressBar from '../ProgressBar'
 import { reasonLabel } from '../reasonLabels'
 import { ruleIssueLabel } from '../ruleIssueLabels'
 import { solveErrorMessage } from '../solveErrorLabels'
@@ -132,6 +136,7 @@ function LessonRow({
   studentNames,
   studentsById,
   selected,
+  disabled,
   onSelect,
   onChanged,
   onError,
@@ -141,6 +146,7 @@ function LessonRow({
   studentNames: Record<string, string>
   studentsById: Record<string, StudentRequest>
   selected: boolean
+  disabled: boolean
   onSelect: () => void
   onChanged: (review: ReviewData) => void
   onError: (message: string) => void
@@ -150,6 +156,7 @@ function LessonRow({
   const [moveDay, setMoveDay] = useState(lesson.day)
   const [moveStart, setMoveStart] = useState(minutesToTimeInput(lesson.start))
   const [swapWith, setSwapWith] = useState('')
+  const actionsDisabled = busy || disabled
 
   async function run(action: () => ReturnType<typeof getReview>) {
     setBusy(true)
@@ -172,8 +179,11 @@ function LessonRow({
       <tr
         className="lesson-row"
         aria-selected={selected}
-        onClick={onSelect}
-        style={{ cursor: 'pointer', background: selected ? 'var(--color-primary-tint)' : undefined }}
+        onClick={disabled ? undefined : onSelect}
+        style={{
+          cursor: disabled ? 'default' : 'pointer',
+          background: selected ? 'var(--color-primary-tint)' : undefined,
+        }}
       >
         <td>
           <StudentName id={lesson.student_id} names={studentNames} showId />
@@ -201,7 +211,7 @@ function LessonRow({
                 <span className="field-label">סוג שיעור</span>
                 <select
                   value={lesson.lesson_type}
-                  disabled={busy}
+                  disabled={actionsDisabled}
                   onChange={(event) => void run(() => changeLessonType(index, event.target.value))}
                 >
                   {LESSON_TYPES.map((t) => (
@@ -213,7 +223,7 @@ function LessonRow({
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                disabled={busy}
+                disabled={actionsDisabled}
                 onClick={() => void run(() => lockLesson(index, !lesson.locked))}
               >
                 {lesson.locked ? <UnlockIcon size={14} /> : <LockIcon size={14} />}
@@ -223,17 +233,20 @@ function LessonRow({
               <div>
                 <span className="field-label">הזזה ליום ושעה</span>
                 <div style={{ display: 'flex', gap: 6 }}>
-                  <select value={moveDay} onChange={(event) => setMoveDay(Number(event.target.value))}>
+                  <select
+                    value={moveDay} disabled={actionsDisabled}
+                    onChange={(event) => setMoveDay(Number(event.target.value))}
+                  >
                     {DAY_LABELS.map((label, day) => (
                       <option key={day} value={day}>{label}</option>
                     ))}
                   </select>
                   <input
-                    type="time" dir="ltr" value={moveStart}
+                    type="time" dir="ltr" value={moveStart} disabled={actionsDisabled}
                     onChange={(event) => setMoveStart(event.target.value)}
                   />
                   <button
-                    type="button" className="btn btn-secondary btn-sm" disabled={busy}
+                    type="button" className="btn btn-secondary btn-sm" disabled={actionsDisabled}
                     onClick={() => void run(() => moveLesson(index, moveDay, timeInputToMinutes(moveStart)))}
                   >
                     <MoveIcon size={14} />
@@ -250,7 +263,10 @@ function LessonRow({
                   </p>
                 ) : (
                   <div style={{ display: 'flex', gap: 6 }}>
-                    <select value={swapWith} onChange={(event) => setSwapWith(event.target.value)}>
+                    <select
+                      value={swapWith} disabled={actionsDisabled}
+                      onChange={(event) => setSwapWith(event.target.value)}
+                    >
                       <option value="">-- בחר/י --</option>
                       {swappableLessons.map((other) => (
                         <option key={other.index} value={other.index}>
@@ -260,7 +276,7 @@ function LessonRow({
                     </select>
                     <button
                       type="button" className="btn btn-secondary btn-sm"
-                      disabled={busy || swapWith === ''}
+                      disabled={actionsDisabled || swapWith === ''}
                       onClick={() => void run(() => swapLessons(index, Number(swapWith)))}
                     >
                       <SwapIcon size={14} />
@@ -271,7 +287,7 @@ function LessonRow({
               </div>
 
               <button
-                type="button" className="btn btn-danger btn-sm" disabled={busy}
+                type="button" className="btn btn-danger btn-sm" disabled={actionsDisabled}
                 onClick={() => void run(() => deleteLesson(index))}
               >
                 <TrashIcon size={14} />
@@ -288,11 +304,13 @@ function LessonRow({
 function AddLessonForm({
   studentId,
   studentNames,
+  disabled,
   onChanged,
   onError,
 }: {
   studentId: string
   studentNames: Record<string, string>
+  disabled: boolean
   onChanged: (review: ReviewData) => void
   onError: (message: string) => void
 }) {
@@ -341,7 +359,7 @@ function AddLessonForm({
           </option>
         ))}
       </select>
-      <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void handleAdd()}>
+      <button type="button" className="btn btn-secondary btn-sm" disabled={busy || disabled} onClick={() => void handleAdd()}>
         הוסף שיעור ל<StudentName id={studentId} names={studentNames} showId />
       </button>
     </span>
@@ -356,14 +374,18 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
   const [loadError, setLoadError] = useState('')
   const [actionError, setActionError] = useState('')
   const [resolving, setResolving] = useState(false)
+  const [resolveStatus, setResolveStatus] = useState<SolveStatus | null>(null)
+  const [resolveNotice, setResolveNotice] = useState('')
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState('')
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
   const [fiftyFiftyBusy, setFiftyFiftyBusy] = useState(false)
+  const [fiftyFiftyStatus, setFiftyFiftyStatus] = useState<FiftyFiftyStatus | null>(null)
   const [fiftyFiftyError, setFiftyFiftyError] = useState('')
   const [fiftyFiftyComparison, setFiftyFiftyComparison] = useState<FiftyFiftyComparison | null>(
     null,
   )
+  const anyActionRunning = resolving || fiftyFiftyBusy || exporting
 
   useEffect(() => {
     getReview()
@@ -378,28 +400,55 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
   }, [])
 
   async function handleResolve() {
+    if (anyActionRunning) return // no double-click: a run is already in flight
     setResolving(true)
     setActionError('')
+    setResolveNotice('')
+    setResolveStatus(null)
     try {
-      await resolvePartial()
-      for (let i = 0; i < 300; i++) {
+      const started = await resolvePartial()
+      if (isError(started)) {
+        setActionError(started.error)
+        return
+      }
+      let status = started
+      setResolveStatus(status)
+      while (status.status === 'running') {
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        status = await getSolveStatus()
+        setResolveStatus(status)
+      }
+      if (status.status === 'done') {
         const result = await getReview()
         if (isError(result)) {
           setActionError(result.error)
-          break
+        } else {
+          setReview(result)
+          setResolveNotice(
+            result.auto_unlocked_students.length > 0
+              ? `השיבוץ מחדש הסתיים. שיעורים נעולים נפתחו אוטומטית: ${result.auto_unlocked_students
+                  .map((id) => studentLabel(id, studentNames[id]))
+                  .join(', ')}`
+              : 'השיבוץ מחדש הסתיים בהצלחה.',
+          )
         }
-        setReview(result)
-        if (!result.partial) break
-        await new Promise((resolve) => setTimeout(resolve, 300))
+      } else if (status.status === 'timeout') {
+        setActionError('השיבוץ מחדש נמשך זמן רב מהצפוי ונעצר. השיבוץ הקודם נשאר בתוקף.')
+      } else {
+        setActionError(
+          status.error ? solveErrorMessage(status.error) : 'תקלה בשיבוץ מחדש. השיבוץ הקודם נשאר בתוקף.',
+        )
       }
     } catch {
       setActionError('תקלת תקשורת עם השרת')
     } finally {
       setResolving(false)
+      setResolveStatus(null)
     }
   }
 
   async function handleExport() {
+    if (anyActionRunning) return
     setExporting(true)
     setExportError('')
     try {
@@ -425,9 +474,11 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
   }
 
   async function handleTry5050() {
+    if (anyActionRunning) return // no double-click: a run is already in flight
     setFiftyFiftyBusy(true)
     setFiftyFiftyError('')
     setFiftyFiftyComparison(null)
+    setFiftyFiftyStatus(null)
     try {
       const started = await try5050()
       if (isError(started)) {
@@ -435,9 +486,11 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
         return
       }
       let status = started
-      for (let i = 0; i < 300 && status.status === 'running'; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 300))
+      setFiftyFiftyStatus(status)
+      while (status.status === 'running') {
+        await new Promise((resolve) => setTimeout(resolve, 500))
         status = await get5050Status()
+        setFiftyFiftyStatus(status)
       }
       if (status.status === 'error') {
         setFiftyFiftyError(status.error ? solveErrorMessage(status.error) : 'תקלה בהרצת חלוקת חצי חצי')
@@ -448,10 +501,12 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
       setFiftyFiftyError('תקלת תקשורת עם השרת')
     } finally {
       setFiftyFiftyBusy(false)
+      setFiftyFiftyStatus(null)
     }
   }
 
   async function handleChoose5050() {
+    if (anyActionRunning) return
     setFiftyFiftyBusy(true)
     setFiftyFiftyError('')
     try {
@@ -509,10 +564,49 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
             {review.scheduled_count} תלמידים משובצים · {review.lessons.length} שיעורים השבוע
           </p>
         </div>
-        <button type="button" className="btn btn-primary" disabled={exporting} onClick={() => void handleExport()}>
+        <button type="button" className="btn btn-primary" disabled={anyActionRunning} onClick={() => void handleExport()}>
           {exporting ? 'מייצא…' : 'ייצוא ללוח זמנים'}
         </button>
       </div>
+
+      {resolving && (
+        <div className="banner banner-info" role="status">
+          <ClockIcon />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1 }}>
+            <strong>משבץ מחדש… זה יכול לקחת כמה דקות. אפשר להשאיר את הדף הזה פתוח ברקע.</strong>
+            <ProgressBar
+              elapsedSeconds={resolveStatus?.elapsed_seconds ?? null}
+              ceilingSeconds={resolveStatus?.ceiling_seconds ?? 1}
+            />
+            {resolveStatus?.elapsed_seconds != null && (
+              <span style={{ fontSize: 13 }}>{resolveStatus.elapsed_seconds.toFixed(0)} שניות</span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {fiftyFiftyBusy && (
+        <div className="banner banner-info" role="status">
+          <ClockIcon />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1 }}>
+            <strong>מריץ חלוקת חצי חצי… זה יכול לקחת כמה דקות.</strong>
+            <ProgressBar
+              elapsedSeconds={fiftyFiftyStatus?.elapsed_seconds ?? null}
+              ceilingSeconds={fiftyFiftyStatus?.ceiling_seconds ?? 1}
+            />
+            {fiftyFiftyStatus?.elapsed_seconds != null && (
+              <span style={{ fontSize: 13 }}>{fiftyFiftyStatus.elapsed_seconds.toFixed(0)} שניות</span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {resolveNotice && (
+        <p role="status" className="banner banner-success">
+          <CheckIcon />
+          {resolveNotice}
+        </p>
+      )}
 
       {actionError && <p role="alert" className="banner banner-danger">{actionError}</p>}
       {exportError && <p role="alert" className="banner banner-danger">לא ניתן לייצא: {exportError}</p>}
@@ -534,8 +628,8 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <strong>השיבוץ המוצג כבר לא תואם את הנתונים העדכניים (נעשה שינוי מאז הריצה האחרונה).</strong>
             <div>
-              <button type="button" className="btn btn-primary btn-sm" disabled={resolving} onClick={() => void handleResolve()}>
-                שבץ מחדש
+              <button type="button" className="btn btn-primary btn-sm" disabled={anyActionRunning} onClick={() => void handleResolve()}>
+                {resolving ? 'משבץ מחדש…' : 'שבץ מחדש'}
               </button>
             </div>
           </div>
@@ -567,10 +661,10 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
       )}
 
       <div style={{ display: 'flex', gap: 10 }}>
-        <button type="button" className="btn btn-secondary" disabled={resolving} onClick={() => void handleResolve()}>
-          שבץ מחדש (שומר על שיעורים נעולים)
+        <button type="button" className="btn btn-secondary" disabled={anyActionRunning} onClick={() => void handleResolve()}>
+          {resolving ? 'משבץ מחדש…' : 'שבץ מחדש (שומר על שיעורים נעולים)'}
         </button>
-        <button type="button" className="btn btn-secondary" disabled={fiftyFiftyBusy} onClick={() => void handleTry5050()}>
+        <button type="button" className="btn btn-secondary" disabled={anyActionRunning} onClick={() => void handleTry5050()}>
           {fiftyFiftyBusy ? 'מריץ…' : 'נסה חלוקה של חצי חצי'}
         </button>
       </div>
@@ -710,7 +804,14 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
                 </span>
               )}
             </div>
-            <table className="app-table" style={{ marginTop: 8 }}>
+            <table
+              className="app-table"
+              style={{
+                marginTop: 8,
+                opacity: resolving || fiftyFiftyBusy ? 0.5 : 1,
+                transition: 'opacity 0.2s ease',
+              }}
+            >
               <thead>
                 <tr>
                   <th>תלמיד/ה</th>
@@ -723,14 +824,14 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
               </thead>
               <tbody>
                 {entries.map((entry, position) => (
-                  <>
+                  <Fragment key={entry.index}>
                     <LessonRow
-                      key={entry.index}
                       entry={entry}
                       allLessons={indexed}
                       studentNames={studentNames}
                       studentsById={studentsById}
                       selected={selectedIndex === entry.index}
+                      disabled={resolving || fiftyFiftyBusy}
                       onSelect={() => setSelectedIndex((current) => (
                         current === entry.index ? null : entry.index
                       ))}
@@ -741,7 +842,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
                       const gap = entries[position + 1].lesson.start - entry.lesson.end
                       return gap > 0 ? <IdleGapRow key={`gap-${entry.index}`} minutes={gap} /> : null
                     })()}
-                  </>
+                  </Fragment>
                 ))}
               </tbody>
             </table>
@@ -765,6 +866,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
                 <AddLessonForm
                   studentId={item.student_id}
                   studentNames={studentNames}
+                  disabled={resolving || fiftyFiftyBusy}
                   onChanged={setReview}
                   onError={setActionError}
                 />

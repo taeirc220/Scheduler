@@ -577,6 +577,7 @@ export interface FiftyFiftyComparison {
 export interface FiftyFiftyStatus {
   status: string // idle | running | done | error
   elapsed_seconds: number | null
+  ceiling_seconds: number
   comparison?: FiftyFiftyComparison
   error?: string
 }

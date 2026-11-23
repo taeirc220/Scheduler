@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { getSolveStatus, isError, startSolve, type SolveStatus } from '../api'
 import { ClockIcon, WarningIcon } from '../Icon'
+import ProgressBar from '../ProgressBar'
 import { solveErrorMessage } from '../solveErrorLabels'
 
 interface SolveScreenProps {
@@ -8,24 +9,6 @@ interface SolveScreenProps {
 }
 
 const POLL_INTERVAL_MS = 500
-
-function ProgressBar({ elapsedSeconds, ceilingSeconds }: { elapsedSeconds: number | null; ceilingSeconds: number }) {
-  const fraction = elapsedSeconds === null ? 0 : Math.min(1, elapsedSeconds / ceilingSeconds)
-  return (
-    <div
-      style={{
-        height: 8, borderRadius: 4, background: 'var(--color-border)', overflow: 'hidden',
-      }}
-    >
-      <div
-        style={{
-          height: '100%', width: `${Math.max(4, fraction * 100)}%`,
-          background: 'var(--color-primary)', transition: 'width 0.5s ease',
-        }}
-      />
-    </div>
-  )
-}
 
 function SolveScreen({ onDone }: SolveScreenProps) {
   const [status, setStatus] = useState<SolveStatus | null>(null)
