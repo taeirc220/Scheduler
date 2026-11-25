@@ -5,11 +5,12 @@ tests all call it. No rule is implemented anywhere else.
 
 Checks, in the order `validate()` runs them: lesson shape (duration and drop place match the
 lesson's type), H1 (window fit), H2 (one car: overlap, chained consistency and leg length,
-unchained gap), H3 (per student), H4 (locked lessons), H5 (verified location), H6 (working
-hours), driving tests (SPEC §6.x: overlapping tests are an error; a test block outside working
-hours or a student's own window is only a warning -- the licensing office's schedule is fixed,
-not something the instructor controls). `travel_minutes` is required for H2's drive-time checks;
-a caller that doesn't supply it gets every other rule checked, with those skipped.
+unchained gap -- including the same-place handover floor, added 2026-11-25), H3 (per student),
+H7 (daily session cap, added 2026-11-25), H4 (locked lessons), H5 (verified location), H6
+(working hours), driving tests (SPEC §6.x: overlapping tests are an error; a test block outside
+working hours or a student's own window is only a warning -- the licensing office's schedule is
+fixed, not something the instructor controls). `travel_minutes` is required for H2's drive-time
+checks; a caller that doesn't supply it gets every other rule checked, with those skipped.
 """
 
 import math
@@ -104,6 +105,41 @@ def _check_requests(schedule: Schedule) -> list[Issue]:
     return issues
 
 
+def _check_daily_session_cap(
+    schedule: Schedule, driving_tests: tuple[DrivingTest, ...], settings: Settings,
+) -> list[Issue]:
+    """H7 Daily session cap (SPEC §6.1, added 2026-11-25): at most
+    `max_sessions_per_day_exception` (8) sessions on any day, and at most `max_days_at_exception`
+    (1) day in the week may reach that exception level -- every other day stays at
+    `max_sessions_per_day` (7) or fewer. A driving-test block counts one session per student in
+    it (a pair test counts as two, a single-student test as one), same as a regular lesson."""
+    sessions_by_day: dict[int, int] = defaultdict(int)
+    for lesson in schedule.lessons:
+        sessions_by_day[lesson.day] += 1
+    for test in driving_tests:
+        sessions_by_day[test.day] += len(test.student_ids)
+
+    issues: list[Issue] = []
+    days_over_the_ordinary_cap: list[int] = []
+    for day, count in sessions_by_day.items():
+        if count > settings.max_sessions_per_day_exception:
+            issues.append(Issue(
+                Severity.ERROR, "H7_TOO_MANY_SESSIONS",
+                detail=f"day {day}: {count} sessions, max "
+                       f"{settings.max_sessions_per_day_exception}",
+            ))
+        elif count > settings.max_sessions_per_day:
+            days_over_the_ordinary_cap.append(day)
+    if len(days_over_the_ordinary_cap) > settings.max_days_at_exception:
+        issues.append(Issue(
+            Severity.ERROR, "H7_TOO_MANY_EXCEPTION_DAYS",
+            detail=f"days {sorted(days_over_the_ordinary_cap)} all exceed "
+                   f"{settings.max_sessions_per_day} sessions, but at most "
+                   f"{settings.max_days_at_exception} day(s) may",
+        ))
+    return issues
+
+
 def _by_day(schedule: Schedule) -> dict[int, list[Lesson]]:
     by_day: dict[int, list[Lesson]] = defaultdict(list)
     for lesson in schedule.lessons:
@@ -137,24 +173,35 @@ def drive_minutes(
     return math.ceil(raw * settings.travel_time_scale)
 
 
+def _is_handover(prev: Lesson, curr: Lesson) -> bool:
+    """H2 mall handover (SPEC §6.1, added 2026-11-25): the previous lesson's drop and this one's
+    pickup are the exact same place -- nothing to drive between them."""
+    return prev.drop.key == curr.pickup.key
+
+
 def _check_transfers(
     schedule: Schedule, settings: Settings, travel_minutes: TravelMinutes,
 ) -> list[Issue]:
     """H2 unchained transfers: the instructor drives alone, with at least enough time to get
-    there plus the buffer (SPEC §6.1). Chained pairs are checked in a later step."""
+    there plus the buffer -- or, when the previous drop and this pickup are the same place (a
+    handover, no driving at all, added 2026-11-25), at least `handover_break_minutes` (SPEC
+    §6.1). Chained pairs are checked in a later step."""
     issues: list[Issue] = []
     for day, lessons in _by_day(schedule).items():
         for prev, curr in zip(lessons, lessons[1:], strict=False):
             if curr.start < prev.end or curr.chained:
                 continue  # overlap is _check_overlap's job; chained pairs come later
-            drive = drive_minutes(prev.drop, curr.pickup, travel_minutes, settings)
-            if drive is None:
-                issues.append(Issue(
-                    Severity.ERROR, "H2_TRAVEL_UNKNOWN", student_id=curr.student_id,
-                    detail=f"day {day}: no travel time available for this transfer",
-                ))
-                continue
-            required_gap = drive + settings.pickup_buffer_minutes
+            if _is_handover(prev, curr):
+                required_gap = settings.handover_break_minutes
+            else:
+                drive = drive_minutes(prev.drop, curr.pickup, travel_minutes, settings)
+                if drive is None:
+                    issues.append(Issue(
+                        Severity.ERROR, "H2_TRAVEL_UNKNOWN", student_id=curr.student_id,
+                        detail=f"day {day}: no travel time available for this transfer",
+                    ))
+                    continue
+                required_gap = drive + settings.pickup_buffer_minutes
             gap = curr.start - prev.end
             if gap < required_gap:
                 issues.append(Issue(
@@ -162,6 +209,34 @@ def _check_transfers(
                     detail=f"day {day}: gap {gap} min, needs {required_gap} min",
                 ))
     return issues
+
+
+# Three handover states (SPEC §6.1/H2, added 2026-11-25): chained is checked first, so even if a
+# chained pair's places happened to match, it would still show as chained, never as a handover --
+# in practice this never actually happens (chaining always implies a real leg driven by the next
+# student).
+TRANSFER_CHAINED = "CHAINED"
+TRANSFER_HANDOVER = "HANDOVER"
+TRANSFER_SOLO = "SOLO"
+
+
+def transfer_info(
+    prev: Lesson, curr: Lesson, settings: Settings, travel_minutes: TravelMinutes,
+) -> tuple[str, float | None, float | None]:
+    """Classifies one consecutive pair (SPEC §6.1/H2, added 2026-11-25) as `TRANSFER_CHAINED`
+    (the next student drives the previous one to their drop), `TRANSFER_HANDOVER` (same place,
+    no driving -- just the `handover_break_minutes` gap), or `TRANSFER_SOLO` (the instructor
+    drives alone). Returns `(kind, chained_leg_minutes, solo_drive_minutes)` -- at most one of
+    the two minute figures is set, matching the two display columns (SPEC §10) that replaced the
+    old single, ambiguous "זמן מעבר" figure (which showed 0 for a handover exactly as it would
+    for an actual zero-distance solo drive, hiding the difference from the instructor)."""
+    if curr.chained:
+        leg = drive_minutes(curr.pickup, prev.drop, travel_minutes, settings)
+        return TRANSFER_CHAINED, leg, None
+    if _is_handover(prev, curr):
+        return TRANSFER_HANDOVER, None, None
+    solo = drive_minutes(prev.drop, curr.pickup, travel_minutes, settings)
+    return TRANSFER_SOLO, None, solo
 
 
 def _check_chain_consistency(schedule: Schedule) -> list[Issue]:
@@ -391,6 +466,7 @@ def validate(
         issues.extend(_check_transfers(schedule, settings, travel_minutes))
         issues.extend(_check_chain_legs(schedule, settings, travel_minutes))
     issues.extend(_check_requests(schedule))
+    issues.extend(_check_daily_session_cap(schedule, driving_tests, settings))
     issues.extend(_check_locked_lessons(schedule, locked_lessons))
     issues.extend(_check_verified_locations(schedule))
     issues.extend(_check_working_hours(schedule, settings))

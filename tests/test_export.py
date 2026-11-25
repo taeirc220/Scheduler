@@ -130,8 +130,9 @@ def test_weekly_sheet_has_the_right_date_and_fields():
     assert row[5] == "שיעור וחצי"
     assert row[6] == "בית"
     assert row[7] == "בית"
-    assert row[8] == "נפרד"
-    assert row[9] is None  # first lesson of the day: no leg
+    assert row[8] is None  # first lesson of the day: no previous to transfer from
+    assert row[9] is None
+    assert row[10] is None
 
 
 def test_weekly_sheet_date_offsets_by_day():
@@ -159,9 +160,10 @@ def test_weekly_sheet_leg_minutes_chained_vs_unchained():
     )
     sheets = _basic_export([first, chained_next], [student_a, student_b])
     rows = _rows(sheets['לו"ז שבועי'])
-    assert rows[0][9] is None
+    assert rows[0][8] is None  # first lesson of the day
     assert rows[1][8] == "מחובר"
     assert rows[1][9] == 5  # _fixed_travel(5): the chain leg is 5 minutes
+    assert rows[1][10] is None  # chained -- nothing in the solo-drive column
 
 
 # --- by-student sheet ----------------------------------------------------------------------------

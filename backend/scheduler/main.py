@@ -54,7 +54,7 @@ from scheduler.routing import (
     sync_week_coordinates,
     week_routing_from_resolutions,
 )
-from scheduler.rules import TravelMinutes, drive_minutes, validate
+from scheduler.rules import TravelMinutes, drive_minutes, transfer_info, validate
 from scheduler.session import (
     FAIRNESS_STATE_FILE,
     LESSON_TYPE_MODES_FILE,
@@ -696,7 +696,7 @@ def _effective_parsed() -> ParseResult:
 
 def _schedule_has_rule_violations(
     schedule: Schedule, parsed: ParseResult, settings: Settings,
-    travel_minutes: TravelMinutes | None,
+    travel_minutes: TravelMinutes | None, driving_tests: tuple[DrivingTest, ...] = (),
 ) -> bool:
     """A final safety net, not a second rule implementation (CLAUDE.md): the solver trusts its
     own constraints by construction and never calls validate() on its own output -- but one
@@ -709,7 +709,7 @@ def _schedule_has_rule_violations(
     the caller must refuse the result outright (never show it in Review or export) when this
     returns True -- logging alone, as it used to, let an instructor-facing H6 violation through
     silently."""
-    issues = validate(schedule, parsed, settings, travel_minutes)
+    issues = validate(schedule, parsed, settings, travel_minutes, driving_tests=driving_tests)
     errors = [i for i in issues if i.severity == Severity.ERROR]
     if errors:
         logging.error(
@@ -818,7 +818,7 @@ def _run_solve(
             driving_tests=driving_tests, fairness_boost_by_student=fairness_boost_by_student,
         )
         if _schedule_has_rule_violations(
-            session.solve_result.schedule, parsed, settings, travel_minutes,
+            session.solve_result.schedule, parsed, settings, travel_minutes, driving_tests,
         ):
             session.solve_result = None
             session.solve_error = "SCHEDULE_RULE_VIOLATION"
@@ -859,7 +859,7 @@ def _run_solve_5050(
             driving_tests=driving_tests,
         )
         if _schedule_has_rule_violations(
-            outcome.result.schedule, parsed, settings, travel_minutes,
+            outcome.result.schedule, parsed, settings, travel_minutes, driving_tests,
         ):
             session.solve_5050_outcome = None
             session.solve_5050_error = "SCHEDULE_RULE_VIOLATION"
@@ -990,7 +990,33 @@ def solve_status() -> dict:
     return _solve_status_dict()
 
 
-def _lesson_dict(lesson: Lesson, places_by_id: dict[str, PlaceEntry]) -> dict:
+def _previous_by_lesson(schedule: Schedule) -> dict[int, Lesson | None]:
+    """Maps `id(lesson)` (safe for one request's lifetime, same pattern as export.py's
+    `leg_by_lesson`) to the previous lesson in its own day's start-sorted order, or `None` for a
+    day's first lesson -- so `_lesson_dict` can classify each pair's handover state (SPEC §6.1,
+    added 2026-11-25) without changing `review()`'s own lesson list order, which the review
+    edit endpoints (swap/move/lock/...) index into positionally."""
+    by_day: dict[int, list[Lesson]] = {}
+    for lesson in schedule.lessons:
+        by_day.setdefault(lesson.day, []).append(lesson)
+    previous: dict[int, Lesson | None] = {}
+    for day_lessons in by_day.values():
+        day_lessons = sorted(day_lessons, key=lambda lesson: lesson.start)
+        for index, lesson in enumerate(day_lessons):
+            previous[id(lesson)] = day_lessons[index - 1] if index > 0 else None
+    return previous
+
+
+def _lesson_dict(
+    lesson: Lesson, previous: Lesson | None, places_by_id: dict[str, PlaceEntry],
+    settings: Settings, travel_minutes: TravelMinutes,
+) -> dict:
+    if previous is None:
+        transfer_kind, chained_drive_minutes, solo_drive_minutes = None, None, None
+    else:
+        transfer_kind, chained_drive_minutes, solo_drive_minutes = transfer_info(
+            previous, lesson, settings, travel_minutes,
+        )
     return {
         "student_id": lesson.student_id, "day": lesson.day, "start": lesson.start,
         "end": lesson.end, "lesson_type": lesson.lesson_type.value,
@@ -1000,6 +1026,13 @@ def _lesson_dict(lesson: Lesson, places_by_id: dict[str, PlaceEntry]) -> dict:
         "pickup_label": export._place_display(lesson.pickup, places_by_id),
         "drop_label": export._place_display(lesson.drop, places_by_id),
         "chained": lesson.chained, "locked": lesson.locked,
+        # SPEC §6.1 (added 2026-11-25): the three-state handover classification (CHAINED,
+        # HANDOVER, SOLO) plus the two display minute figures that replaced the old single,
+        # ambiguous "transfer time" (which showed 0 for a same-place handover exactly as it
+        # would for a true zero-distance solo drive). None for a day's first lesson.
+        "transfer_kind": transfer_kind,
+        "chained_drive_minutes": chained_drive_minutes,
+        "solo_drive_minutes": solo_drive_minutes,
     }
 
 
@@ -1038,11 +1071,20 @@ def review() -> dict:
     result = session.solve_result
     settings = Settings(working_hours=_effective_working_hours())
     places_by_id = {entry.place_id: entry for entry in session.places.values()}
-    travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
+    travel_minutes = (
+        session.week_routing.travel_minutes if session.week_routing
+        else (lambda origin, destination: None)
+    )
+    previous_by_lesson = _previous_by_lesson(result.schedule)
     return {
         **_solve_result_dict(),
         "partial": session.solve_status == "running",
-        "lessons": [_lesson_dict(lesson, places_by_id) for lesson in result.schedule.lessons],
+        "lessons": [
+            _lesson_dict(
+                lesson, previous_by_lesson[id(lesson)], places_by_id, settings, travel_minutes,
+            )
+            for lesson in result.schedule.lessons
+        ],
         "unscheduled": [_unscheduled_dict(item) for item in result.unscheduled],
         "driving_tests": [
             _driving_test_dict(test, settings, index)
@@ -1305,7 +1347,10 @@ def _validate_edit(schedule: Schedule) -> list[Issue]:
     student's window)."""
     settings = Settings(working_hours=_effective_working_hours())
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
-    return validate(schedule, _effective_parsed(), settings, travel_minutes)
+    return validate(
+        schedule, _effective_parsed(), settings, travel_minutes,
+        driving_tests=tuple(session.driving_tests),
+    )
 
 
 def _resolve_chain_flags(

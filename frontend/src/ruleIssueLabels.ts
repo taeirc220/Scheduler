@@ -14,6 +14,8 @@ const LABELS: Record<string, string> = {
   H2_CHAIN_LEG_TOO_LONG: 'זמן החיבור בין השיעורים חורג מהמקסימום המותר',
   H2_CHAIN_LEG_OVER_TARGET: 'זמן החיבור בין השיעורים חורג מהיעד (אך עדיין תקין)',
   H3_DOUBLE_BOOKED: 'לתלמיד הזה יותר משיעור אחד באותו יום',
+  H7_TOO_MANY_SESSIONS: 'יותר מדי שיעורים/טסטים ביום הזה',
+  H7_TOO_MANY_EXCEPTION_DAYS: 'יותר מיום אחד השבוע עם 8 שיעורים/טסטים',
   H4_LOCK_VIOLATED: 'שיעור נעול לא נשמר כפי שהיה',
   H5_UNVERIFIED: 'המקום בשיעור הזה לא אומת',
   H6_OUTSIDE_HOURS: 'השיעור יוצא משעות העבודה',

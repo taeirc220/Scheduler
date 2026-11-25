@@ -312,6 +312,86 @@ def test_h3_allows_one_lesson_per_distinct_day():
     assert len(result.schedule.lessons) == 3
 
 
+# --- H7 daily session cap (SPEC §6.1, added 2026-11-25) --------------------------------------
+
+
+def test_h7_hard_cap_schedules_at_most_8_sessions_in_a_day():
+    """9 fully independent, non-conflicting candidates all wanting the same day -- the hard
+    max_sessions_per_day_exception (8) still binds, even though fairness alone would schedule
+    all 9."""
+    settings = _settings()
+    students = [
+        _student(f"S{i}", [Window(0, i * 100, i * 100 + 60, (HOME,))]) for i in range(9)
+    ]
+    locations = _locations({
+        (s.id, HOME): _verified(HOME, f":{s.id}") for s in students
+    })
+    result = solve(_parsed(*students), settings, _fixed_travel(0), locations)
+    day0 = [lesson for lesson in result.schedule.lessons if lesson.day == 0]
+    assert len(day0) == 8  # one of the 9 stays unscheduled, not all 9 squeezed in
+
+
+def test_h7_at_most_one_day_may_reach_the_8_session_exception():
+    """Two days, each independently able to support 9 candidates -- fairness alone would want
+    8+8=16, but at most one day may actually reach 8 (the exception level); the other is capped
+    at 7, so the achievable total is 15."""
+    settings = _settings()
+    day0_students = [
+        _student(f"A{i}", [Window(0, i * 100, i * 100 + 60, (HOME,))]) for i in range(9)
+    ]
+    day1_students = [
+        _student(f"B{i}", [Window(1, i * 100, i * 100 + 60, (HOME,))]) for i in range(9)
+    ]
+    all_students = day0_students + day1_students
+    locations = _locations({
+        (s.id, HOME): _verified(HOME, f":{s.id}") for s in all_students
+    })
+    result = solve(_parsed(*all_students), settings, _fixed_travel(0), locations)
+    day0_count = sum(1 for lesson in result.schedule.lessons if lesson.day == 0)
+    day1_count = sum(1 for lesson in result.schedule.lessons if lesson.day == 1)
+    assert sorted([day0_count, day1_count]) == [7, 8]
+    assert len(result.schedule.lessons) == 15
+
+
+def test_h7_soft_tier_never_drops_a_schedulable_student_to_hit_the_daily_ideal():
+    """7 independent, non-conflicting candidates, all only available on the same single day --
+    the soft preference for <=6 sessions a day (ideal_sessions_per_day) must never cost a
+    student their only schedulable lesson: a 7th lesson is still better than no lesson (SPEC
+    §6.1), since the soft tier runs strictly after fairness, which already fixed the count."""
+    settings = _settings()
+    students = [
+        _student(f"S{i}", [Window(0, i * 100, i * 100 + 60, (HOME,))]) for i in range(7)
+    ]
+    locations = _locations({
+        (s.id, HOME): _verified(HOME, f":{s.id}") for s in students
+    })
+    result = solve(_parsed(*students), settings, _fixed_travel(0), locations)
+    assert len(result.schedule.lessons) == 7
+
+
+def test_h7_counts_a_driving_test_block_as_sessions_for_its_students():
+    """A 2-student driving test counts as 2 sessions on its day -- 7 regular lessons plus the
+    test's 2 sessions would be 9, over the 8-session hard cap, so one regular lesson must give
+    way."""
+    settings = _settings()
+    test = DrivingTest(day=0, test_start=20 * 60, student_ids=("T1", "T2"))
+    mall = _verified(MALL)
+    regular_students = [
+        _student(f"S{i}", [Window(0, i * 100, i * 100 + 60, (HOME,))]) for i in range(7)
+    ]
+    tested_students = [_student("T1", []), _student("T2", [])]
+    all_students = regular_students + tested_students
+    locations = _locations({
+        **{(s.id, HOME): _verified(HOME, f":{s.id}") for s in regular_students},
+        ("T1", MALL): mall, ("T2", MALL): mall,
+    })
+    result = solve(
+        _parsed(*all_students), settings, _fixed_travel(0), locations, driving_tests=(test,),
+    )
+    day0 = [lesson for lesson in result.schedule.lessons if lesson.day == 0]
+    assert len(day0) == 6  # 6 regular + the test's 2 sessions = 8, the hard cap
+
+
 def test_h4_locked_lesson_is_kept_even_though_unlocking_would_let_a_contender_in():
     # Without the lock, S2 could take S1's slot instead -- the point is H4 overrides the
     # objective, not just "happens to agree with it".
@@ -557,15 +637,22 @@ def test_deterministic_across_independent_model_builds_with_many_students():
 
 
 def test_deterministic_when_cut_off_by_the_time_limit():
-    # A deliberately tight deterministic time budget on a genuinely hard instance (12 students,
-    # all contending for one day, varied travel times): the solve should not reach OPTIMAL, but
-    # must still reproduce the exact same (good-enough) schedule on an independent rebuild --
-    # that's the point of max_deterministic_time over wall-clock seconds.
-    students = [_student(f"S{i}", [Window(0, 480, 480 + 60 * 12, (HOME,))]) for i in range(12)]
+    # A deliberately tight deterministic time budget on a genuinely hard instance (16 students,
+    # each contending for either of two days, varied travel times): the solve should not reach
+    # OPTIMAL, but must still reproduce the exact same (good-enough) schedule on an independent
+    # rebuild -- that's the point of max_deterministic_time over wall-clock seconds. (Spread
+    # across two days, not all 12 on one: SPEC §6.1's H7 daily session cap, added 2026-11-25,
+    # made a single-day version of this scenario trivial to solve to OPTIMAL instantly.)
+    students = [
+        _student(f"S{i}", [
+            Window(0, 480, 480 + 60 * 16, (HOME,)), Window(1, 480, 480 + 60 * 16, (HOME,)),
+        ])
+        for i in range(16)
+    ]
     locations = _locations({(s.id, HOME): _verified(HOME, f":{s.id}") for s in students})
     travel = _travel_table({
         (f"HOME:S{i}", f"HOME:S{j}"): ((i * 7 + j * 13) % 29) + 1
-        for i in range(12) for j in range(12) if i != j
+        for i in range(16) for j in range(16) if i != j
     })
     settings = _settings(solver_time_limit_seconds=0.05)
     parsed = _parsed(*students)
@@ -589,13 +676,15 @@ from scheduler.solver import solve
 
 HOME = Place.HOME
 students = [
-    Student(id=f"S{{i}}", name="t", row=2, windows=(Window(0, 480, 480 + 60 * 12, (HOME,)),))
-    for i in range(12)
+    Student(id=f"S{{i}}", name="t", row=2, windows=(
+        Window(0, 480, 480 + 60 * 16, (HOME,)), Window(1, 480, 480 + 60 * 16, (HOME,)),
+    ))
+    for i in range(16)
 ]
 locations = {{(s.id, HOME): Location(HOME, f"HOME:{{s.id}}") for s in students}}
 table = {{
     (f"HOME:S{{i}}", f"HOME:S{{j}}"): ((i * 7 + j * 13) % 29) + 1
-    for i in range(12) for j in range(12) if i != j
+    for i in range(16) for j in range(16) if i != j
 }}
 travel = lambda origin, destination: table.get((origin.key, destination.key))
 location_for = lambda student, place: locations.get((student.id, place))
@@ -1193,10 +1282,35 @@ def test_a_lesson_on_an_earlier_day_than_the_test_is_still_scheduled():
     assert result.unscheduled == ()  # S1 got a lesson (day 0), so no HAS_TEST entry either
 
 
-def test_a_regular_lesson_connects_to_the_test_block_unchained_with_zero_drive():
+def test_a_regular_lesson_connects_to_the_test_block_unchained_with_the_handover_break():
     # A tight-fitting window: the lesson can only be scheduled if the gap before the test's
-    # block is treated as exactly 0 (no slack at all) -- proves the unchained connection works,
-    # not just that chaining is disabled.
+    # block is treated as exactly handover_break_minutes (both pickup and drop are at the mall,
+    # SPEC §6.1, added 2026-11-25) -- proves the unchained connection enforces that floor, not
+    # the old zero-drive assumption.
+    settings = _settings()
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S2",))
+    block_start = test.block_start(settings)
+    gap = settings.handover_break_minutes
+    before = _student("S1", [Window(2, block_start - 60 - gap, block_start - gap, (MALL,))])
+    tested = _student("S2", [Window(2, 0, 24 * 60, (MALL,))])
+    locations = _locations({
+        ("S1", MALL): _verified(MALL), ("S2", MALL): _verified(MALL),
+    })
+
+    result = solve(
+        _parsed(before, tested), settings, _fixed_travel(0), locations, driving_tests=(test,),
+    )
+
+    lessons = [lesson for lesson in result.schedule.lessons if lesson.student_id == "S1"]
+    assert len(lessons) == 1
+    assert lessons[0].end == block_start - gap
+    assert lessons[0].chained is False
+
+
+def test_a_regular_lesson_right_at_the_old_zero_drive_gap_before_a_test_is_now_infeasible():
+    """Regression for the fix above: a window that only fits with exactly 0 gap before the
+    test's block (the pre-2026-11-25 assumption) no longer works -- the student is unscheduled,
+    not squeezed in under the new 5-minute handover floor."""
     settings = _settings()
     test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S2",))
     block_start = test.block_start(settings)
@@ -1211,9 +1325,7 @@ def test_a_regular_lesson_connects_to_the_test_block_unchained_with_zero_drive()
     )
 
     lessons = [lesson for lesson in result.schedule.lessons if lesson.student_id == "S1"]
-    assert len(lessons) == 1
-    assert lessons[0].end == block_start
-    assert lessons[0].chained is False
+    assert lessons == []
 
 
 def test_a_regular_lesson_connects_from_the_test_block_unchained_with_zero_drive():
@@ -1252,8 +1364,8 @@ def test_a_test_node_never_offers_a_chained_arc_even_when_chaining_would_otherwi
     test_lesson = scheduler.solver._test_lesson(test, settings, mall)
 
     (
-        _model, nodes, _tier_must_schedule, _tier_fairness, _tier2, _tier3, _tier4,
-        _tier_tiebreak, pair_chain, _greedy_floor_value, _greedy_winning,
+        _model, nodes, _tier_must_schedule, _tier_fairness, _tier_sessions, _tier2, _tier3,
+        _tier4, _tier_tiebreak, pair_chain, _greedy_floor_value, _greedy_winning,
         _greedy_chain_resolved, _max_days_by_student, _max_k, _num_students,
     ) = scheduler.solver._build_stage1_model(
         candidates, settings, _fixed_travel(0), (test_lesson,),

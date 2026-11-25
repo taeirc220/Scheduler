@@ -78,6 +78,22 @@ def test_unchained_pair_counts_solo_drive_and_idle():
     assert day.teaching_share == 120 / 150
 
 
+def test_handover_pair_counts_zero_solo_drive_and_the_break_as_idle():
+    """SPEC §6.1/H2 (added 2026-11-25): a same-place handover is 0 minutes driving (there's
+    nothing to drive), with the 5-minute mandatory break showing up as idle/waiting instead --
+    keeping the per-day totals consistent with the Review/export columns that replaced the old
+    single, ambiguous "transfer time" figure."""
+    mall = Location(Place.MALL, "shared:mall")
+    schedule = Schedule((
+        _lesson("S1", 0, 480, 540, pickup=mall, drop=mall),
+        _lesson("S2", 0, 545, 605, pickup=mall, drop=mall),  # exactly the 5-min handover break
+    ))
+    metrics = compute_week_metrics(schedule, _settings(), _fixed_travel(0))
+    day = metrics.days[0]
+    assert day.solo_drive_minutes == 0
+    assert day.idle_minutes == 5
+
+
 def test_teaching_share_is_none_only_for_a_zero_span_day():
     schedule = Schedule((_lesson("S1", 0, 480, 480),))  # degenerate, never real
     metrics = compute_week_metrics(schedule, _settings(), _fixed_travel(0))

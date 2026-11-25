@@ -417,10 +417,16 @@ def _unchained_gap(
     first: Candidate, second: Candidate, settings: Settings, travel_minutes: TravelMinutes,
 ) -> int | None:
     """The minimum minutes between `first`'s end and `second`'s start when the instructor drives
-    alone between them (H2's unchained case). `None` if no travel time is available."""
+    alone between them (H2's unchained case). `None` if no travel time is available. When
+    `first`'s drop and `second`'s pickup are the exact same place (SPEC §6.1, added 2026-11-25
+    -- typically two consecutive mall lessons, or a lesson next to a mall-anchored driving-test
+    block), there's nothing to drive, but the minimum is floored at `handover_break_minutes`
+    instead -- `rules.py`'s `_check_transfers` enforces the same floor."""
     drive = drive_minutes(first.drop, second.pickup, travel_minutes, settings)
     if drive is None:
         return None
+    if first.drop.key == second.pickup.key:
+        return max(drive + settings.pickup_buffer_minutes, settings.handover_break_minutes)
     return drive + settings.pickup_buffer_minutes
 
 
@@ -549,19 +555,22 @@ def _build_stage1_model(
     fairness_boost_by_student: dict[str, float] | None = None,
     cost_floor_value: int | None = None,
     must_schedule_student_ids: frozenset[str] = frozenset(),
+    test_session_counts: dict[str, int] | None = None,
 ) -> tuple[
     cp_model.CpModel, list[_Node], cp_model.LinearExpr, cp_model.LinearExpr,
     cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
-    dict[tuple[int, int], object], int, list[tuple[int, Candidate, int]],
+    cp_model.LinearExpr, dict[tuple[int, int], object], int, list[tuple[int, Candidate, int]],
     dict[tuple[int, int], bool], dict[str, int], int, int,
 ]:
     """Stage 1's model: per-day circuit (H2, H4, H6; H5 via candidate generation), H3 (at most
-    one lesson a day, no other cap -- SPEC §6.3), and the combined fairness tier plus
-    alone-driving/chain-overage/idle/tie-break expressions. Returns `(model, nodes,
-    tier_must_schedule, tier_fairness, tier2, tier3, tier4, tier_tiebreak, pair_chain,
-    greedy_floor_value, greedy_winning, greedy_chain_resolved, max_days_by_student, max_k,
-    num_students)` -- `pair_chain` records, for every (i, j) pair an adjacency arc was built
-    for, whether being adjacent means chained (`True`/`False` if only one mode was structurally
+    one lesson a day, no other cap -- SPEC §6.3), H7 (daily session cap, added 2026-11-25: hard
+    max/exception-day limits plus a soft tier_sessions minimising sessions beyond the daily
+    ideal), and the combined fairness tier plus alone-driving/chain-overage/idle/tie-break
+    expressions. Returns `(model, nodes, tier_must_schedule, tier_fairness, tier_sessions,
+    tier2, tier3, tier4, tier_tiebreak, pair_chain, greedy_floor_value, greedy_winning,
+    greedy_chain_resolved, max_days_by_student, max_k, num_students)` -- `pair_chain` records,
+    for every (i, j) pair an adjacency arc was built for, whether being adjacent means chained
+    (`True`/`False` if only one mode was structurally
     possible, else the `chained`/`both` BoolVar to read after solving) -- stage 2 keeps this
     fixed rather than re-deciding it. If `greedy_lessons` is given (non-empty), the model also
     gets a hard constraint that `tier_fairness` can never fall below its own score
@@ -580,6 +589,7 @@ def _build_stage1_model(
     highest-priority objective, never a hard constraint, so a forced student with no genuinely
     feasible candidate at all just stays unscheduled with the ordinary §7 reason instead of
     making the whole solve infeasible."""
+    test_session_counts = test_session_counts or {}
     model = cp_model.CpModel()
     nodes: list[_Node] = []
     by_day: dict[int, list[int]] = defaultdict(list)
@@ -725,6 +735,10 @@ def _build_stage1_model(
                 gap = _unchained_gap(ci, cj, settings, travel_minutes)
                 leg = _chain_leg(ci, cj, settings, travel_minutes)
                 chain_ok = leg is not None and leg <= settings.transfer_max_minutes
+                # SPEC §6.1 (added 2026-11-25): a same-place handover's gap floor
+                # (handover_break_minutes) is not driving time -- excluded from tier2's "total
+                # minutes driving alone" below, unlike a genuine (even zero-distance) solo drive.
+                handover = ci.drop.key == cj.pickup.key
                 if ci.lesson_type == LessonType.TEST or cj.lesson_type == LessonType.TEST:
                     # SPEC §6.x: a driving test is never chained on either side -- chaining
                     # means the previous student rides along until dropped, which would put an
@@ -758,7 +772,8 @@ def _build_stage1_model(
                     model.Add(
                         node_j.start >= node_i.start + node_i.candidate.duration + gap,
                     ).OnlyEnforceIf(adjacent)
-                    tier2_terms.append((gap - settings.pickup_buffer_minutes) * adjacent)
+                    drive_component = 0 if handover else gap - settings.pickup_buffer_minutes
+                    tier2_terms.append(drive_component * adjacent)
                     idle = model.NewIntVar(0, max_idle, f"idle_d{day}_{local_i}_{local_j}")
                     model.Add(
                         idle == node_j.start - node_i.start - node_i.candidate.duration - gap,
@@ -790,9 +805,8 @@ def _build_stage1_model(
                         0, 1, f"unchained_d{day}_{local_i}_{local_j}",
                     )
                     model.Add(unchained_adjacent == adjacent - both)
-                    tier2_terms.append(
-                        (gap - settings.pickup_buffer_minutes) * unchained_adjacent,
-                    )
+                    drive_component = 0 if handover else gap - settings.pickup_buffer_minutes
+                    tier2_terms.append(drive_component * unchained_adjacent)
                     idle = model.NewIntVar(0, max_idle, f"idle_d{day}_{local_i}_{local_j}")
                     model.Add(
                         idle == node_j.start - node_i.start - node_i.candidate.duration - gap,
@@ -825,6 +839,39 @@ def _build_stage1_model(
         by_student[node.candidate.student_id].append(idx)
     for indices in by_student_day.values():
         model.Add(sum(nodes[i].scheduled for i in indices) <= 1)
+
+    # H7 Daily session cap (SPEC §6.1, added 2026-11-25): hard -- at most
+    # max_sessions_per_day_exception (8) sessions on any day, and at most max_days_at_exception
+    # (1) day in the week may reach that level; soft -- minimise sessions beyond
+    # ideal_sessions_per_day (6) on any day (tier_sessions below, ranked right after fairness by
+    # the caller). A driving-test node's own session count (1 or 2 real students) comes from
+    # `test_session_counts`; every other node counts as exactly 1.
+    excess_terms = []
+    exception_day_vars = []
+    max_possible_sessions = sum(
+        test_session_counts.get(node.candidate.student_id, 1) for node in nodes
+    ) or 1
+    for day, indices in by_day.items():
+        day_sessions = model.NewIntVar(0, max_possible_sessions, f"day_sessions_{day}")
+        model.Add(day_sessions == sum(
+            test_session_counts.get(nodes[i].candidate.student_id, 1) * nodes[i].scheduled
+            for i in indices
+        ))
+        model.Add(day_sessions <= settings.max_sessions_per_day_exception)
+
+        at_exception_level = model.NewBoolVar(f"at_exception_level_d{day}")
+        model.Add(day_sessions > settings.max_sessions_per_day).OnlyEnforceIf(at_exception_level)
+        model.Add(day_sessions <= settings.max_sessions_per_day).OnlyEnforceIf(
+            at_exception_level.Not(),
+        )
+        exception_day_vars.append(at_exception_level)
+
+        excess = model.NewIntVar(0, max_possible_sessions, f"session_excess_d{day}")
+        model.AddMaxEquality(excess, [day_sessions - settings.ideal_sessions_per_day, 0])
+        excess_terms.append(excess)
+    if exception_day_vars:
+        model.Add(sum(exception_day_vars) <= settings.max_days_at_exception)
+    tier_sessions = sum(excess_terms) if excess_terms else 0
 
     # Combined fairness tier (no per-k reification): y[s,k] <= y[s,k-1] (a monotonic
     # "staircase" per student) and sum_k y[s,k] <= n_s (that student's own scheduled count).
@@ -947,7 +994,7 @@ def _build_stage1_model(
     )
 
     return (
-        model, nodes, tier_must_schedule, tier_fairness,
+        model, nodes, tier_must_schedule, tier_fairness, tier_sessions,
         sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier_tiebreak, pair_chain,
         greedy_floor_value, greedy_winning, greedy_chain_resolved,
         max_days_by_student, max_k, num_students,
@@ -1135,6 +1182,7 @@ class _Stage1FairnessResult:
     max_days_by_student: dict[str, int]
     max_k: int
     num_students: int
+    tier_sessions: cp_model.LinearExpr
     tier2: cp_model.LinearExpr
     tier3: cp_model.LinearExpr
     tier4: cp_model.LinearExpr
@@ -1168,6 +1216,7 @@ def _solve_stage1(
     single_variant_hint: tuple[Lesson, ...] | None = None,
     single_variant_floor: int | None = None,
     single_variant_wall_clock_cap: float | None = None,
+    driving_tests: tuple[DrivingTest, ...] = (),
 ) -> tuple[
     _TierRunResult, list[tuple[int, Candidate, int]], dict[tuple[int, int], object], list[_Node],
     bool,
@@ -1204,6 +1253,7 @@ def _solve_stage1(
     _t1 = time.monotonic()
     greedy_result = None if fast_single_variant else greedy_solve(
         parsed, settings, travel_minutes, location_for, locked_lessons,
+        driving_tests=driving_tests,
     )
     _t2 = time.monotonic()
     logging.info(
@@ -1212,15 +1262,24 @@ def _solve_stage1(
     )
 
     must_schedule_ids = frozenset(s.id for s in parsed.students if s.must_schedule)
+    # H7 daily session cap (SPEC §6.1, added 2026-11-25): a driving-test node's sentinel
+    # student_id counts as its real student count (1 or 2), every other node as 1 (the model's
+    # own default).
+    test_session_counts = {
+        _test_sentinel_id(test): len(test.student_ids) for test in driving_tests
+    }
 
     def run_fairness_tier(
         greedy_lessons: tuple[Lesson, ...], cost_floor_value: int | None = None,
     ) -> _Stage1FairnessResult:
-        model, nodes, tier_must_schedule, tier_fairness, tier2, tier3, tier4, tier_tiebreak, \
-            pair_chain, greedy_floor_value, greedy_winning, greedy_chain_resolved, \
-            max_days_by_student, max_k, num_students = _build_stage1_model(
-                standard_candidates, settings, travel_minutes, locked_lessons, greedy_lessons,
-                fairness_boost_by_student, cost_floor_value, must_schedule_ids,
+        model, nodes, tier_must_schedule, tier_fairness, tier_sessions, tier2, tier3, tier4, \
+            tier_tiebreak, pair_chain, greedy_floor_value, greedy_winning, \
+            greedy_chain_resolved, max_days_by_student, max_k, num_students = (
+                _build_stage1_model(
+                    standard_candidates, settings, travel_minutes, locked_lessons,
+                    greedy_lessons, fairness_boost_by_student, cost_floor_value,
+                    must_schedule_ids, test_session_counts,
+                )
             )
 
         fairness_budget = settings.solver_time_limit_seconds * _FAIRNESS_VARIANT_BUDGET_SHARE
@@ -1259,7 +1318,8 @@ def _solve_stage1(
             result=result, winning=winning, chain_resolved=chain_resolved, model=model,
             nodes=nodes, pair_chain=pair_chain, used_greedy_floor=used_greedy_floor,
             max_days_by_student=max_days_by_student, max_k=max_k, num_students=num_students,
-            tier2=tier2, tier3=tier3, tier4=tier4, tier_tiebreak=tier_tiebreak,
+            tier_sessions=tier_sessions, tier2=tier2, tier3=tier3, tier4=tier4,
+            tier_tiebreak=tier_tiebreak,
         )
 
     unhinted: _Stage1FairnessResult | None = None
@@ -1332,10 +1392,17 @@ def _solve_stage1(
         # the main combined objective above, not separate tiers to minimise further -- doing so
         # here would re-litigate the exact trade-offs that objective already settled. Only the
         # deterministic tie-break tier still runs on its own.
+        # H7's soft tier (SPEC §6.1, added 2026-11-25): sessions beyond the daily ideal, ranked
+        # right after fairness/must-schedule -- before alone-driving/chain-overage/idle, which
+        # stay legacy-only (cost_aware already folds those into its own combined objective).
         remaining_tiers = (
-            ((chosen.tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),)
+            (
+                (chosen.tier_sessions, True, None),
+                (chosen.tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
+            )
             if settings.objective_mode == "cost_aware"
             else (
+                (chosen.tier_sessions, True, None),
                 (chosen.tier2, True, None), (chosen.tier3, True, None),
                 (chosen.tier4, True, None),
                 (chosen.tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
@@ -1549,9 +1616,13 @@ def _solve_stage2(
 
             leg_base = _chain_leg(prev_cand, cand, settings, travel_minutes)
             gap_base = _unchained_gap(prev_cand, cand, settings, travel_minutes)
+            # SPEC §6.1 (added 2026-11-25): whether this pair's gap is a same-place handover
+            # (its floor is handover_break_minutes, not driving) -- excluded from tier2's "total
+            # minutes driving alone" below, mirroring stage 1's own split.
+            handover_base = prev_cand.drop.key == cand.pickup.key
             chained = chain_resolved[(prev_idx, idx)]
 
-            leg_dbl, gap_dbl = leg_base, gap_base
+            leg_dbl, gap_dbl, handover_dbl = leg_base, gap_base, handover_base
             if dbl_drop[prev_idx] is not None:
                 dbl_variant = Candidate(
                     student_id=prev_cand.student_id, lesson_type=LessonType.DOUBLE,
@@ -1565,8 +1636,10 @@ def _solve_stage2(
                         leg_dbl = settings.transfer_max_minutes + 1  # forces upgrade off below
                 else:
                     gap_dbl = _unchained_gap(dbl_variant, cand, settings, travel_minutes)
+                    handover_dbl = dbl_variant.drop.key == cand.pickup.key
                     if gap_dbl is None:
                         gap_dbl = gap_base
+                        handover_dbl = handover_base
 
             duration_expr = prev_cand.duration + delta * prev_upgrade
 
@@ -1583,7 +1656,10 @@ def _solve_stage2(
             else:
                 gap_expr = gap_base + (gap_dbl - gap_base) * prev_upgrade
                 model.Add(start_vars[idx] >= start_vars[prev_idx] + duration_expr + gap_expr)
-                tier2_terms.append(gap_expr)
+                drive_base = 0 if handover_base else gap_base
+                drive_dbl = 0 if handover_dbl else gap_dbl
+                drive_expr = drive_base + (drive_dbl - drive_base) * prev_upgrade
+                tier2_terms.append(drive_expr)
                 if cost_aware:
                     # Extra waiting beyond the minimum required gap -- the ">=" above only
                     # floors the gap, so without this cost term stage 2 would have no reason
@@ -1735,7 +1811,10 @@ def solve(
         (
             legacy_stage1_result, legacy_winning, legacy_chain_resolved, legacy_nodes,
             legacy_used_floor,
-        ) = _solve_stage1(parsed, legacy_settings, travel_minutes, location_for, all_locked)
+        ) = _solve_stage1(
+            parsed, legacy_settings, travel_minutes, location_for, all_locked,
+            driving_tests=driving_tests,
+        )
         if legacy_stage1_result.tiers_completed == 0 and not legacy_winning:
             raise RuntimeError("stage 1 (fairness tier) found no schedule at all")
         legacy_stage1_lessons = tuple(
@@ -1780,6 +1859,7 @@ def solve(
                 fairness_boost_by_student=fairness_boost_by_student,
                 single_variant_hint=legacy_stage1_lessons, single_variant_floor=floor_value,
                 single_variant_wall_clock_cap=_COST_AWARE_PASS_WALL_CLOCK_CAP_SECONDS,
+                driving_tests=driving_tests,
             )
         )
         lessons, stage2_nonreproducible = _solve_stage2(
@@ -1817,7 +1897,7 @@ def solve(
         stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = _solve_stage1(
             parsed, settings, travel_minutes, location_for, all_locked,
             on_tier_done=stage1_checkpoint, fairness_boost_by_student=fairness_boost_by_student,
-            single_variant_hint=single_variant_hint,
+            single_variant_hint=single_variant_hint, driving_tests=driving_tests,
         )
         if stage1_result.tiers_completed == 0 and not winning:
             # Unlike stage 2, there is no earlier result to fall back to here -- and this means

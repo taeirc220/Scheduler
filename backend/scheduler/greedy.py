@@ -10,6 +10,7 @@ being worse than an optimiser that can plan a whole day's order at once.
 from collections import defaultdict
 
 from scheduler.models import (
+    DrivingTest,
     Lesson,
     ParseResult,
     Schedule,
@@ -22,6 +23,7 @@ from scheduler.solver import (
     Candidate,
     LessonType,
     LocationFor,
+    _test_sentinel_id,
     _unscheduled_reason_for_student,
     build_candidates,
 )
@@ -96,6 +98,7 @@ def greedy_solve(
     travel_minutes: TravelMinutes,
     location_for: LocationFor,
     locked_lessons: tuple[Lesson, ...] = (),
+    driving_tests: tuple[DrivingTest, ...] = (),
 ) -> SolveResult:
     """A deterministic, append-only greedy schedule, STANDARD-only (SPEC §6.3: the solver
     decides count and type now; this baseline doesn't attempt the DOUBLE-upgrade stage, since
@@ -103,15 +106,31 @@ def greedy_solve(
     Each student may get up to one lesson per distinct available day. Processes one day-rank
     per pass (pass 0 is every student's 1st lesson, pass 1 their 2nd, ...), students in
     `student_id` order within a pass. Candidates are tried in (day, earliest_start) order; the
-    first that fits wins."""
+    first that fits wins.
+
+    H7 (SPEC §6.1, added 2026-11-25): also respects the daily session cap -- a greedy schedule
+    that violated it would be an invalid floor/hint for `solver.solve()`'s own H7-constrained
+    model (SPEC §6.2's fragility fix), making that model's hard floor constraint infeasible and
+    silently falling back to this (H7-violating) schedule verbatim. Best-effort, not optimal:
+    once some day has claimed the one allowed exception slot (session count > 7), no other day
+    is allowed to grow past 7 either, exactly mirroring the real hard rule, just greedily."""
+    test_session_counts = {
+        _test_sentinel_id(test): len(test.student_ids) for test in driving_tests
+    }
     day_lessons: dict[int, list[Lesson]] = defaultdict(list)
     scheduled_days: dict[str, set[int]] = defaultdict(set)
+    sessions_by_day: dict[int, int] = defaultdict(int)
+    exception_day: int | None = None
     lessons: list[Lesson] = list(locked_lessons)
 
     for locked in locked_lessons:
         day_lessons[locked.day].append(locked)
         day_lessons[locked.day].sort(key=lambda lesson: lesson.start)
         scheduled_days[locked.student_id].add(locked.day)
+        sessions_by_day[locked.day] += test_session_counts.get(locked.student_id, 1)
+    for day, count in sessions_by_day.items():
+        if count > settings.max_sessions_per_day:
+            exception_day = day
 
     candidates = build_candidates(
         parsed, settings, location_for, lesson_types=(LessonType.STANDARD,),
@@ -132,13 +151,25 @@ def greedy_solve(
             for candidate in by_student[student_id]:
                 if candidate.day in scheduled_days[student_id]:
                     continue
+                day = candidate.day
+                current_sessions = sessions_by_day[day]
+                if current_sessions >= settings.max_sessions_per_day_exception:
+                    continue  # H7 hard cap: this day is already full
+                if (
+                    current_sessions == settings.max_sessions_per_day
+                    and exception_day is not None and exception_day != day
+                ):
+                    continue  # H7: another day already claimed the one exception slot
                 lesson = _try_append(
-                    candidate, day_lessons[candidate.day], settings, travel_minutes,
+                    candidate, day_lessons[day], settings, travel_minutes,
                 )
                 if lesson is None:
                     continue
-                day_lessons[candidate.day].append(lesson)
-                scheduled_days[student_id].add(candidate.day)
+                day_lessons[day].append(lesson)
+                scheduled_days[student_id].add(day)
+                sessions_by_day[day] += 1
+                if sessions_by_day[day] > settings.max_sessions_per_day:
+                    exception_day = day
                 lessons.append(lesson)
                 break
 

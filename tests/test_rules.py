@@ -225,6 +225,69 @@ def test_any_number_of_lessons_on_different_days_passes():
     assert "H3_DOUBLE_BOOKED" not in _codes(issues)
 
 
+# --- H7 daily session cap (SPEC §6.1, added 2026-11-25) --------------------------------------
+
+
+def _lessons_on_day(day, count):
+    return tuple(
+        _lesson(f"S{i}", day, i * 100, i * 100 + 60, LessonType.STANDARD, HOME, HOME)
+        for i in range(count)
+    )
+
+
+def test_8_sessions_in_a_day_passes():
+    students = [_student(f"S{i}", [Window(0, i * 100, i * 100 + 60, (HOME,))]) for i in range(8)]
+    issues = validate(Schedule(_lessons_on_day(0, 8)), _parsed(*students), _settings())
+    assert "H7_TOO_MANY_SESSIONS" not in _codes(issues)
+    assert "H7_TOO_MANY_EXCEPTION_DAYS" not in _codes(issues)
+
+
+def test_9_sessions_in_a_day_fails():
+    students = [_student(f"S{i}", [Window(0, i * 100, i * 100 + 60, (HOME,))]) for i in range(9)]
+    issues = validate(Schedule(_lessons_on_day(0, 9)), _parsed(*students), _settings())
+    assert "H7_TOO_MANY_SESSIONS" in _codes(issues)
+
+
+def test_two_days_both_at_8_sessions_fails():
+    """At most one day in the week may reach the 8-session exception level."""
+    students = [
+        _student(f"S{i}", [Window(0, i * 100, i * 100 + 60, (HOME,))]) for i in range(8)
+    ] + [
+        _student(f"T{i}", [Window(1, i * 100, i * 100 + 60, (HOME,))]) for i in range(8)
+    ]
+    lessons = _lessons_on_day(0, 8) + tuple(
+        _lesson(f"T{i}", 1, i * 100, i * 100 + 60, LessonType.STANDARD, HOME, HOME)
+        for i in range(8)
+    )
+    issues = validate(Schedule(lessons), _parsed(*students), _settings())
+    assert "H7_TOO_MANY_EXCEPTION_DAYS" in _codes(issues)
+
+
+def test_one_day_at_8_and_another_at_7_passes():
+    students = [
+        _student(f"S{i}", [Window(0, i * 100, i * 100 + 60, (HOME,))]) for i in range(8)
+    ] + [
+        _student(f"T{i}", [Window(1, i * 100, i * 100 + 60, (HOME,))]) for i in range(7)
+    ]
+    lessons = _lessons_on_day(0, 8) + tuple(
+        _lesson(f"T{i}", 1, i * 100, i * 100 + 60, LessonType.STANDARD, HOME, HOME)
+        for i in range(7)
+    )
+    issues = validate(Schedule(lessons), _parsed(*students), _settings())
+    assert "H7_TOO_MANY_EXCEPTION_DAYS" not in _codes(issues)
+
+
+def test_a_driving_tests_students_count_as_sessions_toward_the_cap():
+    """A 2-student driving test plus 7 regular lessons is 9 sessions that day -- over the cap,
+    even though there are only 7 *lessons* in the schedule itself."""
+    students = [_student(f"S{i}", [Window(0, i * 100, i * 100 + 60, (HOME,))]) for i in range(7)]
+    test = DrivingTest(day=0, test_start=20 * 60, student_ids=("S0", "S1"))
+    issues = validate(
+        Schedule(_lessons_on_day(0, 7)), _parsed(*students), _settings(), driving_tests=(test,),
+    )
+    assert "H7_TOO_MANY_SESSIONS" in _codes(issues)
+
+
 # --- H2 overlap and unchained transfers -----------------------------------------------------
 
 
@@ -333,6 +396,116 @@ def test_travel_time_scale_is_applied_exactly_once():
         travel_minutes=_fixed_travel(5),
     )
     assert "H2_GAP_TOO_SHORT" not in _codes(issues_ok)
+
+
+def test_mall_handover_requires_the_handover_break_not_drive_time():
+    """SPEC §6.1/H2 (added 2026-11-25): the previous lesson's drop and this one's pickup are the
+    exact same place (both at the mall) -- the minimum gap is handover_break_minutes (default
+    5), not the (here, zero) drive time."""
+    mall = Location(MALL, "shared:mall")
+    student = _student("S1", [Window(0, 480, 800, (MALL,))])
+    other = _student("S2", [Window(0, 480, 800, (MALL,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall),
+        _lesson(
+            "S2", 0, 543, 603, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall,
+        ),  # only 3 min gap -- less than the 5-min handover break
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(0),
+    )
+    assert "H2_GAP_TOO_SHORT" in _codes(issues)
+
+
+def test_mall_handover_with_the_full_break_passes():
+    mall = Location(MALL, "shared:mall")
+    student = _student("S1", [Window(0, 480, 800, (MALL,))])
+    other = _student("S2", [Window(0, 480, 800, (MALL,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall),
+        _lesson("S2", 0, 545, 605, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(0),
+    )
+    assert "H2_GAP_TOO_SHORT" not in _codes(issues)
+
+
+def test_mall_handover_break_is_configurable():
+    mall = Location(MALL, "shared:mall")
+    student = _student("S1", [Window(0, 480, 800, (MALL,))])
+    other = _student("S2", [Window(0, 480, 800, (MALL,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall),
+        _lesson("S2", 0, 541, 601, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(handover_break_minutes=1),
+        travel_minutes=_fixed_travel(0),
+    )
+    assert "H2_GAP_TOO_SHORT" not in _codes(issues)  # only 1 min needed now
+
+
+def test_different_places_are_not_treated_as_a_handover():
+    """Two different locations of the same Place type (two different schools, say) are not a
+    handover -- only the exact same place (SPEC §6.1) floors the gap."""
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        # Back to back, 0-minute gap, different students' (different-keyed) homes -- would fail
+        # if the 5-min handover floor applied here, but it doesn't since the places differ.
+        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(0),
+    )
+    assert "H2_GAP_TOO_SHORT" not in _codes(issues)
+
+
+# --- Transfer classification (SPEC §6.1/H2, added 2026-11-25) --------------------------------
+
+
+def test_transfer_info_chained():
+    from scheduler.rules import TRANSFER_CHAINED, transfer_info
+
+    prev = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    curr = _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True)
+    kind, chained_minutes, solo_minutes = transfer_info(
+        prev, curr, _settings(), _fixed_travel(5),
+    )
+    assert kind == TRANSFER_CHAINED
+    assert chained_minutes == 5
+    assert solo_minutes is None
+
+
+def test_transfer_info_handover():
+    from scheduler.rules import TRANSFER_HANDOVER, transfer_info
+
+    mall = Location(MALL, "shared:mall")
+    prev = _lesson("S1", 0, 480, 540, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall)
+    curr = _lesson(
+        "S2", 0, 545, 605, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall,
+    )
+    kind, chained_minutes, solo_minutes = transfer_info(
+        prev, curr, _settings(), _fixed_travel(0),
+    )
+    assert kind == TRANSFER_HANDOVER
+    assert chained_minutes is None
+    assert solo_minutes is None
+
+
+def test_transfer_info_solo():
+    from scheduler.rules import TRANSFER_SOLO, transfer_info
+
+    prev = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    curr = _lesson("S2", 0, 550, 610, LessonType.STANDARD, HOME, HOME)
+    kind, chained_minutes, solo_minutes = transfer_info(
+        prev, curr, _settings(), _fixed_travel(7),
+    )
+    assert kind == TRANSFER_SOLO
+    assert chained_minutes is None
+    assert solo_minutes == 7
 
 
 # --- H2 chained pairs -------------------------------------------------------------------------

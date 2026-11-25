@@ -728,6 +728,32 @@ def test_review_returns_the_latest_checkpoint_while_still_running():
     assert len(body["lessons"]) == 1
 
 
+def test_review_classifies_a_same_place_pair_as_handover_not_chained_or_solo():
+    """SPEC §6.1/H2 (added 2026-11-25): two consecutive lessons whose drop/pickup are the exact
+    same place (here, both at a shared mall location) must be reported as HANDOVER, with both
+    minute figures empty -- not SOLO with a 0 figure, the old, confusing behavior."""
+    _set_minimal_ready_session()
+    session.solve_status = "done"
+    mall = Location(Place.MALL, key="shared:mall")
+    session.solve_result = SolveResult(
+        schedule=Schedule((
+            Lesson(student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+                   pickup=mall, drop=mall),
+            Lesson(student_id="S2", day=0, start=545, end=605, lesson_type=LessonType.STANDARD,
+                   pickup=mall, drop=mall),
+        )),
+        status="FEASIBLE", objective_gap=0.0, unscheduled=(), tiers_completed=1,
+        deterministic_time_used=0.5,
+    )
+
+    lessons = client.get("/api/review").json()["lessons"]
+
+    assert lessons[0]["transfer_kind"] is None  # day's first lesson
+    assert lessons[1]["transfer_kind"] == "HANDOVER"
+    assert lessons[1]["chained_drive_minutes"] is None
+    assert lessons[1]["solo_drive_minutes"] is None
+
+
 def test_review_after_a_solve_lists_lessons_and_unscheduled_and_is_not_partial(monkeypatch):
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
@@ -745,6 +771,7 @@ def test_review_after_a_solve_lists_lessons_and_unscheduled_and_is_not_partial(m
     assert set(lesson) == {
         "student_id", "day", "start", "end", "lesson_type", "pickup", "drop",
         "pickup_label", "drop_label", "chained", "locked",
+        "transfer_kind", "chained_drive_minutes", "solo_drive_minutes",
     }
     assert "possibly_nonreproducible" in body
     assert "deterministic_time_used" in body
@@ -1153,6 +1180,54 @@ def test_move_into_a_disabled_window_is_rejected_even_though_a_raw_window_would_
 
     assert response.status_code == 422
     assert any(issue["code"] == "H1_WINDOW" for issue in response.json()["detail"])
+
+
+def test_moving_a_lesson_past_the_h7_daily_session_cap_is_blocked():
+    """SPEC §6.1 H7 (added 2026-11-25): a manual edit that would push a day over the 8-session
+    hard cap is rejected with a plain Hebrew-labelled code, same as any other hard rule."""
+    session.reset()
+    session.places = {}
+    students = [
+        Student(
+            id=f"S{i}", name=f"n{i}", row=2,
+            windows=(Window(day=0, start=0, end=24 * 60, places=(Place.HOME,)),
+                     Window(day=1, start=0, end=24 * 60, places=(Place.HOME,))),
+            home_address=f"address {i}",
+        )
+        for i in range(9)
+    ]
+    session.parsed = ParseResult(students=students, issues=[])
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60), 1: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+
+    day0_lessons = tuple(
+        Lesson(
+            student_id=f"S{i}", day=0, start=i * 100, end=i * 100 + 60,
+            lesson_type=LessonType.STANDARD,
+            pickup=Location(Place.HOME, key=f"home:S{i}"),
+            drop=Location(Place.HOME, key=f"home:S{i}"),
+        )
+        for i in range(8)
+    )
+    day1_lesson = Lesson(
+        student_id="S8", day=1, start=0, end=60, lesson_type=LessonType.STANDARD,
+        pickup=Location(Place.HOME, key="home:S8"), drop=Location(Place.HOME, key="home:S8"),
+    )
+    session.solve_result = SolveResult(
+        schedule=Schedule((*day0_lessons, day1_lesson)),
+        status="FEASIBLE", objective_gap=0.0, unscheduled=(), tiers_completed=1,
+        deterministic_time_used=0.1,
+    )
+
+    # Move S8's lesson onto day 0 too -- 9 sessions that day, over the 8-session hard cap.
+    response = client.post("/api/review/lessons/8/move", json={"day": 0, "start": 900})
+
+    assert response.status_code == 422
+    assert any(issue["code"] == "H7_TOO_MANY_SESSIONS" for issue in response.json()["detail"])
+    # Rejected outright -- the schedule is unchanged, not partially applied.
+    assert len(client.get("/api/review").json()["lessons"]) == 9
 
 
 def test_delete_removes_the_lesson_and_does_not_add_it_to_unscheduled(monkeypatch):

@@ -449,6 +449,12 @@ export interface ReviewLesson {
   drop_label: string
   chained: boolean
   locked: boolean
+  // Three handover states (SPEC §6.1/H2, added 2026-11-25): null for a day's first lesson
+  // (nothing before it to transfer from). Exactly one of the two minute figures is set, except
+  // for "HANDOVER" where both are null.
+  transfer_kind: 'CHAINED' | 'HANDOVER' | 'SOLO' | null
+  chained_drive_minutes: number | null
+  solo_drive_minutes: number | null
 }
 
 export interface UnscheduledItem {

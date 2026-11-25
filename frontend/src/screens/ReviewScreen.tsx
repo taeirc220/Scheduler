@@ -99,11 +99,19 @@ function LessonTypeBadge({ type }: { type: string }) {
   )
 }
 
-function ChainBadge({ chained }: { chained: boolean }) {
+/** Three handover states (SPEC §6.1/H2, added 2026-11-25): "מחובר" (the next student drives the
+ * previous one to their drop), "החלפה במקום" (same place, no driving -- just the mandatory
+ * handover break), or "נפרד" (the instructor drives alone). `null` for a day's first lesson
+ * (nothing before it to transfer from). */
+function TransferBadge({ kind }: { kind: ReviewLesson['transfer_kind'] }) {
+  if (kind === null) {
+    return <span style={{ color: 'var(--color-text-muted)', fontSize: 13 }}>—</span>
+  }
+  const label = kind === 'CHAINED' ? 'מחובר' : kind === 'HANDOVER' ? 'החלפה במקום' : 'נפרד'
   return (
     <span className="badge badge-muted" style={{ gap: 4 }}>
-      {chained && <LinkIcon size={12} />}
-      {chained ? 'מחובר' : 'נפרד'}
+      {kind === 'CHAINED' && <LinkIcon size={12} />}
+      {label}
     </span>
   )
 }
@@ -115,7 +123,7 @@ function IdleGapRow({ minutes }: { minutes: number }) {
   return (
     <tr>
       <td
-        colSpan={6}
+        colSpan={8}
         style={{
           padding: '6px 14px', color: 'var(--color-text-muted)', fontSize: 12,
           textAlign: 'center', background: 'var(--color-bg)',
@@ -198,14 +206,16 @@ function LessonRow({
         <td>
           <span dir="rtl">{lesson.pickup_label} ← {lesson.drop_label}</span>
         </td>
-        <td><ChainBadge chained={lesson.chained} /></td>
+        <td><TransferBadge kind={lesson.transfer_kind} /></td>
+        <td>{lesson.chained_drive_minutes ?? ''}</td>
+        <td>{lesson.solo_drive_minutes ?? ''}</td>
         <td style={{ color: 'var(--color-text-muted)', fontSize: 13 }}>
           {selected ? 'נבחר' : 'לבחירה'}
         </td>
       </tr>
       {selected && (
         <tr className="actions-row">
-          <td colSpan={6} style={{ background: 'var(--color-primary-tint)', padding: 14 }}>
+          <td colSpan={8} style={{ background: 'var(--color-primary-tint)', padding: 14 }}>
             <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'flex-end' }}>
               <div>
                 <span className="field-label">סוג שיעור</span>
@@ -819,6 +829,8 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
                   <th>סוג שיעור</th>
                   <th>איסוף ← הורדה</th>
                   <th>חיבור</th>
+                  <th>הסעת התלמיד הקודם (דק&apos;)</th>
+                  <th>נסיעה לבד לפני האיסוף (דק&apos;)</th>
                   <th></th>
                 </tr>
               </thead>

@@ -171,6 +171,24 @@ class Settings:
     transfer_target_minutes: int = 7
     transfer_max_minutes: int = 10
     pickup_buffer_minutes: int = 0
+    # H2 mall handover (SPEC §6.1, added 2026-11-25): when the previous lesson's drop and this
+    # one's pickup are the *same place* (no driving needed between them -- typically two
+    # consecutive mall lessons, or a lesson right next to a driving-test block at the mall), the
+    # minimum gap is this setting instead of the usual drive time (which would otherwise be 0).
+    # Still an unchained pair (H2), never counted as driving-alone time.
+    handover_break_minutes: int = 5
+    # H7 Daily session cap (SPEC §6.1, added 2026-11-25). Hard: at most
+    # max_sessions_per_day_exception (8) sessions on any one day, and at most
+    # max_days_at_exception (1) day in the week may actually reach that exception level (every
+    # other day is capped at max_sessions_per_day, 7). Soft: the solver also minimises sessions
+    # beyond ideal_sessions_per_day (6) on any day, ranked right after fairness (and must-
+    # schedule) -- so it spreads lessons across days rather than dropping them; a 7th lesson is
+    # still better than no lesson. A driving-test block (§6.5) counts as one session per student
+    # in it (a pair test counts as two, a single-student test as one).
+    ideal_sessions_per_day: int = 6
+    max_sessions_per_day: int = 7
+    max_sessions_per_day_exception: int = 8
+    max_days_at_exception: int = 1
     travel_time_scale: float = 1.0
     solver_time_limit_seconds: int = 60
     # Driving tests (SPEC §6.x, added 2026-11-11; timing redefined 2026-11-14): per-student

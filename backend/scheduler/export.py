@@ -28,7 +28,7 @@ from scheduler.models import (
 )
 from scheduler.places import PlaceEntry
 from scheduler.routing import HomeResolution
-from scheduler.rules import TravelMinutes, drive_minutes
+from scheduler.rules import TravelMinutes, transfer_info
 
 # Bare day names (no "יום" prefix -- that's its own column), Sunday first, matching DAY_HEADERS'
 # own order (SPEC §4).
@@ -55,8 +55,12 @@ _DETAIL_LABELS = {"mall": "קניון", "school": "בית ספר"}
 
 _WEEKLY_HEADER = (
     "תאריך", "יום", "שעת התחלה", "שעת סיום", "תלמיד/ה", "סוג שיעור", "איסוף", "הורדה",
-    "מחובר/נפרד", "זמן מעבר (דק')",
+    "מחובר/החלפה במקום/נפרד", "הסעת התלמיד הקודם (דק')", "נסיעה לבד לפני האיסוף (דק')",
 )
+
+# Three handover states (SPEC §6.1/H2, added 2026-11-25): mirrors rules.py's TRANSFER_CHAINED/
+# TRANSFER_HANDOVER/TRANSFER_SOLO.
+_TRANSFER_LABELS = {"CHAINED": "מחובר", "HANDOVER": "החלפה במקום", "SOLO": "נפרד"}
 
 
 def _format_time(minutes: int) -> str:
@@ -77,15 +81,23 @@ def _place_display(location: Location, places_by_id: dict[str, PlaceEntry]) -> s
     return _PLACE_FALLBACK[location.place]
 
 
-def _leg_minutes(
-    prev: Lesson, curr: Lesson, settings: Settings, travel_minutes: TravelMinutes,
-) -> float | None:
-    """The same leg definition `rules.py` validates against (SPEC §6.1): chained measures the
-    next student's own pickup-to-prev's-drop leg; unchained measures the instructor's alone
-    drive from prev's drop to next's pickup."""
-    if curr.chained:
-        return drive_minutes(curr.pickup, prev.drop, travel_minutes, settings)
-    return drive_minutes(prev.drop, curr.pickup, travel_minutes, settings)
+def _transfer_columns(
+    prev: Lesson | None, curr: Lesson, settings: Settings, travel_minutes: TravelMinutes,
+) -> tuple[str, float | str, float | str]:
+    """The three display columns for one consecutive pair (SPEC §6.1/H2, added 2026-11-25),
+    replacing the old single, ambiguous "זמן מעבר" figure (which showed 0 for a same-place
+    handover exactly as it would for a true zero-distance solo drive). Empty strings, not
+    `None`, so openpyxl writes a blank cell rather than the literal word "None". `prev=None`
+    (a day's first lesson) has nothing to show at all."""
+    if prev is None:
+        return "", "", ""
+    kind, chained_minutes, solo_minutes = transfer_info(prev, curr, settings, travel_minutes)
+    label = _TRANSFER_LABELS[kind]
+    return (
+        label,
+        chained_minutes if chained_minutes is not None else "",
+        solo_minutes if solo_minutes is not None else "",
+    )
 
 
 def _by_day_sorted(schedule: Schedule) -> dict[int, list[Lesson]]:
@@ -101,8 +113,8 @@ def _by_day_sorted(schedule: Schedule) -> dict[int, list[Lesson]]:
 
 
 def _weekly_row(
-    lesson: Lesson, leg: float | None, week_start: date, students_by_id: dict[str, Student],
-    places_by_id: dict[str, PlaceEntry],
+    lesson: Lesson, transfer_columns: tuple[str, float | str, float | str], week_start: date,
+    students_by_id: dict[str, Student], places_by_id: dict[str, PlaceEntry],
 ) -> tuple:
     student = students_by_id.get(lesson.student_id)
     name = student.name if student is not None else lesson.student_id
@@ -115,8 +127,7 @@ def _weekly_row(
         _LESSON_TYPE_LABELS[lesson.lesson_type.value],
         _place_display(lesson.pickup, places_by_id),
         _place_display(lesson.drop, places_by_id),
-        "מחובר" if lesson.chained else "נפרד",
-        leg if leg is not None else "",
+        *transfer_columns,
     )
 
 
@@ -142,6 +153,7 @@ def _test_row(
         mall,
         mall,
         "נפרד",
+        "",
         "",
     )
 
@@ -172,9 +184,9 @@ def _weekly_sheet(
     rows: list[tuple[int, int, tuple]] = []
     for lessons in _by_day_sorted(schedule).values():
         for index, lesson in enumerate(lessons):
-            leg = _leg_minutes(lessons[index - 1], lesson, settings, travel_minutes) \
-                if index > 0 else None
-            row = _weekly_row(lesson, leg, week_start, students_by_id, places_by_id)
+            prev = lessons[index - 1] if index > 0 else None
+            transfer_columns = _transfer_columns(prev, lesson, settings, travel_minutes)
+            row = _weekly_row(lesson, transfer_columns, week_start, students_by_id, places_by_id)
             rows.append((lesson.day, lesson.start, row))
     for test in driving_tests:
         rows.append((
@@ -197,12 +209,12 @@ def _by_student_sheet(
     _write_header(sheet, (*_WEEKLY_HEADER, "הערה"))
 
     by_day = _by_day_sorted(schedule)
-    leg_by_lesson: dict[int, float | None] = {}
+    transfer_by_lesson: dict[int, tuple[str, float | str, float | str]] = {}
     for lessons in by_day.values():
         for index, lesson in enumerate(lessons):
-            leg_by_lesson[id(lesson)] = (
-                _leg_minutes(lessons[index - 1], lesson, settings, travel_minutes)
-                if index > 0 else None
+            prev = lessons[index - 1] if index > 0 else None
+            transfer_by_lesson[id(lesson)] = _transfer_columns(
+                prev, lesson, settings, travel_minutes,
             )
     students_by_id = {s.id: s for s in students}
 
@@ -219,11 +231,11 @@ def _by_student_sheet(
                 _HAS_TEST_NOTE if student.id in test_student_ids
                 else f"לא שובץ: {unscheduled_by_student.get(student.id, '')}"
             )
-            rows.append((None, "", "", "", student.name, "", "", "", "", "", note))
+            rows.append((None, "", "", "", student.name, "", "", "", "", "", "", note))
             continue
         for lesson in lessons:
             row = _weekly_row(
-                lesson, leg_by_lesson[id(lesson)], week_start, students_by_id, places_by_id,
+                lesson, transfer_by_lesson[id(lesson)], week_start, students_by_id, places_by_id,
             )
             rows.append((*row, ""))
     for row in rows:
@@ -321,8 +333,8 @@ def _messages_sheet(
 
 
 _PRINT_HEADER = (
-    "שעת התחלה", "שעת סיום", "תלמיד/ה", "סוג שיעור", "איסוף", "הורדה", "מחובר/נפרד",
-    "זמן מעבר (דק')",
+    "שעת התחלה", "שעת סיום", "תלמיד/ה", "סוג שיעור", "איסוף", "הורדה",
+    "מחובר/החלפה במקום/נפרד", "הסעת התלמיד הקודם (דק')", "נסיעה לבד לפני האיסוף (דק')",
 )
 
 
@@ -340,8 +352,7 @@ def _print_view_sheet(
 
     by_day = _by_day_sorted(schedule)
     days = sorted(by_day)
-    sheet.append(("יום", "שעת התחלה", "שעת סיום", "תלמיד/ה", "סוג שיעור", "איסוף", "הורדה",
-                   "מחובר/נפרד", "זמן מעבר (דק')"))
+    sheet.append(("יום", *_PRINT_HEADER))
     for cell in sheet[1]:
         cell.font = Font(bold=True)
     sheet.freeze_panes = "A2"
@@ -351,8 +362,8 @@ def _print_view_sheet(
         day_date = (week_start + timedelta(days=day)).strftime("%d/%m/%Y")
         day_label = f"יום {_DAY_NAMES[day]} ({day_date})"
         for index, lesson in enumerate(lessons):
-            leg = _leg_minutes(lessons[index - 1], lesson, settings, travel_minutes) \
-                if index > 0 else None
+            prev = lessons[index - 1] if index > 0 else None
+            transfer_columns = _transfer_columns(prev, lesson, settings, travel_minutes)
             student = students_by_id.get(lesson.student_id)
             name = student.name if student is not None else lesson.student_id
             sheet.append((
@@ -361,8 +372,7 @@ def _print_view_sheet(
                 _LESSON_TYPE_LABELS[lesson.lesson_type.value],
                 _place_display(lesson.pickup, places_by_id),
                 _place_display(lesson.drop, places_by_id),
-                "מחובר" if lesson.chained else "נפרד",
-                leg if leg is not None else "",
+                *transfer_columns,
             ))
         if day != days[-1]:
             sheet.row_breaks.append(Break(id=sheet.max_row))
