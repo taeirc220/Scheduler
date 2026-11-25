@@ -2064,7 +2064,11 @@ def test_get_driving_tests_starts_empty_and_unconfirmed():
 def test_add_driving_test_computes_the_block_and_shows_it():
     _set_minimal_ready_session()
     response = client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1", "S2"]},
+        "/api/driving-tests",
+        json={
+            "day": 2, "test_start": 14 * 60,
+            "students": [{"student_id": "S1"}, {"student_id": "S2"}],
+        },
     )
     assert response.status_code == 200
     body = response.json()
@@ -2073,15 +2077,150 @@ def test_add_driving_test_computes_the_block_and_shows_it():
     assert test["day"] == 2
     assert test["test_start"] == 14 * 60
     assert test["student_ids"] == ["S1", "S2"]
+    assert test["student_names"] == {"S1": "A", "S2": "B"}
     assert test["block_start"] == 12 * 60 + 30
     assert test["block_end"] == 14 * 60 + 45
     assert "test_end" not in test
 
 
+def test_add_driving_test_with_a_free_text_student_not_in_the_roster():
+    """SPEC §6.5 (2026-11-25): a student who already knows their test day often never submits
+    availability -- the instructor can type their name directly instead of picking from the
+    roster. They get a synthetic ID, shown by name everywhere, never clash with a real one."""
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"name": "דני כהן"}]},
+    )
+    assert response.status_code == 200
+    test = response.json()["tests"][0]
+    assert len(test["student_ids"]) == 1
+    walk_in_id = test["student_ids"][0]
+    assert walk_in_id not in ("S1", "S2")
+    assert test["student_names"] == {walk_in_id: "דני כהן"}
+    # No availability at all to compare the block against -- never a TEST_OUTSIDE_STUDENT_WINDOW
+    # warning for this student (unlike a roster student whose own window the block misses).
+    assert all(w["student_id"] != walk_in_id for w in test["warnings"])
+
+
+def test_add_driving_test_mixing_a_roster_student_and_a_free_text_one():
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/driving-tests",
+        json={
+            "day": 2, "test_start": 14 * 60,
+            "students": [{"student_id": "S1"}, {"name": "דני כהן"}],
+        },
+    )
+    assert response.status_code == 200
+    test = response.json()["tests"][0]
+    assert "S1" in test["student_ids"]
+    assert test["student_names"]["S1"] == "A"
+
+
+def test_add_driving_test_rejects_a_blank_free_text_name():
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "students": [{"name": "   "}]},
+    )
+    assert response.status_code == 422
+
+
+def test_free_text_test_student_is_rolled_back_when_the_test_is_rejected():
+    """A free-text test student created mid-call never lingers in session memory once the call
+    as a whole is rejected (here: the second slot's student_id doesn't exist)."""
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/driving-tests",
+        json={
+            "day": 2, "test_start": 14 * 60,
+            "students": [{"name": "דני כהן"}, {"student_id": "NOPE"}],
+        },
+    )
+    assert response.status_code == 404
+    assert session.walk_in_test_students == {}
+
+
+def test_removing_a_driving_test_drops_its_free_text_student():
+    _set_minimal_ready_session()
+    client.post(
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"name": "דני כהן"}]},
+    )
+    assert len(session.walk_in_test_students) == 1
+    client.delete("/api/driving-tests/0")
+    assert session.walk_in_test_students == {}
+
+
+def test_a_free_text_test_student_gets_no_regular_lesson_and_is_not_a_failure(monkeypatch):
+    """End to end (SPEC §6.5, 2026-11-25): a free-text test student with no submitted
+    availability never gets a regular lesson, is excluded from the unscheduled-failures list
+    (HAS_TEST, same as a roster test student), and shows up in the export's by-student and
+    messages sheets by name with their test line only."""
+    import io
+
+    from openpyxl import load_workbook
+
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {
+        normalize(MALL_DISPLAY_NAME): PlaceEntry(
+            place_id="MALL1", address="", aliases=(MALL_DISPLAY_NAME,),
+        ),
+    }
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S2", name="B", row=3,
+                    windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {d: WorkingRange(0, 24 * 60) for d in range(6)}
+    session.working_hours_confirmed = True
+    client.post(
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"name": "דני כהן"}]},
+    )
+    client.post("/api/driving-tests/confirm")
+    client.post("/api/solve")
+    status = _wait_for_solve()
+    assert status["status"] == "done"
+
+    review = client.get("/api/review").json()
+    walk_in_id = review["driving_tests"][0]["student_ids"][0]
+    assert all(lesson["student_id"] != walk_in_id for lesson in review["lessons"])
+    # Present in the raw unscheduled list, same as a roster test student, but tagged HAS_TEST --
+    # never a scheduling failure (SPEC §6.5).
+    walk_in_entries = [item for item in review["unscheduled"] if item["student_id"] == walk_in_id]
+    assert [item["reason"] for item in walk_in_entries] == ["HAS_TEST"]
+
+    export_response = client.get("/api/export")
+    assert export_response.status_code == 200
+    workbook = load_workbook(io.BytesIO(export_response.content))
+    by_student = {
+        row[4]: row[-1]
+        for row in workbook["לפי תלמיד"].iter_rows(min_row=2, values_only=True)
+    }
+    assert by_student["דני כהן"] == "טסט השבוע"
+    messages = {
+        row[0]: row[1] for row in workbook["הודעות"].iter_rows(min_row=2, values_only=True)
+    }
+    assert "טסט" in messages["דני כהן"]
+    assert "השיעורים שלך" not in messages["דני כהן"]
+    unscheduled_names = [
+        row[0] for row in workbook["לא שובצו"].iter_rows(min_row=2, values_only=True)
+    ]
+    assert "דני כהן" not in unscheduled_names
+
+
 def test_add_driving_test_unknown_student_is_404():
     _set_minimal_ready_session()
     response = client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["NOPE"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"student_id": "NOPE"}]},
     )
     assert response.status_code == 404
 
@@ -2089,7 +2228,7 @@ def test_add_driving_test_unknown_student_is_404():
 def test_add_driving_test_rejects_zero_students():
     _set_minimal_ready_session()
     response = client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": []},
+        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "students": []},
     )
     assert response.status_code == 422
 
@@ -2098,7 +2237,10 @@ def test_add_driving_test_rejects_three_students():
     _set_minimal_ready_session()
     response = client.post(
         "/api/driving-tests",
-        json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1", "S2", "S1"]},
+        json={
+            "day": 2, "test_start": 14 * 60,
+            "students": [{"student_id": "S1"}, {"student_id": "S2"}, {"student_id": "S1"}],
+        },
     )
     assert response.status_code == 422
 
@@ -2106,7 +2248,11 @@ def test_add_driving_test_rejects_three_students():
 def test_add_driving_test_rejects_the_same_student_twice():
     _set_minimal_ready_session()
     response = client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1", "S1"]},
+        "/api/driving-tests",
+        json={
+            "day": 2, "test_start": 14 * 60,
+            "students": [{"student_id": "S1"}, {"student_id": "S1"}],
+        },
     )
     assert response.status_code == 422
 
@@ -2114,10 +2260,12 @@ def test_add_driving_test_rejects_the_same_student_twice():
 def test_add_driving_test_rejects_a_student_who_already_has_one_this_week():
     _set_minimal_ready_session()
     client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"student_id": "S1"}]},
     )
     response = client.post(
-        "/api/driving-tests", json={"day": 3, "test_start": 14 * 60, "student_ids": ["S1"]},
+        "/api/driving-tests",
+        json={"day": 3, "test_start": 14 * 60, "students": [{"student_id": "S1"}]},
     )
     assert response.status_code == 409
     assert response.json()["detail"] == "DRIVING_TEST_STUDENT_ALREADY_HAS_ONE"
@@ -2126,10 +2274,12 @@ def test_add_driving_test_rejects_a_student_who_already_has_one_this_week():
 def test_add_driving_test_rejects_an_overlapping_block():
     _set_minimal_ready_session()
     client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"student_id": "S1"}]},
     )
     response = client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60 + 30, "student_ids": ["S2"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60 + 30, "students": [{"student_id": "S2"}]},
     )
     assert response.status_code == 409
     assert response.json()["detail"] == "DRIVING_TEST_OVERLAPS_ANOTHER"
@@ -2141,7 +2291,8 @@ def test_add_driving_test_on_an_unsubmitted_day_and_time_is_not_blocked():
     # rejection (day 2 isn't even a working day here, and S1's only window is day 0/HOME).
     _set_minimal_ready_session()
     response = client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"student_id": "S1"}]},
     )
     assert response.status_code == 200
     test = response.json()["tests"][0]
@@ -2154,7 +2305,8 @@ def test_add_driving_test_resets_confirmation():
     _set_minimal_ready_session()
     assert session.driving_tests_confirmed is True
     client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"student_id": "S1"}]},
     )
     assert session.driving_tests_confirmed is False
 
@@ -2162,7 +2314,8 @@ def test_add_driving_test_resets_confirmation():
 def test_remove_driving_test():
     _set_minimal_ready_session()
     client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"student_id": "S1"}]},
     )
     response = client.delete("/api/driving-tests/0")
     assert response.json()["tests"] == []
@@ -2189,7 +2342,8 @@ def test_solve_blocked_until_driving_tests_confirmed():
 def test_a_new_upload_clears_driving_tests_and_their_confirmation():
     _set_minimal_ready_session()
     client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"student_id": "S1"}]},
     )
     client.post("/api/driving-tests/confirm")
 
@@ -2222,7 +2376,8 @@ def _solve_with_a_driving_test(monkeypatch):
     session.default_working_hours = {d: WorkingRange(0, 24 * 60) for d in range(6)}
     session.working_hours_confirmed = True
     client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"student_id": "S1"}]},
     )
     client.post("/api/driving-tests/confirm")
     client.post("/api/solve")
@@ -2254,7 +2409,8 @@ def test_solve_succeeds_when_no_regular_window_ever_references_the_mall(monkeypa
     session.default_working_hours = {d: WorkingRange(0, 24 * 60) for d in range(6)}
     session.working_hours_confirmed = True
     client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"student_id": "S1"}]},
     )
     client.post("/api/driving-tests/confirm")
 
@@ -2425,7 +2581,8 @@ def test_changing_week_start_does_not_mark_the_schedule_outdated(monkeypatch):
 def test_adding_a_driving_test_after_a_solve_marks_the_schedule_outdated(monkeypatch):
     _solve_two_students(monkeypatch)
     client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"student_id": "S1"}]},
     )
     assert client.get("/api/review").json()["outdated"] is True
 
@@ -2433,7 +2590,8 @@ def test_adding_a_driving_test_after_a_solve_marks_the_schedule_outdated(monkeyp
 def test_removing_a_driving_test_after_a_solve_marks_the_schedule_outdated(monkeypatch):
     _solve_two_students(monkeypatch)
     client.post(
-        "/api/driving-tests", json={"day": 2, "test_start": 14 * 60, "student_ids": ["S1"]},
+        "/api/driving-tests",
+        json={"day": 2, "test_start": 14 * 60, "students": [{"student_id": "S1"}]},
     )
     session.schedule_outdated = False  # reset: we're testing removal, not the add above
     client.delete("/api/driving-tests/0")

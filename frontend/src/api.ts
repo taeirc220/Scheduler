@@ -364,6 +364,9 @@ export interface DrivingTest {
   day: number
   test_start: number
   student_ids: string[]
+  // Resolves every id in student_ids to a display name -- roster or walk-in (free-text, added
+  // 2026-11-25) alike -- so nothing here needs a separate roster lookup to show a test card.
+  student_names: Record<string, string>
   block_start: number
   block_end: number
   warnings: DrivingTestWarning[]
@@ -378,13 +381,17 @@ export function getDrivingTests(): Promise<ApiResult<DrivingTestsSummary>> {
   return fetch('/api/driving-tests').then(asJsonOrError<DrivingTestsSummary>)
 }
 
+// One test slot: either an existing roster student (by id) or a free-text name for a student
+// not in the uploaded roster (SPEC §6.5, added 2026-11-25).
+export type DrivingTestStudentRef = { student_id: string } | { name: string }
+
 export function addDrivingTest(
-  day: number, testStart: number, studentIds: string[],
+  day: number, testStart: number, students: DrivingTestStudentRef[],
 ): Promise<ApiResult<DrivingTestsSummary>> {
   return fetch('/api/driving-tests', {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify({ day, test_start: testStart, student_ids: studentIds }),
+    body: JSON.stringify({ day, test_start: testStart, students }),
   }).then(asJsonOrError<DrivingTestsSummary>)
 }
 

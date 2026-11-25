@@ -724,6 +724,17 @@ def test_a_two_student_test_checks_both_students_windows_independently():
     assert [i.student_id for i in matching] == ["S2"]
 
 
+def test_a_test_for_a_student_with_no_windows_at_all_has_no_window_warning():
+    """SPEC §6.5 (2026-11-25): a walk-in (free-text) test student has no submitted availability
+    at all -- "outside their own window" implies a known window being violated, which doesn't
+    apply here, unlike a roster student whose stated window the block happens to miss."""
+    settings = _settings()
+    student = _student("S1", [])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+    issues = validate(Schedule(()), _parsed(student), settings, driving_tests=(test,))
+    assert "TEST_OUTSIDE_STUDENT_WINDOW" not in _codes(issues)
+
+
 def test_a_test_for_a_student_not_in_parsed_is_skipped_not_a_crash():
     settings = _settings()
     test = DrivingTest(day=2, test_start=14 * 60, student_ids=("GHOST",))

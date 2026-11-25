@@ -4,6 +4,7 @@ import time
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Response, UploadFile
@@ -29,6 +30,7 @@ from scheduler.models import (
     Schedule,
     Settings,
     Severity,
+    Student,
     Unscheduled,
     WorkingRange,
     drop_place_for,
@@ -505,14 +507,19 @@ def set_week_start(body: SetWeekStart) -> dict:
 def _driving_test_dict(test: DrivingTest, settings: Settings, index: int) -> dict:
     """One test's computed block plus its own warnings (outside working hours or a student's
     own window, SPEC §6.x) -- validated alone, not against the full set, so this never reports
-    an overlap with another test (that's a hard rejection at add-time, not a standing warning)."""
-    issues = validate(Schedule(()), _effective_parsed(), settings, driving_tests=(test,))
+    an overlap with another test (that's a hard rejection at add-time, not a standing warning).
+    `student_names` (2026-11-25) resolves each student_id to a display name, roster or walk-in
+    alike, so the frontend never needs a separate lookup for a walk-in test student's name."""
+    parsed = _effective_parsed()
+    issues = validate(Schedule(()), parsed, settings, driving_tests=(test,))
     warnings = [i for i in issues if i.severity == Severity.WARNING]
+    names_by_id = {s.id: s.name for s in parsed.students}
     return {
         "index": index,
         "day": test.day,
         "test_start": test.test_start,
         "student_ids": list(test.student_ids),
+        "student_names": {sid: names_by_id.get(sid, sid) for sid in test.student_ids},
         "block_start": test.block_start(settings),
         "block_end": test.block_end(settings),
         "warnings": [{"code": w.code, "student_id": w.student_id} for w in warnings],
@@ -537,47 +544,98 @@ def get_driving_tests() -> dict:
     return _driving_tests_summary()
 
 
+class DrivingTestStudentRef(BaseModel):
+    """One slot in a driving test (SPEC §6.5): either an existing roster student (`student_id`)
+    or a free-text name for a student not in the uploaded roster (`name`, added 2026-11-25 --
+    a student who already knows their test day often never submits availability at all).
+    Exactly one of the two."""
+
+    student_id: str | None = None
+    name: str | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one(self) -> "DrivingTestStudentRef":
+        if (self.student_id is None) == (self.name is None):
+            raise ValueError("each test student needs exactly one of student_id or name")
+        if self.name is not None and not self.name.strip():
+            raise ValueError("a free-text student name cannot be blank")
+        return self
+
+
 class AddDrivingTest(BaseModel):
     day: int
     test_start: int
-    student_ids: list[str]
+    students: list[DrivingTestStudentRef]
 
     @model_validator(mode="after")
-    def _one_or_two_distinct_students(self) -> "AddDrivingTest":
-        if not 1 <= len(self.student_ids) <= 2:
+    def _one_or_two_students(self) -> "AddDrivingTest":
+        if not 1 <= len(self.students) <= 2:
             raise ValueError("a driving test needs 1 or 2 students")
-        if len(set(self.student_ids)) != len(self.student_ids):
-            raise ValueError("a driving test cannot list the same student twice")
         return self
+
+
+def _new_walk_in_test_student(name: str) -> Student:
+    """SPEC §6.5 (2026-11-25): a session-only Student with no windows, for a free-text test
+    entry -- never added to session.parsed (the uploaded roster), so RequestsScreen and the
+    fairness rotation never see it; _effective_parsed() merges it in for everything downstream
+    that needs to show or export it."""
+    student = Student(
+        id=f"walk-in-{uuid4().hex[:10]}", name=name.strip(), row=-1, windows=(),
+        walk_in_test=True,
+    )
+    session.walk_in_test_students[student.id] = student
+    return student
 
 
 @app.post("/api/driving-tests")
 def add_driving_test(body: AddDrivingTest) -> dict:
-    """SPEC §6.x: date/time/1-2 students; the block is computed and shown (never asked for
-    directly). Rejected outright (never silently adjusted) for: an unknown student, a student
-    who already has a test this week (decision: one test per student per week), or a block that
+    """SPEC §6.5: date/time/1-2 students, each either a roster student or a free-text name
+    (2026-11-25). The block is computed and shown (never asked for directly). Rejected outright
+    (never silently adjusted) for: an unknown student_id, the same student twice, a student who
+    already has a test this week (decision: one test per student per week), or a block that
     overlaps another test's (H2: one car) -- but allowed, with only a warning, outside working
-    hours or either student's own window (SPEC §6.x: fixed by the licensing office)."""
+    hours or either student's own window (SPEC §6.5: fixed by the licensing office). A free-text
+    name never collides with "already has a test" or "same student twice" by construction (its
+    ID is freshly generated here), but is still checked for a blank/whitespace-only name."""
     if session.parsed is None:
         return {"error": "NO_UPLOAD"}
-    for student_id in body.student_ids:
-        _find_student(student_id)
 
-    already_tested = {sid for test in session.driving_tests for sid in test.student_ids}
-    duplicate = next((sid for sid in body.student_ids if sid in already_tested), None)
-    if duplicate is not None:
-        raise HTTPException(status_code=409, detail="DRIVING_TEST_STUDENT_ALREADY_HAS_ONE")
+    resolved_ids: list[str] = []
+    created_walk_ins: list[str] = []
+    try:
+        for ref in body.students:
+            if ref.student_id is not None:
+                _find_student(ref.student_id)
+                resolved_ids.append(ref.student_id)
+            else:
+                student = _new_walk_in_test_student(ref.name)
+                created_walk_ins.append(student.id)
+                resolved_ids.append(student.id)
 
-    candidate = DrivingTest(
-        day=body.day, test_start=body.test_start, student_ids=tuple(body.student_ids),
-    )
-    settings = Settings(working_hours=_effective_working_hours())
-    issues = validate(
-        Schedule(()), _effective_parsed(), settings,
-        driving_tests=(*session.driving_tests, candidate),
-    )
-    if any(i.code == "TEST_OVERLAP" for i in issues):
-        raise HTTPException(status_code=409, detail="DRIVING_TEST_OVERLAPS_ANOTHER")
+        if len(set(resolved_ids)) != len(resolved_ids):
+            raise HTTPException(status_code=422, detail="DRIVING_TEST_DUPLICATE_STUDENT")
+
+        already_tested = {sid for test in session.driving_tests for sid in test.student_ids}
+        duplicate = next((sid for sid in resolved_ids if sid in already_tested), None)
+        if duplicate is not None:
+            raise HTTPException(status_code=409, detail="DRIVING_TEST_STUDENT_ALREADY_HAS_ONE")
+
+        candidate = DrivingTest(
+            day=body.day, test_start=body.test_start, student_ids=tuple(resolved_ids),
+        )
+        settings = Settings(working_hours=_effective_working_hours())
+        issues = validate(
+            Schedule(()), _effective_parsed(), settings,
+            driving_tests=(*session.driving_tests, candidate),
+        )
+        if any(i.code == "TEST_OVERLAP" for i in issues):
+            raise HTTPException(status_code=409, detail="DRIVING_TEST_OVERLAPS_ANOTHER")
+    except HTTPException:
+        # Nothing committed on rejection -- a walk-in Student created just for this call is
+        # rolled back too, so a failed add never leaves an orphaned synthetic student behind.
+        for walk_in_id in created_walk_ins:
+            del session.walk_in_test_students[walk_in_id]
+        raise
 
     session.driving_tests.append(candidate)
     session.driving_tests_confirmed = False  # re-confirm after any change (like working hours)
@@ -592,6 +650,13 @@ def remove_driving_test(index: int) -> dict:
     if not 0 <= index < len(session.driving_tests):
         raise HTTPException(status_code=404, detail="DRIVING_TEST_NOT_FOUND")
     del session.driving_tests[index]
+    # SPEC §6.5: a walk-in test student (2026-11-25) only ever exists for the test(s) that named
+    # it -- once none remain, drop it rather than leaking it in session memory for the rest of
+    # the week.
+    still_referenced = {sid for test in session.driving_tests for sid in test.student_ids}
+    for walk_in_id in list(session.walk_in_test_students):
+        if walk_in_id not in still_referenced:
+            del session.walk_in_test_students[walk_in_id]
     _mark_schedule_outdated()
     return _driving_tests_summary()
 
@@ -609,7 +674,10 @@ def confirm_driving_tests() -> dict:
 def _effective_parsed() -> ParseResult:
     """This week's parsed students with any instructor-disabled window removed (SPEC §2) --
     a disabled window never reaches candidate generation, same as if never offered -- and each
-    student's `lesson_type_mode` (SPEC §5.1/§6.3) applied from the session."""
+    student's `lesson_type_mode` (SPEC §5.1/§6.3) applied from the session. Also merges in any
+    walk-in driving-test students (SPEC §6.5, 2026-11-25) -- never part of the uploaded roster
+    itself (session.parsed), so every other caller that reads session.parsed.students directly
+    (the Requests screen's own list, the fairness rotation) stays roster-only, unaffected."""
     students = [
         replace(
             s,
@@ -622,6 +690,7 @@ def _effective_parsed() -> ParseResult:
         )
         for s in session.parsed.students
     ]
+    students.extend(session.walk_in_test_students.values())
     return ParseResult(students=students, issues=session.parsed.issues)
 
 
@@ -1003,7 +1072,9 @@ def export_workbook() -> Response:
     # export, keyed by week_start -- re-exporting the same week's workbook is a no-op
     # (update_after_export returns the same state unchanged). A test-only student (SPEC §6.5)
     # counts as missed here too, same as the fairness objective itself never treating a test as
-    # a real lesson.
+    # a real lesson. Deliberately session.parsed, not _effective_parsed(): a walk-in test
+    # student (SPEC §6.5, 2026-11-25) isn't a roster student and has no cross-week fairness
+    # history to track.
     scheduled_student_ids = {
         lesson.student_id for lesson in session.solve_result.schedule.lessons
     }
@@ -1014,7 +1085,9 @@ def export_workbook() -> Response:
     )
     save_fairness_state(FAIRNESS_STATE_FILE, session.fairness_state)
     data = export.build_workbook(
-        session.parsed,
+        # _effective_parsed(), not session.parsed: includes any walk-in test student (SPEC
+        # §6.5, 2026-11-25) so they get their by-student-sheet note and messages-sheet test line.
+        _effective_parsed(),
         session.solve_result,
         Settings(working_hours=_effective_working_hours()),
         travel_minutes,

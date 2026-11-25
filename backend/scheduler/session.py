@@ -12,7 +12,14 @@ from pathlib import Path
 from scheduler.fairness_state import FairnessState, load_fairness_state
 from scheduler.fifty_fifty import FiftyFiftyResult
 from scheduler.lesson_type_prefs import load_lesson_type_modes
-from scheduler.models import DrivingTest, LessonTypeMode, ParseResult, SolveResult, WorkingRange
+from scheduler.models import (
+    DrivingTest,
+    LessonTypeMode,
+    ParseResult,
+    SolveResult,
+    Student,
+    WorkingRange,
+)
 from scheduler.places import PlaceEntry, load_places
 from scheduler.routing import HomeResolution, PlaceResolution, WeekRouting
 
@@ -127,6 +134,12 @@ class Session:
     # Solve, same pattern as working_hours_confirmed.
     driving_tests: list[DrivingTest] = field(default_factory=list)
     driving_tests_confirmed: bool = False
+    # SPEC §6.5 (2026-11-25): free-text driving-test students entered directly on the Tests
+    # screen, keyed by the synthetic ID add_driving_test generates for them -- not from the
+    # uploaded roster, so kept out of session.parsed entirely and merged in only for
+    # solving/review/export by main.py's _effective_parsed(). This run's own input, like
+    # driving_tests above: starts empty every week, cleared by reset().
+    walk_in_test_students: dict[str, Student] = field(default_factory=dict)
     # 50/50 mode (SPEC §6.6, added 2026-11-13): an optional comparison run alongside the main
     # solve job above, never replacing it until the instructor explicitly picks it
     # (main.py's choose_5050). Its own status/result/error, mirroring the main solve job's.
@@ -192,6 +205,7 @@ class Session:
         self.working_hours_confirmed = False
         self.driving_tests = []
         self.driving_tests_confirmed = False
+        self.walk_in_test_students = {}
         self.week_start = None
         self.solve_status = "idle"
         self.solve_result = None

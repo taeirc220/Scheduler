@@ -6,6 +6,7 @@ import {
   isError,
   removeDrivingTest,
   type DrivingTest,
+  type DrivingTestStudentRef,
   type StudentRequest,
 } from '../api'
 import { InfoIcon, TrashIcon, WarningIcon } from '../Icon'
@@ -19,6 +20,9 @@ interface DrivingTestsScreenProps {
   onBack: () => void
 }
 
+// A roster id, or this sentinel meaning "type a free-text name instead" (SPEC §6.5, added
+// 2026-11-25 -- a student who already knows their test day often never submits availability).
+const FREE_TEXT_OPTION = '__free_text__'
 const NO_SECOND_STUDENT = ''
 
 function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreenProps) {
@@ -27,13 +31,11 @@ function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreen
   const [day, setDay] = useState(0)
   const [testStart, setTestStart] = useState('14:00')
   const [firstStudent, setFirstStudent] = useState(students[0]?.id ?? '')
+  const [firstStudentName, setFirstStudentName] = useState('')
   const [secondStudent, setSecondStudent] = useState(NO_SECOND_STUDENT)
+  const [secondStudentName, setSecondStudentName] = useState('')
   const [addError, setAddError] = useState('')
   const [busy, setBusy] = useState(false)
-
-  const studentNames: Record<string, string> = Object.fromEntries(
-    students.map((s) => [s.id, s.name]),
-  )
 
   useEffect(() => {
     getDrivingTests()
@@ -47,17 +49,29 @@ function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreen
       .catch(() => setLoadError('תקלת תקשורת עם השרת'))
   }, [])
 
+  function refToStudentRef(
+    pickedId: string, freeTextName: string,
+  ): DrivingTestStudentRef | null {
+    if (pickedId === FREE_TEXT_OPTION) {
+      return freeTextName.trim() ? { name: freeTextName.trim() } : null
+    }
+    return pickedId ? { student_id: pickedId } : null
+  }
+
   async function handleAdd() {
-    if (!firstStudent) return
+    const first = refToStudentRef(firstStudent, firstStudentName)
+    if (first === null) return
+    const second = secondStudent ? refToStudentRef(secondStudent, secondStudentName) : null
     setBusy(true)
     setAddError('')
-    const studentIds = secondStudent ? [firstStudent, secondStudent] : [firstStudent]
-    const result = await addDrivingTest(day, timeInputToMinutes(testStart), studentIds)
+    const refs = second ? [first, second] : [first]
+    const result = await addDrivingTest(day, timeInputToMinutes(testStart), refs)
     if (isError(result)) {
       setAddError(result.error)
     } else {
       setTests(result.tests)
       setSecondStudent(NO_SECOND_STUDENT)
+      setSecondStudentName('')
     }
     setBusy(false)
   }
@@ -118,7 +132,7 @@ function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreen
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                   <span className="badge badge-double">טסט</span>
                   <strong>
-                    {test.student_ids.map((id) => studentLabel(id, studentNames[id])).join(', ')}
+                    {test.student_ids.map((id) => studentLabel(id, test.student_names[id])).join(', ')}
                   </strong>
                   <span style={{ color: 'var(--color-text-muted)' }}>
                     יום {DAY_LABELS[test.day]}, הטסט ב-{minutesToTimeInput(test.test_start)}
@@ -140,7 +154,7 @@ function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreen
                       <li key={i}>
                         {ruleIssueLabel(warning.code)}
                         {warning.student_id && (
-                          <> ({studentLabel(warning.student_id, studentNames[warning.student_id])})</>
+                          <> ({studentLabel(warning.student_id, test.student_names[warning.student_id])})</>
                         )}
                       </li>
                     ))}
@@ -182,7 +196,15 @@ function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreen
                   {studentLabel(s.id, s.name)}
                 </option>
               ))}
+              <option value={FREE_TEXT_OPTION}>-- תלמיד/ה שלא ברשימה (הקלדה חופשית) --</option>
             </select>
+            {firstStudent === FREE_TEXT_OPTION && (
+              <input
+                type="text" placeholder="שם התלמיד/ה" value={firstStudentName}
+                onChange={(event) => setFirstStudentName(event.target.value)}
+                style={{ marginTop: 6 }}
+              />
+            )}
           </div>
           <div>
             <span className="field-label">תלמיד/ה שני/ה (אופציונלי)</span>
@@ -196,9 +218,21 @@ function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreen
                   {studentLabel(s.id, s.name)}
                 </option>
               ))}
+              <option value={FREE_TEXT_OPTION}>-- תלמיד/ה שלא ברשימה (הקלדה חופשית) --</option>
             </select>
+            {secondStudent === FREE_TEXT_OPTION && (
+              <input
+                type="text" placeholder="שם התלמיד/ה" value={secondStudentName}
+                onChange={(event) => setSecondStudentName(event.target.value)}
+                style={{ marginTop: 6 }}
+              />
+            )}
           </div>
-          <button type="button" className="btn btn-secondary" disabled={busy || !firstStudent} onClick={() => void handleAdd()}>
+          <button
+            type="button" className="btn btn-secondary"
+            disabled={busy || refToStudentRef(firstStudent, firstStudentName) === null}
+            onClick={() => void handleAdd()}
+          >
             הוסף טסט
           </button>
         </div>

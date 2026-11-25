@@ -337,7 +337,10 @@ def _check_test_bounds(
             ))
         for student_id in test.student_ids:
             student = _student_by_id(parsed, student_id)
-            if student is None:
+            # A walk-in test student (SPEC §6.5, 2026-11-25) with no windows at all has nothing
+            # to compare the block against -- "outside their own window" implies a known window
+            # being violated, which isn't what "never submitted availability" means.
+            if student is None or not student.windows:
                 continue
             fits = any(
                 w.day == test.day and Place.MALL in w.places

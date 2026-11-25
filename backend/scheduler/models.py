@@ -120,6 +120,15 @@ class Student:
     # tier, above the fairness tier, never a hard constraint, so a solve can never fail outright
     # over it -- a forced student who truly can't be placed is just unscheduled, with a reason.
     must_schedule: bool = False
+    # SPEC §6.5 (2026-11-25): a driving-test student entered by free-text name on the Tests
+    # screen, not from the uploaded roster -- a student who already knows their test day often
+    # never submits availability at all. Session-only, created on demand by add_driving_test and
+    # cleared with the test(s) that reference it (session.walk_in_test_students); has no windows
+    # unless the instructor later adds one some other way, so it naturally gets no regular
+    # lesson unless one is placed for it (SPEC §6.5's "lesson before the test"). Never appears on
+    # the Requests screen or in the uploaded-roster's own student list -- only merged in for
+    # solving/review/export via main.py's _effective_parsed().
+    walk_in_test: bool = False
 
     @property
     def options(self) -> tuple[Option, ...]:

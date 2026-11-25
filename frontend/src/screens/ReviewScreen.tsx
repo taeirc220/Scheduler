@@ -758,7 +758,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <span className="badge badge-double">טסט</span>
                 <strong>
-                  {test.student_ids.map((id) => studentLabel(id, studentNames[id])).join(', ')}
+                  {test.student_ids.map((id) => studentLabel(id, test.student_names[id])).join(', ')}
                 </strong>
                 <span style={{ color: 'var(--color-text-muted)' }}>
                   יום {DAY_LABELS[test.day]}, הטסט ב-{minutesToTimeInput(test.test_start)}
@@ -773,7 +773,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
                     <li key={i} style={{ fontSize: 13, color: 'var(--color-warning)' }}>
                       {ruleIssueLabel(warning.code)}
                       {warning.student_id && (
-                        <> ({studentLabel(warning.student_id, studentNames[warning.student_id])})</>
+                        <> ({studentLabel(warning.student_id, test.student_names[warning.student_id])})</>
                       )}
                     </li>
                   ))}
