@@ -10,6 +10,8 @@ from scheduler.export import build_workbook
 from scheduler.models import (
     DayHours,
     DrivingTest,
+    InternalTest,
+    InternalTestOption,
     Lesson,
     LessonType,
     Location,
@@ -66,7 +68,7 @@ def _unscheduled_failure_rows(sheet):
 
 def _basic_export(
     lessons, students, unscheduled=(), places=None, home_resolutions=None, driving_tests=(),
-    settings=None, travel_minutes=None,
+    settings=None, travel_minutes=None, internal_tests=(),
 ):
     parsed = ParseResult(students=students, issues=[])
     result = SolveResult(
@@ -77,7 +79,7 @@ def _basic_export(
     data = build_workbook(
         parsed, result, settings or _settings(), travel_minutes or _fixed_travel(5),
         date(2026, 11, 15), places or {}, home_resolutions or {}, 10.0, 20.0,
-        "2026-11-15T09:00:00", driving_tests,
+        "2026-11-15T09:00:00", driving_tests, internal_tests,
     )
     return _workbook_sheets(data)
 
@@ -606,6 +608,39 @@ def test_messages_sheet_omits_the_weekly_lessons_line_for_a_test_only_student():
 
     message = _rows(sheets["הודעות"])[0][1]
     assert "השיעורים שלך השבוע" not in message
+
+
+# --- Internal tests (SPEC §6.7, added 2026-11-27) --------------------------------------------
+
+
+def test_messages_sheet_shows_the_fixed_test_time_for_an_internal_test_lesson():
+    student = _student("S1", "דנה", [])
+    lesson = Lesson(
+        student_id="S1", day=2, start=1420, end=1520, lesson_type=LessonType.INTERNAL_TEST,
+        pickup=_home("S1"), drop=Location(Place.MALL, "place:mall1"),
+    )
+    internal_test = InternalTest(
+        "S1", (InternalTestOption(day=2, test_start=930),),
+    )
+
+    sheets = _basic_export([lesson], [student], internal_tests=(internal_test,))
+
+    message = _rows(sheets["הודעות"])[0][1]
+    assert "טסט פנימי ביום שלישי" in message
+    assert "15:30" in message  # the test's own fixed start, not the session's 23:40
+    assert "23:40" not in message
+    assert "נקודת מפגש" in message
+
+
+def test_internal_test_lesson_gets_its_own_label_on_other_sheets():
+    student = _student("S1", "דנה", [])
+    lesson = Lesson(
+        student_id="S1", day=2, start=1420, end=1520, lesson_type=LessonType.INTERNAL_TEST,
+        pickup=_home("S1"), drop=Location(Place.MALL, "place:mall1"),
+    )
+    sheets = _basic_export([lesson], [student])
+    rows = _rows(sheets["לו\"ז שבועי"])
+    assert any("טסט פנימי" in str(cell) for row in rows for cell in row)
 
 
 # --- Per-day metrics sheet (SPEC §6.2 item 3, added 2026-11-16) -----------------------------

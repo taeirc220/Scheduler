@@ -425,6 +425,47 @@ export function confirmDrivingTests(): Promise<ApiResult<DrivingTestsSummary>> {
   )
 }
 
+// --- Internal tests ("טסט פנימי", SPEC §6.7, added 2026-11-27) -------------------------------
+// Shares driving tests' own confirmation gate (confirmDrivingTests) -- one Tests-screen
+// confirmation covers both, not a separate one.
+
+export interface InternalTestOption {
+  day: number
+  test_start: number
+}
+
+export interface InternalTest {
+  index: number
+  student_id: string
+  student_name: string
+  options: InternalTestOption[]
+}
+
+export interface InternalTestsSummary {
+  tests: InternalTest[]
+  confirmed: boolean
+}
+
+export function getInternalTests(): Promise<ApiResult<InternalTestsSummary>> {
+  return fetch('/api/internal-tests').then(asJsonOrError<InternalTestsSummary>)
+}
+
+export function setInternalTest(
+  studentId: string, options: InternalTestOption[],
+): Promise<ApiResult<InternalTestsSummary>> {
+  return fetch('/api/internal-tests', {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ student_id: studentId, options }),
+  }).then(asJsonOrError<InternalTestsSummary>)
+}
+
+export function removeInternalTest(index: number): Promise<ApiResult<InternalTestsSummary>> {
+  return fetch(`/api/internal-tests/${index}`, { method: 'DELETE' }).then(
+    asJsonOrError<InternalTestsSummary>,
+  )
+}
+
 // --- Solve (SPEC §2 step 5, §12 M4 scope note) -----------------------------------------------
 
 export interface SolveResultSummary {
@@ -476,6 +517,16 @@ export interface ReviewLesson {
   // Display-only (SPEC §10, added 2026-11-26): true when solo_drive_minutes is longer than the
   // long_solo_drive_minutes setting -- highlighted in red, never a rule.
   solo_drive_is_long: boolean
+  // SPEC §6.7 (added 2026-11-27): the fixed test time and meeting point, both null unless
+  // lesson_type is INTERNAL_TEST.
+  internal_test_start: number | null
+  internal_test_meeting_point_label: string | null
+}
+
+export interface InternalTestFailure {
+  student_id: string
+  student_name: string
+  reason: string
 }
 
 export interface UnscheduledItem {
@@ -511,6 +562,7 @@ export interface ReviewData extends SolveResultSummary {
   lessons: ReviewLesson[]
   unscheduled: UnscheduledItem[]
   driving_tests: DrivingTest[]
+  internal_test_failures: InternalTestFailure[]
   outdated: boolean
   auto_unlocked_students: string[]
   week_metrics: WeekMetrics

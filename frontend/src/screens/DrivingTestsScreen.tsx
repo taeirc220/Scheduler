@@ -3,10 +3,15 @@ import {
   addDrivingTest,
   confirmDrivingTests,
   getDrivingTests,
+  getInternalTests,
   isError,
   removeDrivingTest,
+  removeInternalTest,
+  setInternalTest,
   type DrivingTest,
   type DrivingTestStudentRef,
+  type InternalTest,
+  type InternalTestOption,
   type StudentRequest,
 } from '../api'
 import { InfoIcon, TrashIcon, WarningIcon } from '../Icon'
@@ -37,6 +42,13 @@ function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreen
   const [addError, setAddError] = useState('')
   const [busy, setBusy] = useState(false)
 
+  const [internalTests, setInternalTests] = useState<InternalTest[] | null>(null)
+  const [internalStudent, setInternalStudent] = useState(students[0]?.id ?? '')
+  const [internalOptions, setInternalOptions] = useState<{ day: number, testStart: string }[]>([
+    { day: 0, testStart: '14:00' },
+  ])
+  const [internalError, setInternalError] = useState('')
+
   useEffect(() => {
     getDrivingTests()
       .then((result) => {
@@ -47,6 +59,11 @@ function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreen
         }
       })
       .catch(() => setLoadError('תקלת תקשורת עם השרת'))
+    getInternalTests()
+      .then((result) => {
+        if (!isError(result)) setInternalTests(result.tests)
+      })
+      .catch(() => {})
   }, [])
 
   function refToStudentRef(
@@ -83,6 +100,47 @@ function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreen
       setAddError(result.error)
     } else {
       setTests(result.tests)
+    }
+  }
+
+  function addOptionRow() {
+    setInternalOptions((options) => [...options, { day: 0, testStart: '14:00' }])
+  }
+
+  function removeOptionRow(index: number) {
+    setInternalOptions((options) => options.filter((_, i) => i !== index))
+  }
+
+  function updateOptionRow(index: number, patch: Partial<{ day: number, testStart: string }>) {
+    setInternalOptions((options) =>
+      options.map((option, i) => (i === index ? { ...option, ...patch } : option)),
+    )
+  }
+
+  async function handleSetInternalTest() {
+    if (!internalStudent) return
+    setInternalError('')
+    setBusy(true)
+    const options: InternalTestOption[] = internalOptions.map((option) => ({
+      day: option.day, test_start: timeInputToMinutes(option.testStart),
+    }))
+    const result = await setInternalTest(internalStudent, options)
+    if (isError(result)) {
+      setInternalError(result.error)
+    } else {
+      setInternalTests(result.tests)
+      setInternalOptions([{ day: 0, testStart: '14:00' }])
+    }
+    setBusy(false)
+  }
+
+  async function handleRemoveInternalTest(index: number) {
+    setInternalError('')
+    const result = await removeInternalTest(index)
+    if (isError(result)) {
+      setInternalError(result.error)
+    } else {
+      setInternalTests(result.tests)
     }
   }
 
@@ -244,9 +302,112 @@ function DrivingTestsScreen({ students, onContinue, onBack }: DrivingTestsScreen
         )}
       </div>
 
+      <div>
+        <h2 style={{ fontSize: 22, fontWeight: 700 }}>טסטים פנימיים</h2>
+        <p style={{ color: 'var(--color-text-muted)' }}>
+          הטסט הפנימי מתבצע על ידי מדריך אחר, בלוח הזמנים הקבוע שלו. שולחים לו את הזמינות של
+          התלמיד/ה, והוא מחזיר אפשרויות (יום ושעת התחלה מדויקת). מכניסים כאן את כל האפשרויות
+          שהוא הציע לתלמיד/ה -- המערכת בוחרת את זו שמתאימה הכי טוב לשבוע ומשבצת אותה כשיעור
+          מלא (75 דק&apos; לימוד + 25 דק&apos; טסט בנקודת המפגש הקבועה).
+        </p>
+      </div>
+
+      {internalTests !== null && internalTests.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {internalTests.map((test) => (
+            <div
+              key={test.index}
+              style={{
+                border: '1.5px solid var(--color-double)', borderRadius: 'var(--radius-md)',
+                padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 6,
+                background: 'var(--color-double-tint)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <span className="badge badge-double">טסט פנימי</span>
+                  <strong>{studentLabel(test.student_id, test.student_name)}</strong>
+                  <span style={{ color: 'var(--color-text-muted)' }}>
+                    {test.options.map((o) => `${DAY_LABELS[o.day]} ${minutesToTimeInput(o.test_start)}`).join(' / ')}
+                  </span>
+                </div>
+                <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleRemoveInternalTest(test.index)}>
+                  <TrashIcon size={14} />
+                  הסר
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <h3 style={{ margin: 0, fontSize: 15 }}>הוספת טסט פנימי</h3>
+        <div>
+          <span className="field-label">תלמיד/ה</span>
+          <select value={internalStudent} onChange={(event) => setInternalStudent(event.target.value)}>
+            {students.map((s) => (
+              <option key={s.id} value={s.id}>
+                {studentLabel(s.id, s.name)}
+              </option>
+            ))}
+          </select>
+        </div>
+        {internalOptions.map((option, index) => (
+          <div key={index} style={{ display: 'flex', gap: 12, alignItems: 'flex-end' }}>
+            <div>
+              <span className="field-label">יום</span>
+              <select
+                value={option.day}
+                onChange={(event) => updateOptionRow(index, { day: Number(event.target.value) })}
+              >
+                {DAY_LABELS.map((label, d) => (
+                  <option key={d} value={d}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <span className="field-label">שעת הטסט</span>
+              <input
+                type="time" dir="ltr" value={option.testStart}
+                onChange={(event) => updateOptionRow(index, { testStart: event.target.value })}
+              />
+            </div>
+            {internalOptions.length > 1 && (
+              <button
+                type="button" className="btn btn-secondary btn-sm"
+                onClick={() => removeOptionRow(index)}
+              >
+                הסר אפשרות
+              </button>
+            )}
+          </div>
+        ))}
+        <div style={{ display: 'flex', gap: 10 }}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={addOptionRow}>
+            + אפשרות נוספת
+          </button>
+          <button
+            type="button" className="btn btn-secondary" disabled={busy || !internalStudent}
+            onClick={() => void handleSetInternalTest()}
+          >
+            שמור טסט פנימי
+          </button>
+        </div>
+        {internalError && (
+          <p role="alert" className="banner banner-danger">
+            <WarningIcon />
+            {internalError}
+          </p>
+        )}
+      </div>
+
       <div style={{ display: 'flex', gap: 10 }}>
         <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void handleContinue()}>
-          {tests.length === 0 ? 'אין טסטים השבוע -- המשך' : 'אישור והמשך'}
+          {tests.length === 0 && (internalTests?.length ?? 0) === 0
+            ? 'אין טסטים השבוע -- המשך' : 'אישור והמשך'}
         </button>
         <button type="button" className="btn btn-secondary" disabled={busy} onClick={onBack}>
           חזור

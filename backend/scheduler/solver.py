@@ -22,6 +22,7 @@ from ortools.sat.python import cp_model
 from scheduler.models import (
     HAS_TEST_REASON,
     DrivingTest,
+    InternalTest,
     Lesson,
     LessonType,
     LessonTypeMode,
@@ -44,8 +45,13 @@ LocationFor = Callable[[Student, Place], Location | None]
 # scaled x2 for integer CP-SAT coefficients -- maximising this is the same as maximising total
 # teaching minutes. TEST (SPEC §6.x) is 0: a driving-test block is never a billable lesson, so
 # it must never pull stage 2's "maximise value" objective toward keeping it (it's locked, and
-# so always scheduled, regardless).
-VALUE = {LessonType.STANDARD: 3, LessonType.DOUBLE: 4, LessonType.TEST: 0}
+# so always scheduled, regardless). INTERNAL_TEST (SPEC §6.7, added 2026-11-27) is a real
+# session (2.5 units for its 100 minutes, scaled x2 = 5) -- though since stage 2 never upgrades
+# anything any more (2026-11-26), this whole per-lesson-type VALUE sum is now a fixed constant
+# at stage 2, not an actual decision; only here so every lesson type has an entry.
+VALUE = {
+    LessonType.STANDARD: 3, LessonType.DOUBLE: 4, LessonType.TEST: 0, LessonType.INTERNAL_TEST: 5,
+}
 
 # Cost-aware objective (SPEC §6.2, added 2026-11-16). Every Settings cost/decay/boost field is
 # a plain float (e.g. 2.0, 0.55); CP-SAT needs integer coefficients, so every term is multiplied
@@ -211,6 +217,81 @@ def build_candidates(
                 result = _classify_option(option, lesson_type, settings, location_for, student)
                 if isinstance(result, Candidate):
                     candidates.append(result)
+    return candidates
+
+
+def _internal_test_pickup_place(student: Student, day: int) -> Place | None:
+    """SPEC §6.7 (added 2026-11-27): the pickup place (DOUBLE's own table) for an internal
+    test. H1 is exempt for the *time* (the other instructor's own fixed schedule decides that,
+    not this student's submitted hours) -- but the *place* still comes from what this student
+    actually offered: preferring a place they offered on the test's own day, falling back to
+    any day's if they offered none that day, home over school over mall either way."""
+    for places in (
+        {o.place for o in student.options if o.day == day},
+        {o.place for o in student.options},
+    ):
+        for preferred in (Place.HOME, Place.SCHOOL, Place.MALL):
+            if preferred in places:
+                return preferred
+    return None
+
+
+def build_internal_test_candidates(
+    internal_tests: tuple["InternalTest", ...],
+    parsed: ParseResult,
+    settings: Settings,
+    location_for: LocationFor,
+    meeting_point: Location | None,
+    travel_minutes: TravelMinutes,
+) -> list[Candidate]:
+    """SPEC §6.7 (added 2026-11-27): one candidate per offered (day, test_start) option, for
+    the student's own ID (a real session, unlike the external driving test's sentinel node).
+    The session is 100 minutes total: a 75-minute teaching portion split around a fixed
+    25-minute test at `meeting_point`, with at least `drive(pickup, meeting_point)` minutes
+    before it and `drive(meeting_point, drop)` after -- so the *session's* own start has a
+    flexible range even though the test's own start is fixed by the option. No candidate at
+    all if that pair of minimums doesn't fit in 75 minutes, or any leg's drive time or location
+    is unavailable -- counted as this option failing, not a crash."""
+    if not internal_tests or meeting_point is None:
+        return []
+    students_by_id = {s.id: s for s in parsed.students}
+    lesson_minutes = settings.internal_test_lesson_minutes
+    candidates: list[Candidate] = []
+    for test in internal_tests:
+        student = students_by_id.get(test.student_id)
+        if student is None:
+            continue
+        for option in test.options:
+            pickup_place = _internal_test_pickup_place(student, option.day)
+            if pickup_place is None:
+                continue
+            drop_place = drop_place_for(LessonType.INTERNAL_TEST, pickup_place)
+            pickup_location = location_for(student, pickup_place)
+            drop_location = (
+                location_for(student, drop_place) if drop_place is not None else None
+            )
+            if pickup_location is None or drop_location is None:
+                continue
+            if not pickup_location.verified or not drop_location.verified:
+                continue
+            pre_minimum = drive_minutes(pickup_location, meeting_point, travel_minutes, settings)
+            post_minimum = drive_minutes(meeting_point, drop_location, travel_minutes, settings)
+            if pre_minimum is None or post_minimum is None:
+                continue
+            if pre_minimum + post_minimum > lesson_minutes:
+                continue  # not enough time budget for both legs around the test
+            earliest_start = _grid_earliest(
+                option.test_start - (lesson_minutes - post_minimum), settings.time_step_minutes,
+            )
+            latest_start = option.test_start - pre_minimum
+            if earliest_start > latest_start:
+                continue
+            candidates.append(Candidate(
+                student_id=student.id, lesson_type=LessonType.INTERNAL_TEST,
+                day=option.day, pickup=pickup_location, drop=drop_location,
+                duration=settings.internal_test_total_minutes,
+                earliest_start=earliest_start, latest_start=latest_start,
+            ))
     return candidates
 
 
@@ -751,13 +832,21 @@ def _build_stage1_model(
                 # (handover_break_minutes) is not driving time -- excluded from tier2's "total
                 # minutes driving alone" below, unlike a genuine (even zero-distance) solo drive.
                 handover = ci.drop.key == cj.pickup.key
-                if ci.lesson_type == LessonType.TEST or cj.lesson_type == LessonType.TEST:
-                    # SPEC §6.x: a driving test is never chained on either side -- chaining
+                if (
+                    ci.lesson_type in (LessonType.TEST, LessonType.INTERNAL_TEST)
+                    or cj.lesson_type in (LessonType.TEST, LessonType.INTERNAL_TEST)
+                ):
+                    # SPEC §6.x / §6.7: a driving test is never chained on either side -- chaining
                     # means the previous student rides along until dropped, which would put an
                     # unrelated student in the car during the test student(s)' pre-test lessons
-                    # and the test itself. A lesson ending (or the next one starting) at the
-                    # mall still connects with 0 drive -- just via the unchained gap, which is
-                    # already 0 when the locations match, not via chaining.
+                    # and the test itself. An internal test (SPEC §6.7, added 2026-11-27) is the
+                    # same, for the same underlying reason: our min_pre/min_post drive-time
+                    # bounds around the meeting point assume a plain solo drive on each side, not
+                    # a chained leg carrying a different student -- so it's never chained either,
+                    # even though (unlike the external test) it's a real session the solver could
+                    # otherwise have chained like any other. A lesson ending (or the next one
+                    # starting) at the mall still connects with 0 drive -- just via the unchained
+                    # gap, which is already 0 when the locations match, not via chaining.
                     chain_ok = False
 
                 adjacent = model.NewBoolVar(f"arc_d{day}_{local_i}_{local_j}")
@@ -851,6 +940,20 @@ def _build_stage1_model(
         by_student[node.candidate.student_id].append(idx)
     for indices in by_student_day.values():
         model.Add(sum(nodes[i].scheduled for i in indices) <= 1)
+
+    # Internal tests (SPEC §6.7, added 2026-11-27): one candidate per offered option, possibly
+    # on different days -- at most one is ever chosen per student (it's really one decision,
+    # "which offered time, if any"). `internal_test_placed[sid]` (0 or 1) feeds into
+    # tier_must_schedule below, the same top-priority tier as "חובה לשבץ".
+    internal_test_indices_by_student: dict[str, list[int]] = defaultdict(list)
+    for idx, node in enumerate(nodes):
+        if node.candidate.lesson_type == LessonType.INTERNAL_TEST:
+            internal_test_indices_by_student[node.candidate.student_id].append(idx)
+    internal_test_placed: dict[str, object] = {}
+    for sid, indices in internal_test_indices_by_student.items():
+        placed = sum(nodes[i].scheduled for i in indices)
+        model.Add(placed <= 1)
+        internal_test_placed[sid] = placed
 
     # TRANSITIONING ("מעבר לכפול", SPEC §6.3, added 2026-11-26): this student's chronologically
     # *first* scheduled day is STANDARD, every later scheduled day is DOUBLE (a single lesson is
@@ -1040,8 +1143,13 @@ def _build_stage1_model(
             model.Add(tier_fairness >= greedy_floor_value)
     greedy_winning, greedy_chain_resolved = _schedule_from_greedy(greedy_lessons, nodes)
 
-    tier_must_schedule = sum(
-        first_lesson_y[sid] for sid in must_schedule_student_ids if sid in first_lesson_y
+    # Internal tests (SPEC §6.7, added 2026-11-27) share this same top-priority tier with
+    # "חובה לשבץ" -- never a hard constraint, so a student with no feasible offered option just
+    # stays unscheduled for it, with a dedicated Hebrew alert (main.py's own concern, not this
+    # tier's).
+    tier_must_schedule = (
+        sum(first_lesson_y[sid] for sid in must_schedule_student_ids if sid in first_lesson_y)
+        + sum(internal_test_placed.values())
     )
 
     return (
@@ -1268,6 +1376,8 @@ def _solve_stage1(
     single_variant_floor: int | None = None,
     single_variant_wall_clock_cap: float | None = None,
     driving_tests: tuple[DrivingTest, ...] = (),
+    internal_tests: tuple[InternalTest, ...] = (),
+    internal_test_meeting_point: Location | None = None,
 ) -> tuple[
     _TierRunResult, list[tuple[int, Candidate, int]], dict[tuple[int, int], object], list[_Node],
     bool,
@@ -1301,6 +1411,10 @@ def _solve_stage1(
     standard_candidates = build_candidates(
         parsed, settings, location_for, lesson_types=(LessonType.STANDARD,),
     )
+    standard_candidates = standard_candidates + build_internal_test_candidates(
+        internal_tests, parsed, settings, location_for, internal_test_meeting_point,
+        travel_minutes,
+    )
     _t1 = time.monotonic()
     greedy_result = None if fast_single_variant else greedy_solve(
         parsed, settings, travel_minutes, location_for, locked_lessons,
@@ -1313,6 +1427,9 @@ def _solve_stage1(
     )
 
     must_schedule_ids = frozenset(s.id for s in parsed.students if s.must_schedule)
+    # Internal tests (SPEC §6.7, added 2026-11-27) share "חובה לשבץ"'s own top-priority tier --
+    # gates whether that extra tier is even built, same reason as must_schedule_ids below.
+    internal_test_ids = frozenset(test.student_id for test in internal_tests)
     # H7 daily session cap (SPEC §6.1, added 2026-11-25): a driving-test node's sentinel
     # student_id counts as its real student count (1 or 2), every other node as 1 (the model's
     # own default).
@@ -1341,13 +1458,14 @@ def _solve_stage1(
             )
 
         fairness_budget = settings.solver_time_limit_seconds * _FAIRNESS_VARIANT_BUDGET_SHARE
-        # "חובה לשבץ" (SPEC §6.2): its own tier, strictly ahead of tier_fairness -- the solver's
-        # highest-priority objective, never a hard constraint. Only added when at least one
-        # student is actually forced: an extra no-op tier would still cost a whole extra
-        # Solve() call on every ordinary run, for nothing.
+        # "חובה לשבץ" and internal tests (SPEC §6.2/§6.7) share one tier, strictly ahead of
+        # tier_fairness -- the solver's highest-priority objective, never a hard constraint.
+        # Only added when at least one student is actually forced or has an internal test: an
+        # extra no-op tier would still cost a whole extra Solve() call on every ordinary run,
+        # for nothing.
         fairness_tiers = (
             ((tier_must_schedule, False, None), (tier_fairness, False, None))
-            if must_schedule_ids else ((tier_fairness, False, None),)
+            if must_schedule_ids or internal_test_ids else ((tier_fairness, False, None),)
         )
         result = _run_tiers(
             model, fairness_tiers, fairness_budget,
@@ -1795,6 +1913,8 @@ def solve(
     driving_tests: tuple[DrivingTest, ...] = (),
     fairness_boost_by_student: dict[str, float] | None = None,
     single_variant_hint: tuple[Lesson, ...] | None = None,
+    internal_tests: tuple[InternalTest, ...] = (),
+    internal_test_meeting_point: Location | None = None,
 ) -> SolveResult:
     """The production solver (SPEC §7): stage 1 (STANDARD-only circuit, fairness then
     alone-driving/chain-overage/idle/tie-break, lexicographically) followed by stage 2 (DOUBLE
@@ -1872,7 +1992,8 @@ def solve(
             legacy_used_floor,
         ) = _solve_stage1(
             parsed, legacy_settings, travel_minutes, location_for, all_locked,
-            driving_tests=driving_tests,
+            driving_tests=driving_tests, internal_tests=internal_tests,
+            internal_test_meeting_point=internal_test_meeting_point,
         )
         if legacy_stage1_result.tiers_completed == 0 and not legacy_winning:
             raise RuntimeError("stage 1 (fairness tier) found no schedule at all")
@@ -1918,7 +2039,8 @@ def solve(
                 fairness_boost_by_student=fairness_boost_by_student,
                 single_variant_hint=legacy_stage1_lessons, single_variant_floor=floor_value,
                 single_variant_wall_clock_cap=_COST_AWARE_PASS_WALL_CLOCK_CAP_SECONDS,
-                driving_tests=driving_tests,
+                driving_tests=driving_tests, internal_tests=internal_tests,
+                internal_test_meeting_point=internal_test_meeting_point,
             )
         )
         lessons, stage2_nonreproducible = _solve_stage2(
@@ -1957,6 +2079,7 @@ def solve(
             parsed, settings, travel_minutes, location_for, all_locked,
             on_tier_done=stage1_checkpoint, fairness_boost_by_student=fairness_boost_by_student,
             single_variant_hint=single_variant_hint, driving_tests=driving_tests,
+            internal_tests=internal_tests, internal_test_meeting_point=internal_test_meeting_point,
         )
         if stage1_result.tiers_completed == 0 and not winning:
             # Unlike stage 2, there is no earlier result to fall back to here -- and this means

@@ -951,6 +951,7 @@ def test_review_after_a_solve_lists_lessons_and_unscheduled_and_is_not_partial(m
         "student_id", "day", "start", "end", "lesson_type", "pickup", "drop",
         "pickup_label", "drop_label", "chained", "locked",
         "transfer_kind", "chained_drive_minutes", "solo_drive_minutes", "solo_drive_is_long",
+        "internal_test_start", "internal_test_meeting_point_label",
     }
     assert "possibly_nonreproducible" in body
     assert "deterministic_time_used" in body
@@ -2654,6 +2655,111 @@ def test_a_new_upload_clears_driving_tests_and_their_confirmation():
 
     body = client.get("/api/driving-tests").json()
     assert body == {"tests": [], "confirmed": False}
+
+
+# --- Internal tests (SPEC §6.7, added 2026-11-27) --------------------------------------------
+
+
+def test_get_internal_tests_without_an_upload_reports_no_upload():
+    session.reset()
+    assert client.get("/api/internal-tests").json() == {"error": "NO_UPLOAD"}
+
+
+def test_get_internal_tests_starts_empty():
+    _set_minimal_ready_session()
+    assert client.get("/api/internal-tests").json() == {"tests": [], "confirmed": True}
+
+
+def test_set_internal_test_adds_one_with_its_options():
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/internal-tests",
+        json={"student_id": "S1", "options": [{"day": 2, "test_start": 900}]},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["tests"]) == 1
+    test = body["tests"][0]
+    assert test["student_id"] == "S1"
+    assert test["student_name"] == "A"
+    assert test["options"] == [{"day": 2, "test_start": 900}]
+
+
+def test_set_internal_test_with_several_options():
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/internal-tests",
+        json={
+            "student_id": "S1",
+            "options": [{"day": 1, "test_start": 800}, {"day": 2, "test_start": 900}],
+        },
+    )
+    assert len(response.json()["tests"][0]["options"]) == 2
+
+
+def test_set_internal_test_again_for_the_same_student_replaces_it():
+    _set_minimal_ready_session()
+    client.post(
+        "/api/internal-tests",
+        json={"student_id": "S1", "options": [{"day": 1, "test_start": 800}]},
+    )
+    response = client.post(
+        "/api/internal-tests",
+        json={"student_id": "S1", "options": [{"day": 2, "test_start": 900}]},
+    )
+    body = response.json()
+    assert len(body["tests"]) == 1
+    assert body["tests"][0]["options"] == [{"day": 2, "test_start": 900}]
+
+
+def test_set_internal_test_rejects_no_options():
+    _set_minimal_ready_session()
+    response = client.post("/api/internal-tests", json={"student_id": "S1", "options": []})
+    assert response.status_code == 422
+
+
+def test_set_internal_test_unknown_student_is_404():
+    _set_minimal_ready_session()
+    response = client.post(
+        "/api/internal-tests",
+        json={"student_id": "NOPE", "options": [{"day": 2, "test_start": 900}]},
+    )
+    assert response.status_code == 404
+
+
+def test_set_internal_test_resets_confirmation():
+    _set_minimal_ready_session()
+    assert session.driving_tests_confirmed is True
+    client.post(
+        "/api/internal-tests",
+        json={"student_id": "S1", "options": [{"day": 2, "test_start": 900}]},
+    )
+    assert session.driving_tests_confirmed is False
+
+
+def test_remove_internal_test():
+    _set_minimal_ready_session()
+    client.post(
+        "/api/internal-tests",
+        json={"student_id": "S1", "options": [{"day": 2, "test_start": 900}]},
+    )
+    response = client.delete("/api/internal-tests/0")
+    assert response.json()["tests"] == []
+
+
+def test_remove_internal_test_out_of_range_is_404():
+    _set_minimal_ready_session()
+    assert client.delete("/api/internal-tests/0").status_code == 404
+
+
+def test_a_new_upload_clears_internal_tests():
+    _set_minimal_ready_session()
+    client.post(
+        "/api/internal-tests",
+        json={"student_id": "S1", "options": [{"day": 2, "test_start": 900}]},
+    )
+    _upload_fixture()
+    assert client.get("/api/internal-tests").json()["tests"] == []
 
 
 def _solve_with_a_driving_test(monkeypatch):

@@ -22,6 +22,7 @@ from scheduler.models import (
     DrivingTest,
     Issue,
     Lesson,
+    LessonType,
     Location,
     ParseResult,
     Place,
@@ -67,7 +68,10 @@ def _check_lesson_shape(lesson: Lesson, settings: Settings) -> Issue | None:
 
 def _check_window_fit(lesson: Lesson, student: Student, settings: Settings) -> Issue | None:
     """H1 Window fit: the lesson's own time lies inside an offered window for its pickup place,
-    on the time-step grid (SPEC §4, §6.1)."""
+    on the time-step grid (SPEC §4, §6.1). An internal test (SPEC §6.7) is exempt from the
+    window-fit part specifically -- the other instructor's own fixed schedule decides its time,
+    not this student's submitted hours -- but stays on the grid like any other lesson, and a
+    miss is only a warning, never a hard rejection."""
     if lesson.start % settings.time_step_minutes != 0:
         return Issue(
             Severity.ERROR, "H1_GRID", student_id=lesson.student_id,
@@ -81,8 +85,12 @@ def _check_window_fit(lesson: Lesson, student: Student, settings: Settings) -> I
         for option in student.options
     )
     if not fits:
+        severity = (
+            Severity.WARNING if lesson.lesson_type == LessonType.INTERNAL_TEST
+            else Severity.ERROR
+        )
         return Issue(
-            Severity.ERROR, "H1_WINDOW", student_id=lesson.student_id,
+            severity, "H1_WINDOW", student_id=lesson.student_id,
             detail="lesson does not fit inside an offered window",
         )
     return None
@@ -281,6 +289,20 @@ def _check_chain_consistency(schedule: Schedule) -> list[Issue]:
                     Severity.ERROR, "H2_CHAIN_NOT_CONSECUTIVE", student_id=curr.student_id,
                     detail=f"day {day}: a chained lesson must start exactly when the "
                            f"previous one ends",
+                ))
+            # SPEC §6.7 (added 2026-11-27, instructor correction): an internal test is never
+            # chained on either side -- a chain into it would eat into the time needed to
+            # reach the meeting point, and a chain out of it changes the post-test leg, neither
+            # of which the candidate's own min_pre/min_post bounds account for.
+            if curr.lesson_type == LessonType.INTERNAL_TEST:
+                issues.append(Issue(
+                    Severity.ERROR, "H2_INTERNAL_TEST_NEVER_CHAINED", student_id=curr.student_id,
+                    detail=f"day {day}: an internal test can't be chained into",
+                ))
+            elif prev.lesson_type == LessonType.INTERNAL_TEST:
+                issues.append(Issue(
+                    Severity.ERROR, "H2_INTERNAL_TEST_NEVER_CHAINED", student_id=curr.student_id,
+                    detail=f"day {day}: can't be chained out of an internal test",
                 ))
     return issues
 

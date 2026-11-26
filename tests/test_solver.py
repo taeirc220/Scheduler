@@ -17,6 +17,8 @@ from scheduler.greedy import greedy_solve
 from scheduler.models import (
     DayHours,
     DrivingTest,
+    InternalTest,
+    InternalTestOption,
     Lesson,
     LessonType,
     LessonTypeMode,
@@ -31,7 +33,12 @@ from scheduler.models import (
 )
 from scheduler.parser import parse_workbook
 from scheduler.rules import validate
-from scheduler.solver import _hit_wall_clock_cap, build_candidates, solve
+from scheduler.solver import (
+    _hit_wall_clock_cap,
+    build_candidates,
+    build_internal_test_candidates,
+    solve,
+)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_week_anonymized.xlsx"
 
@@ -1647,3 +1654,119 @@ def test_repair_pass_never_makes_the_result_worse():
         tuple(repaired.schedule.lessons), settings, travel, None,
     )
     assert after_score >= before_score
+
+
+# --- internal tests (SPEC §6.7, added 2026-11-27) --------------------------------------------
+
+
+def test_build_internal_test_candidates_basic_shape():
+    student = _student("S1", [Window(0, 480, 1020, (HOME,))])
+    meeting_point = _verified(MALL, ":meeting")
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL, ":drop"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{MALL.value}:meeting"): 10,
+        (f"{MALL.value}:meeting", f"{MALL.value}:drop"): 8,
+    })
+    test = InternalTest("S1", (InternalTestOption(day=0, test_start=900),))
+
+    candidates = build_internal_test_candidates(
+        (test,), _parsed(student), _settings(), locations, meeting_point, travel,
+    )
+
+    assert len(candidates) == 1
+    c = candidates[0]
+    assert c.student_id == "S1"
+    assert c.lesson_type == LessonType.INTERNAL_TEST
+    assert c.day == 0
+    assert c.pickup.place == HOME
+    assert c.drop.place == MALL  # DOUBLE's own table: home -> mall
+    assert c.duration == 100
+    assert c.latest_start == 900 - 10  # test_start - pre_minimum
+    assert c.earliest_start == 835  # 900 - (75 - 8) = 833, rounded up to the 5-min grid
+
+
+def test_build_internal_test_candidates_skips_an_option_that_cannot_fit():
+    student = _student("S1", [Window(0, 480, 1020, (HOME,))])
+    meeting_point = _verified(MALL, ":meeting")
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL, ":drop"),
+    })
+    # pre + post = 76 > the 75-minute teaching budget: infeasible, not clamped.
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{MALL.value}:meeting"): 40,
+        (f"{MALL.value}:meeting", f"{MALL.value}:drop"): 36,
+    })
+    test = InternalTest("S1", (InternalTestOption(day=0, test_start=900),))
+
+    candidates = build_internal_test_candidates(
+        (test,), _parsed(student), _settings(), locations, meeting_point, travel,
+    )
+    assert candidates == []
+
+
+def test_build_internal_test_candidates_empty_without_a_meeting_point():
+    student = _student("S1", [Window(0, 480, 1020, (HOME,))])
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    test = InternalTest("S1", (InternalTestOption(day=0, test_start=900),))
+    candidates = build_internal_test_candidates(
+        (test,), _parsed(student), _settings(), locations, None, _fixed_travel(0),
+    )
+    assert candidates == []
+
+
+def test_internal_test_is_scheduled_as_a_real_session_never_chained():
+    student = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    meeting_point = _verified(MALL, ":meeting")
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL, ":drop"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{MALL.value}:meeting"): 10,
+        (f"{MALL.value}:meeting", f"{MALL.value}:drop"): 10,
+        (f"{HOME.value}:S1", f"{HOME.value}:S1"): 0,
+    })
+    test = InternalTest("S1", (InternalTestOption(day=0, test_start=900),))
+
+    result = solve(
+        _parsed(student), _settings(), travel, locations,
+        internal_tests=(test,), internal_test_meeting_point=meeting_point,
+    )
+
+    test_lessons = [
+        lesson for lesson in result.schedule.lessons
+        if lesson.lesson_type == LessonType.INTERNAL_TEST
+    ]
+    assert len(test_lessons) == 1
+    lesson = test_lessons[0]
+    assert lesson.student_id == "S1"
+    assert lesson.end - lesson.start == 100
+    assert not lesson.chained
+    assert result.unscheduled == ()
+
+
+def test_internal_test_picks_at_most_one_offered_option():
+    student = _student("S1", [Window(0, 0, 1440, (HOME,)), Window(1, 0, 1440, (HOME,))])
+    meeting_point = _verified(MALL, ":meeting")
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL, ":drop"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{MALL.value}:meeting"): 10,
+        (f"{MALL.value}:meeting", f"{MALL.value}:drop"): 10,
+    })
+    test = InternalTest("S1", (
+        InternalTestOption(day=0, test_start=900), InternalTestOption(day=1, test_start=900),
+    ))
+
+    result = solve(
+        _parsed(student), _settings(), travel, locations,
+        internal_tests=(test,), internal_test_meeting_point=meeting_point,
+    )
+
+    test_lessons = [
+        lesson for lesson in result.schedule.lessons
+        if lesson.lesson_type == LessonType.INTERNAL_TEST
+    ]
+    assert len(test_lessons) == 1

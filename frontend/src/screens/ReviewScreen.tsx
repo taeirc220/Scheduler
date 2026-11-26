@@ -72,7 +72,7 @@ interface IndexedLesson {
 }
 
 function LessonTypeBadge({ type }: { type: string }) {
-  const isDouble = type === 'DOUBLE'
+  const isDouble = type === 'DOUBLE' || type === 'INTERNAL_TEST'
   return (
     <span className={`badge ${isDouble ? 'badge-double' : 'badge-muted'}`}>
       {LESSON_TYPE_LABELS[type] ?? type}
@@ -186,6 +186,11 @@ function LessonRow({
         <td><LessonTypeBadge type={lesson.lesson_type} /></td>
         <td>
           <span dir="rtl">{lesson.pickup_label} ← {lesson.drop_label}</span>
+          {lesson.internal_test_start !== null && (
+            <div style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>
+              הטסט ב-{minutesToTimeInput(lesson.internal_test_start)}, {lesson.internal_test_meeting_point_label}
+            </div>
+          )}
         </td>
         <td><TransferBadge kind={lesson.transfer_kind} /></td>
         <td>{lesson.chained_drive_minutes ?? ''}</td>
@@ -570,6 +575,18 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
             <strong>{failures.length} תלמידים ללא שיעור השבוע: </strong>
             {failures
               .map((item) => `${studentLabel(item.student_id, studentNames[item.student_id])} (${reasonLabel(item.reason)})`)
+              .join(', ')}
+          </div>
+        </div>
+      )}
+
+      {review.internal_test_failures.length > 0 && (
+        <div className="banner banner-danger">
+          <WarningIcon />
+          <div>
+            <strong>לא ניתן היה לשבץ את הטסט הפנימי: </strong>
+            {review.internal_test_failures
+              .map((item) => `${studentLabel(item.student_id, item.student_name)} (${item.reason})`)
               .join(', ')}
           </div>
         </div>

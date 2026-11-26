@@ -22,11 +22,15 @@ class LessonType(StrEnum):
     """SPEC §3.1. Durations are settings, not constants; see `Settings.minutes_for`. `TEST`
     (SPEC §6.x, added 2026-11-11) marks a driving-test block's synthetic circuit node -- never
     a real, billable lesson, never upgraded/re-timed by stage 2, never counted in H3's per-
-    student-day cap or the fairness tier."""
+    student-day cap or the fairness tier. `INTERNAL_TEST` ("טסט פנימי", SPEC §6.7, added
+    2026-11-27) is the opposite: a real session under the student's own ID, counted exactly
+    like a regular lesson (H3/H7/H8, fairness) -- it just has a fixed 100-minute shape (75
+    teaching + a 25-minute test at a fixed meeting point) and is never chained on either side."""
 
     STANDARD = "STANDARD"
     DOUBLE = "DOUBLE"
     TEST = "TEST"
+    INTERNAL_TEST = "INTERNAL_TEST"
 
 
 class LessonTypeMode(StrEnum):
@@ -58,9 +62,10 @@ def drop_place_for(lesson_type: LessonType, pickup_place: Place) -> Place | None
     defined once.
 
     STANDARD: home -> home, mall -> mall, school -> home (the instructor's correction: not
-    school -> school). DOUBLE: home -> mall, mall -> home, school -> mall. Every pickup place is
-    legal for both types now; `None` is currently unreachable but kept for a future place this
-    mapping doesn't cover."""
+    school -> school). DOUBLE: home -> mall, mall -> home, school -> mall. `INTERNAL_TEST`
+    (SPEC §6.7) always uses DOUBLE's own table -- "whatever their stage", the instructor's own
+    words. Every pickup place is legal for both types now; `None` is currently unreachable but
+    kept for a future place this mapping doesn't cover."""
     table = _STANDARD_DROP if lesson_type == LessonType.STANDARD else _DOUBLE_DROP
     return table.get(pickup_place)
 
@@ -216,6 +221,11 @@ class Settings:
     test_lesson_minutes: int = 40
     test_wait_minutes: int = 10
     test_after_minutes: int = 45
+    # Internal tests (SPEC §6.7, added 2026-11-27): total session length and the test portion
+    # of it; the teaching portion (internal_test_lesson_minutes) is the difference, split
+    # between the drive to and from the fixed meeting point around the test.
+    internal_test_total_minutes: int = 100
+    internal_test_duration_minutes: int = 25
     # Cost-aware objective (SPEC §6.2, added 2026-11-16): "legacy" keeps the original
     # maximise-count-then-tidy objective unchanged; "cost_aware" weighs each lesson's teaching
     # value against the dead time it costs (driving alone, idle waiting, a later day-end), so a
@@ -244,10 +254,18 @@ class Settings:
     fairness_boost_max: float = 1.0
 
     def minutes_for(self, lesson_type: LessonType) -> int:
+        if lesson_type == LessonType.INTERNAL_TEST:
+            return self.internal_test_total_minutes
         return self.standard_minutes if lesson_type == LessonType.STANDARD else self.double_minutes
 
     def hours_for(self, day: int) -> DayHours | None:
         return self.working_hours.get(day)
+
+    @property
+    def internal_test_lesson_minutes(self) -> int:
+        """SPEC §6.7: the teaching portion of an internal-test session, split between the drive
+        to and from the fixed meeting point around the 25-minute test itself."""
+        return self.internal_test_total_minutes - self.internal_test_duration_minutes
 
 
 @dataclass(frozen=True)
@@ -309,6 +327,29 @@ class DrivingTest:
 
     def block_end(self, settings: "Settings") -> int:
         return self.test_start + settings.test_after_minutes
+
+
+@dataclass(frozen=True)
+class InternalTestOption:
+    """One offered (day, exact test start) for an internal test (SPEC §6.7, added 2026-11-27):
+    the other instructor's own fixed schedule returns these, after our instructor sends him
+    the student's windows -- the solver picks at most one, whichever fits the week best."""
+
+    day: int
+    test_start: int
+
+
+@dataclass(frozen=True)
+class InternalTest:
+    """SPEC §6.7 (added 2026-11-27): one student's internal test ("טסט פנימי"), entered as one
+    or more offered options on/near the Tests screen -- one per student per week. Unlike
+    `DrivingTest`, this is a real session under the student's own ID (100 minutes: 75 teaching
+    + a 25-minute test at the fixed meeting point), counted like any other lesson for H3/H7/H8
+    and fairness; modelled as extra stage-1 candidates, one per offered option, not a locked
+    sentinel node."""
+
+    student_id: str
+    options: tuple[InternalTestOption, ...]
 
 
 @dataclass(frozen=True)

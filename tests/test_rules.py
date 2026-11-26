@@ -969,6 +969,52 @@ def test_no_driving_tests_is_the_default_and_adds_no_issues():
     assert issues == []
 
 
+# --- internal tests (SPEC §6.7, added 2026-11-27) --------------------------------------------
+
+
+def test_internal_test_outside_every_window_is_only_a_warning():
+    # No window at all for S1 that day -- would be H1_WINDOW (ERROR) for a regular lesson.
+    student = _student("S1", [Window(0, 480, 540, (HOME,))])
+    lesson = _lesson(
+        "S1", 1, 900, 1000, LessonType.INTERNAL_TEST, HOME, MALL,
+    )
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    window_issues = [i for i in issues if i.code == "H1_WINDOW"]
+    assert len(window_issues) == 1
+    assert window_issues[0].severity == Severity.WARNING
+
+
+def test_internal_test_still_on_grid_is_a_hard_rule():
+    student = _student("S1", [Window(0, 480, 1000, (HOME,))])
+    lesson = _lesson("S1", 0, 481, 581, LessonType.INTERNAL_TEST, HOME, MALL)
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    grid_issues = [i for i in issues if i.code == "H1_GRID"]
+    assert len(grid_issues) == 1
+    assert grid_issues[0].severity == Severity.ERROR
+
+
+def test_internal_test_cannot_be_chained_into():
+    student1 = _student("S1", [Window(0, 480, 1000, (MALL,))])
+    student2 = _student("S2", [Window(0, 480, 1000, (HOME,))])
+    prev = _lesson("S1", 0, 480, 540, LessonType.STANDARD, MALL, MALL)
+    test_lesson = _lesson(
+        "S2", 0, 540, 640, LessonType.INTERNAL_TEST, HOME, MALL, chained=True,
+    )
+    issues = validate(Schedule((prev, test_lesson)), _parsed(student1, student2), _settings())
+    assert "H2_INTERNAL_TEST_NEVER_CHAINED" in _codes(issues)
+
+
+def test_internal_test_cannot_be_chained_out_of():
+    student1 = _student("S1", [Window(0, 480, 1000, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 1000, (HOME,))])
+    test_lesson = _lesson("S1", 0, 480, 580, LessonType.INTERNAL_TEST, HOME, MALL)
+    after = _lesson(
+        "S2", 0, 580, 640, LessonType.STANDARD, MALL, MALL, chained=True,
+    )
+    issues = validate(Schedule((test_lesson, after)), _parsed(student1, student2), _settings())
+    assert "H2_INTERNAL_TEST_NEVER_CHAINED" in _codes(issues)
+
+
 # --- integration: the real fixture ---------------------------------------------------------
 
 

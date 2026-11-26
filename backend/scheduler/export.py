@@ -17,7 +17,9 @@ from scheduler.day_metrics import WeekMetrics, compute_week_metrics
 from scheduler.models import (
     DAY_HEADERS,
     DrivingTest,
+    InternalTest,
     Lesson,
+    LessonType,
     Location,
     ParseResult,
     Place,
@@ -27,7 +29,7 @@ from scheduler.models import (
     Student,
 )
 from scheduler.places import PlaceEntry
-from scheduler.routing import HomeResolution
+from scheduler.routing import INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME, HomeResolution
 from scheduler.rules import TravelMinutes, transfer_info
 
 # Bare day names (no "יום" prefix -- that's its own column), Sunday first, matching DAY_HEADERS'
@@ -35,7 +37,9 @@ from scheduler.rules import TravelMinutes, transfer_info
 _DAY_NAMES = ("ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי")
 
 _PLACE_FALLBACK = {Place.HOME: "בית", Place.MALL: "קניון איילון", Place.SCHOOL: "בית הספר"}
-_LESSON_TYPE_LABELS = {"STANDARD": "שיעור וחצי", "DOUBLE": "שיעור כפול"}
+_LESSON_TYPE_LABELS = {
+    "STANDARD": "שיעור וחצי", "DOUBLE": "שיעור כפול", "INTERNAL_TEST": "טסט פנימי",
+}
 
 # Mirrors frontend/src/reasonLabels.ts exactly (SPEC §7) -- duplicated, not shared, since one is
 # TypeScript and one is Python.
@@ -289,6 +293,7 @@ def _messages_sheet(
     workbook: Workbook, schedule: Schedule, settings: Settings, week_start: date,
     students: list[Student], places_by_id: dict[str, PlaceEntry],
     driving_tests: tuple[DrivingTest, ...] = (),
+    internal_tests: tuple[InternalTest, ...] = (),
 ) -> None:
     """A ready-to-copy Hebrew message per student listing their lessons this week -- the
     instructor sends these manually (SPEC §8's Q14 decision: v1 never sends anything itself).
@@ -300,6 +305,9 @@ def _messages_sheet(
     by_day = _by_day_sorted(schedule)
     tests_by_student: dict[str, DrivingTest] = {
         sid: test for test in driving_tests for sid in test.student_ids
+    }
+    internal_test_options_by_student: dict[str, tuple] = {
+        test.student_id: test.options for test in internal_tests
     }
     for student in sorted(students, key=lambda s: s.name):
         lessons = sorted(
@@ -317,6 +325,17 @@ def _messages_sheet(
             lines.append("השיעורים שלך השבוע:")
         for lesson in lessons:
             lesson_date = (week_start + timedelta(days=lesson.day)).strftime("%d/%m")
+            if lesson.lesson_type == LessonType.INTERNAL_TEST:
+                # SPEC §6.7: the exact test time, not the session's own start/end -- recovered
+                # from this student's offered options the same way review()'s own display does.
+                options = internal_test_options_by_student.get(student.id, ())
+                option = next((o for o in options if o.day == lesson.day), None)
+                test_time = _format_time(option.test_start) if option is not None else ""
+                lines.append(
+                    f"טסט פנימי ביום {_DAY_NAMES[lesson.day]} ({lesson_date}) ב-{test_time}, "
+                    f"נקודת מפגש: {INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME}",
+                )
+                continue
             pickup_display = _place_display(lesson.pickup, places_by_id)
             drop_display = _place_display(lesson.drop, places_by_id)
             place_text = f"איסוף מ{pickup_display}"
@@ -472,6 +491,7 @@ def build_workbook(
     wall_seconds: float | None,
     generated_at: str,
     driving_tests: tuple[DrivingTest, ...] = (),
+    internal_tests: tuple[InternalTest, ...] = (),
 ) -> bytes:
     """The full export workbook (SPEC §10): one sheet per artifact, all RTL. Pure function --
     every input explicit, so this is testable without a running session."""
@@ -499,7 +519,7 @@ def build_workbook(
     )
     _messages_sheet(
         workbook, result.schedule, settings, week_start, parsed.students, places_by_id,
-        driving_tests,
+        driving_tests, internal_tests,
     )
     _day_metrics_sheet(workbook, compute_week_metrics(result.schedule, settings, travel_minutes))
     _run_details_sheet(

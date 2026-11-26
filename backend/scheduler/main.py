@@ -20,10 +20,13 @@ from scheduler.models import (
     DAY_HEADERS,
     DayHours,
     DrivingTest,
+    InternalTest,
+    InternalTestOption,
     Issue,
     Lesson,
     LessonType,
     LessonTypeMode,
+    Location,
     ParseResult,
     Place,
     Schedule,
@@ -40,6 +43,7 @@ from scheduler.places import add_alias as add_place_alias_to
 from scheduler.places import add_place as add_new_place_to
 from scheduler.providers import make_provider
 from scheduler.routing import (
+    INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME,
     MALL_DISPLAY_NAME,
     HomeResolution,
     PlaceResolution,
@@ -49,6 +53,7 @@ from scheduler.routing import (
     geocode_home,
     geocode_place_text,
     pin_is_in_service_area,
+    resolve_internal_test_meeting_point,
     resolve_week,
     sync_week_coordinates,
     week_routing_from_resolutions,
@@ -62,7 +67,7 @@ from scheduler.session import (
     next_sunday,
     session,
 )
-from scheduler.solver import Candidate, build_candidates
+from scheduler.solver import Candidate, build_candidates, build_internal_test_candidates
 from scheduler.solver import solve as solve_schedule
 
 # Loaded here, not just by the one-off scripts under scripts/ (each of which calls this
@@ -714,6 +719,88 @@ def confirm_driving_tests() -> dict:
     return _driving_tests_summary()
 
 
+# --- Internal tests (SPEC §6.7, added 2026-11-27) --------------------------------------------
+
+
+def _internal_test_dict(test: InternalTest, index: int) -> dict:
+    student = _find_student(test.student_id)
+    return {
+        "index": index,
+        "student_id": test.student_id,
+        "student_name": student.name,
+        "options": [
+            {"day": option.day, "test_start": option.test_start} for option in test.options
+        ],
+    }
+
+
+def _internal_tests_summary() -> dict:
+    return {
+        "tests": [
+            _internal_test_dict(test, index) for index, test in enumerate(session.internal_tests)
+        ],
+        # Shares driving_tests_confirmed's own gate (SPEC §6.7): one "Tests screen" confirmation
+        # covers both, rather than adding a second confirm step to the flow.
+        "confirmed": session.driving_tests_confirmed,
+    }
+
+
+@app.get("/api/internal-tests")
+def get_internal_tests() -> dict:
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    return _internal_tests_summary()
+
+
+class InternalTestOptionBody(BaseModel):
+    day: int
+    test_start: int
+
+
+class SetInternalTest(BaseModel):
+    student_id: str
+    options: list[InternalTestOptionBody]
+
+    @model_validator(mode="after")
+    def _at_least_one_option(self) -> "SetInternalTest":
+        if not self.options:
+            raise ValueError("an internal test needs at least one offered option")
+        return self
+
+
+@app.post("/api/internal-tests")
+def set_internal_test(body: SetInternalTest) -> dict:
+    """SPEC §6.7: one or more offered (day, test_start) options for a student -- one internal
+    test per student per week, so calling this again for the same student replaces that
+    student's own options rather than adding a second entry."""
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    _find_student(body.student_id)  # 404s if unknown
+    session.internal_tests = [
+        test for test in session.internal_tests if test.student_id != body.student_id
+    ]
+    session.internal_tests.append(InternalTest(
+        student_id=body.student_id,
+        options=tuple(
+            InternalTestOption(day=o.day, test_start=o.test_start) for o in body.options
+        ),
+    ))
+    session.driving_tests_confirmed = False  # re-confirm after any change, same as driving tests
+    _mark_schedule_outdated()
+    return _internal_tests_summary()
+
+
+@app.delete("/api/internal-tests/{index}")
+def remove_internal_test(index: int) -> dict:
+    if session.parsed is None:
+        return {"error": "NO_UPLOAD"}
+    if not 0 <= index < len(session.internal_tests):
+        raise HTTPException(status_code=404, detail="INTERNAL_TEST_NOT_FOUND")
+    del session.internal_tests[index]
+    _mark_schedule_outdated()
+    return _internal_tests_summary()
+
+
 def _effective_parsed() -> ParseResult:
     """This week's parsed students with any instructor-disabled window removed (SPEC §2) --
     a disabled window never reaches candidate generation, same as if never offered -- and each
@@ -795,12 +882,15 @@ def _split_locked_lessons_by_hours(
 def _prepare_week_and_travel(
     parsed: ParseResult, settings: Settings, places: dict,
     week_routing: WeekRouting | None, driving_tests: tuple[DrivingTest, ...],
-) -> tuple[WeekRouting, TravelMinutes]:
+    internal_tests: tuple[InternalTest, ...] = (),
+) -> tuple[WeekRouting, TravelMinutes, Location | None]:
     """Shared by the main solve job and the 50/50 comparison job (SPEC §6.6): resolves this
     week's locations (reusing `week_routing` as-is if given, SPEC §8's partial re-solve) and
     builds the drive-time matrix. `session.week_routing` is updated either way, since both jobs
     resolve the exact same students/places -- a mall-sentinel candidate's location, pre-fetched
-    here for one job, is simply reused by the other at no extra cost."""
+    here for one job, is simply reused by the other at no extra cost. Returns the internal
+    test's meeting point too (SPEC §6.7), resolved once here -- `None` if no internal test is
+    entered this week, or its Places entry/geocode isn't available."""
     _t0 = time.monotonic()
     provider = make_provider()
     week = week_routing if week_routing is not None else build_location_for(
@@ -826,6 +916,18 @@ def _prepare_week_and_travel(
                 )
                 for i, test in enumerate(driving_tests)
             ]
+    meeting_point: Location | None = None
+    if internal_tests:
+        meeting_point = resolve_internal_test_meeting_point(provider, places)
+        # Same matrix-coverage trick as the driving test's mall sentinel above: a zero-duration
+        # synthetic candidate so the meeting point's own coordinates are guaranteed to be in
+        # the travel matrix even on a week with no other candidate located there.
+        if meeting_point is not None:
+            candidates = candidates + [Candidate(
+                student_id="__internal_test_matrix__", lesson_type=LessonType.TEST,
+                day=0, pickup=meeting_point, drop=meeting_point, duration=0,
+                earliest_start=0, latest_start=0,
+            )]
     _t2 = time.monotonic()
     travel_minutes = build_travel_minutes(provider, week, candidates)
     _t3 = time.monotonic()
@@ -834,20 +936,22 @@ def _prepare_week_and_travel(
         _t1 - _t0, _t2 - _t1, len(candidates), _t3 - _t2,
     )
     session.week_routing = week
-    return week, travel_minutes
+    return week, travel_minutes, meeting_point
 
 
 def _run_solve(
     parsed: ParseResult, settings: Settings, places: dict,
     locked_lessons: tuple[Lesson, ...] = (), week_routing: WeekRouting | None = None,
     driving_tests: tuple[DrivingTest, ...] = (),
+    internal_tests: tuple[InternalTest, ...] = (),
 ) -> None:
     """`week_routing`, if given (a partial re-solve, SPEC §8), is reused as-is instead of
     rebuilt -- `build_location_for`/`build_travel_minutes` already skip anything it has."""
     try:
-        week, travel_minutes = _prepare_week_and_travel(
-            parsed, settings, places, week_routing, driving_tests,
+        week, travel_minutes, meeting_point = _prepare_week_and_travel(
+            parsed, settings, places, week_routing, driving_tests, internal_tests,
         )
+        session.internal_test_meeting_point = meeting_point
         # on_checkpoint (SPEC §12 M4 scope note, layer 3): published after every completed
         # tier, so GET /api/review can serve the latest checkpoint while this is still running,
         # and a killed job still leaves the last good schedule in the session, not nothing.
@@ -860,6 +964,7 @@ def _run_solve(
             parsed, settings, travel_minutes, week.location_for, locked_lessons,
             on_checkpoint=lambda checkpoint: setattr(session, "solve_result", checkpoint),
             driving_tests=driving_tests, fairness_boost_by_student=fairness_boost_by_student,
+            internal_tests=internal_tests, internal_test_meeting_point=meeting_point,
         )
         if _schedule_has_rule_violations(
             session.solve_result.schedule, parsed, settings, travel_minutes, driving_tests,
@@ -904,6 +1009,7 @@ def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
         week_routing = session.week_routing
     parsed, settings, places = _build_solve_inputs()
     driving_tests = tuple(session.driving_tests)
+    internal_tests = tuple(session.internal_tests)
     session.solve_status = "running"
     session.solve_error = None
     session.solve_started_at = time.monotonic()
@@ -911,7 +1017,8 @@ def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
     session.schedule_outdated = False  # a fresh solve, against current inputs, starts here
     session.solve_thread = threading.Thread(
         target=_run_solve,
-        args=(parsed, settings, places, locked_lessons, week_routing, driving_tests),
+        args=(parsed, settings, places, locked_lessons, week_routing, driving_tests,
+              internal_tests),
         daemon=True,
     )
     session.solve_thread.start()
@@ -999,6 +1106,20 @@ def _previous_by_lesson(schedule: Schedule) -> dict[int, Lesson | None]:
     return previous
 
 
+def _internal_test_start_for(lesson: Lesson) -> int | None:
+    """SPEC §6.7: the fixed test start, recovered from the session's own offered options (the
+    lesson itself only carries the session's start, not the test's) -- always exactly the
+    matching option's test_start by construction (build_internal_test_candidates), never
+    something to recompute."""
+    for test in session.internal_tests:
+        if test.student_id != lesson.student_id:
+            continue
+        for option in test.options:
+            if option.day == lesson.day:
+                return option.test_start
+    return None
+
+
 def _lesson_dict(
     lesson: Lesson, previous: Lesson | None, places_by_id: dict[str, PlaceEntry],
     settings: Settings, travel_minutes: TravelMinutes,
@@ -1009,6 +1130,7 @@ def _lesson_dict(
         transfer_kind, chained_drive_minutes, solo_drive_minutes = transfer_info(
             previous, lesson, settings, travel_minutes,
         )
+    is_internal_test = lesson.lesson_type == LessonType.INTERNAL_TEST
     return {
         "student_id": lesson.student_id, "day": lesson.day, "start": lesson.start,
         "end": lesson.end, "lesson_type": lesson.lesson_type.value,
@@ -1029,6 +1151,12 @@ def _lesson_dict(
         # than long_solo_drive_minutes is highlighted in red.
         "solo_drive_is_long": (
             solo_drive_minutes is not None and solo_drive_minutes > settings.long_solo_drive_minutes
+        ),
+        # SPEC §6.7 (added 2026-11-27): "טסט פנימי" display -- the fixed test time and meeting
+        # point, None for every other lesson.
+        "internal_test_start": _internal_test_start_for(lesson) if is_internal_test else None,
+        "internal_test_meeting_point_label": (
+            INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME if is_internal_test else None
         ),
     }
 
@@ -1055,6 +1183,44 @@ def _week_metrics_dict(metrics: WeekMetrics) -> dict:
         "total_idle_minutes": metrics.total_idle_minutes,
         "total_solo_drive_minutes": metrics.total_solo_drive_minutes,
     }
+
+
+def _internal_test_failure_reason(test: InternalTest) -> str:
+    """SPEC §6.7: a clear reason for why none of a student's offered options could be scheduled.
+    `build_internal_test_candidates` already screens out an option whose two drive legs don't
+    fit in the 75-minute teaching portion or whose locations/travel data are missing -- if that
+    leaves zero candidates at all, the problem is the offered times/locations themselves, not a
+    week-scheduling conflict (most likely: outside working hours, since H1 itself is only a
+    warning for an internal test)."""
+    if session.week_routing is None or session.internal_test_meeting_point is None:
+        return "לא ניתן היה לקבוע את נקודת המפגש לטסט הפנימי"
+    settings = Settings(working_hours=_effective_working_hours())
+    candidates = build_internal_test_candidates(
+        (test,), _effective_parsed(), settings, session.week_routing.location_for,
+        session.internal_test_meeting_point, session.week_routing.travel_minutes,
+    )
+    if not candidates:
+        return "אף אחת מהאפשרויות שהוצעו לא ניתנת למימוש (זמן נסיעה אל/מנקודת המפגש)"
+    return "לא ניתן היה לשבץ את הטסט הפנימי בלוח השבוע (שעות עבודה או עומס שבועי)"
+
+
+def _internal_test_failures_dict() -> list[dict]:
+    if session.solve_result is None:
+        return []
+    scheduled = {
+        lesson.student_id for lesson in session.solve_result.schedule.lessons
+        if lesson.lesson_type == LessonType.INTERNAL_TEST
+    }
+    names_by_id = {s.id: s.name for s in _effective_parsed().students}
+    return [
+        {
+            "student_id": test.student_id,
+            "student_name": names_by_id.get(test.student_id, test.student_id),
+            "reason": _internal_test_failure_reason(test),
+        }
+        for test in session.internal_tests
+        if test.student_id not in scheduled
+    ]
 
 
 @app.get("/api/review")
@@ -1087,6 +1253,7 @@ def review() -> dict:
             _driving_test_dict(test, settings, index)
             for index, test in enumerate(session.driving_tests)
         ],
+        "internal_test_failures": _internal_test_failures_dict(),
         "outdated": session.schedule_outdated,
         "auto_unlocked_students": list(session.auto_unlocked_students),
         "week_metrics": _week_metrics_dict(
@@ -1137,6 +1304,7 @@ def export_workbook() -> Response:
         session.solve_wall_seconds,
         datetime.now().isoformat(timespec="seconds"),
         tuple(session.driving_tests),
+        tuple(session.internal_tests),
     )
     return Response(
         content=data,

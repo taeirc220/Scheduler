@@ -19,6 +19,14 @@ from scheduler.solver import Candidate, LocationFor
 # unlike a school, it needs no per-student free text to look up in the Places list.
 MALL_DISPLAY_NAME = "קניון איילון"
 
+# The internal test's fixed meeting point (SPEC §6.7, added 2026-11-27): resolved the same way
+# as the mall -- a Places-list entry, geocoded once, never per-student. Only ever used as a
+# transient waypoint for the two drive legs around the test (`solver.py`'s internal-test
+# candidate building) -- never a `Lesson`'s own pickup/drop, so its `Location.place` tag
+# (borrowed as `Place.MALL`, since `Location` requires one and nothing inspects it for this
+# Location) never matters for H1/display purposes.
+INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME = "טבנקין פינת ברטונוב, תל אביב"
+
 Coordinates = tuple[float, float]
 
 
@@ -89,6 +97,16 @@ def resolve_mall_location(
     provider: GeoProvider, places: dict[str, PlaceEntry],
 ) -> Location | None:
     return resolve_named_place_location(provider, places, MALL_DISPLAY_NAME, Place.MALL)
+
+
+def resolve_internal_test_meeting_point(
+    provider: GeoProvider, places: dict[str, PlaceEntry],
+) -> Location | None:
+    """SPEC §6.7 (added 2026-11-27): the internal test's fixed meeting point, resolved once a
+    week (only if at least one internal test is entered), the same way the mall is."""
+    return resolve_named_place_location(
+        provider, places, INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME, Place.MALL,
+    )
 
 
 @dataclass
