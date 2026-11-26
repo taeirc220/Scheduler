@@ -405,7 +405,7 @@ def test_working_hours_start_with_sun_thu_defaults_no_blocks_and_unconfirmed():
     session.reset()
     body = client.get("/api/working-hours").json()
     assert body["defaults"] == {
-        str(day): {"earliest_start": 420, "latest_end": 1200} for day in range(5)
+        str(day): {"earliest_start": 465, "latest_end": 1140} for day in range(5)
     }
     assert body["friday_enabled"] is False
     assert body["blocks"] == {}
@@ -444,11 +444,11 @@ def test_set_blocked_ranges_carves_them_out_of_the_default():
         json={"blocks": {"0": [{"start": 480, "end": 600}]}},
     )
     body = response.json()
-    # Default day 0 is 07:00-20:00 (earliest start/latest end); the block stays listed
+    # Default day 0 is 07:45-19:00 (earliest start/latest end); the block stays listed
     # separately, never splitting the earliest/latest bounds themselves (H6 redefined
     # 2026-11-14).
     assert body["working_hours"]["0"] == {
-        "earliest_start": 420, "latest_end": 1200,
+        "earliest_start": 465, "latest_end": 1140,
         "blocked": [{"start": 480, "end": 600}],
     }
     assert body["confirmed"] is False

@@ -29,7 +29,8 @@ from scheduler.routing import HomeResolution, PlaceResolution, WeekRouting
 # ranges are applied. Friday isn't in here -- it's off unless the Friday toggle is on
 # (session.friday_enabled).
 DEFAULT_WORKING_HOURS: dict[int, WorkingRange] = {
-    day: WorkingRange(7 * 60, 20 * 60) for day in range(5)  # Sunday-Thursday
+    # 07:45-19:00 (changed 2026-11-28, instructor request; previously 07:00-20:00).
+    day: WorkingRange(7 * 60 + 45, 19 * 60) for day in range(5)  # Sunday-Thursday
 }
 
 
