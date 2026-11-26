@@ -189,6 +189,10 @@ class Settings:
     max_sessions_per_day: int = 7
     max_sessions_per_day_exception: int = 8
     max_days_at_exception: int = 1
+    # Display-only (SPEC §10, added 2026-11-26): a solo drive longer than this many minutes is
+    # highlighted in red on the Review screen and in the export's "נסיעה לבד לפני האיסוף" column
+    # -- never a rule, just a visual flag for the instructor to notice a long alone-drive.
+    long_solo_drive_minutes: int = 14
     travel_time_scale: float = 1.0
     solver_time_limit_seconds: int = 60
     # Driving tests (SPEC §6.x, added 2026-11-11; timing redefined 2026-11-14): per-student

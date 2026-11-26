@@ -81,6 +81,13 @@ def _place_display(location: Location, places_by_id: dict[str, PlaceEntry]) -> s
     return _PLACE_FALLBACK[location.place]
 
 
+def _highlight_long_solo_drive(cell, value: float | str, settings: Settings) -> None:
+    """SPEC §10 (added 2026-11-26): a solo drive longer than long_solo_drive_minutes is
+    highlighted in red -- display only, never a rule."""
+    if isinstance(value, (int, float)) and value > settings.long_solo_drive_minutes:
+        cell.font = Font(color="FFCC0000", bold=True)
+
+
 def _transfer_columns(
     prev: Lesson | None, curr: Lesson, settings: Settings, travel_minutes: TravelMinutes,
 ) -> tuple[str, float | str, float | str]:
@@ -196,6 +203,7 @@ def _weekly_sheet(
     rows.sort(key=lambda entry: (entry[0], entry[1]))
     for _day, _start, row in rows:
         sheet.append(row)
+        _highlight_long_solo_drive(sheet.cell(row=sheet.max_row, column=11), row[-1], settings)
     for row in sheet.iter_rows(min_row=2, min_col=1, max_col=1):
         row[0].number_format = "DD/MM/YYYY"
 
@@ -240,6 +248,7 @@ def _by_student_sheet(
             rows.append((*row, ""))
     for row in rows:
         sheet.append(row)
+        _highlight_long_solo_drive(sheet.cell(row=sheet.max_row, column=11), row[10], settings)
     for row in sheet.iter_rows(min_row=2, min_col=1, max_col=1):
         if row[0].value is not None:
             row[0].number_format = "DD/MM/YYYY"
@@ -374,6 +383,9 @@ def _print_view_sheet(
                 _place_display(lesson.drop, places_by_id),
                 *transfer_columns,
             ))
+            _highlight_long_solo_drive(
+                sheet.cell(row=sheet.max_row, column=10), transfer_columns[-1], settings,
+            )
         if day != days[-1]:
             sheet.row_breaks.append(Break(id=sheet.max_row))
 

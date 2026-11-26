@@ -754,6 +754,66 @@ def test_review_classifies_a_same_place_pair_as_handover_not_chained_or_solo():
     assert lessons[1]["solo_drive_minutes"] is None
 
 
+class _FakeWeekRouting:
+    """A session.week_routing stand-in exposing just travel_minutes, for tests that need a
+    specific, controllable drive time without a full WeekRouting/geocoding setup."""
+
+    def __init__(self, minutes: float | None):
+        self.minutes = minutes
+
+    def travel_minutes(self, origin, destination):
+        return self.minutes
+
+
+def test_review_flags_a_long_solo_drive_in_red(monkeypatch):
+    """SPEC §10 (added 2026-11-26): a solo drive longer than long_solo_drive_minutes (default
+    14) is flagged -- display only, never a rule."""
+    _set_minimal_ready_session()
+    session.solve_status = "done"
+    session.week_routing = _FakeWeekRouting(15.0)  # over the default 14-minute threshold
+    session.solve_result = SolveResult(
+        schedule=Schedule((
+            Lesson(student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+                   pickup=Location(Place.HOME, key="home:S1"),
+                   drop=Location(Place.HOME, key="home:S1")),
+            Lesson(student_id="S2", day=0, start=600, end=660, lesson_type=LessonType.STANDARD,
+                   pickup=Location(Place.HOME, key="home:S2"),
+                   drop=Location(Place.HOME, key="home:S2")),
+        )),
+        status="FEASIBLE", objective_gap=0.0, unscheduled=(), tiers_completed=1,
+        deterministic_time_used=0.5,
+    )
+
+    lessons = client.get("/api/review").json()["lessons"]
+
+    assert lessons[1]["transfer_kind"] == "SOLO"
+    assert lessons[1]["solo_drive_minutes"] == 15
+    assert lessons[1]["solo_drive_is_long"] is True
+
+
+def test_review_does_not_flag_a_solo_drive_at_or_under_the_threshold():
+    _set_minimal_ready_session()
+    session.solve_status = "done"
+    session.week_routing = _FakeWeekRouting(14.0)  # exactly at the default threshold
+    session.solve_result = SolveResult(
+        schedule=Schedule((
+            Lesson(student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+                   pickup=Location(Place.HOME, key="home:S1"),
+                   drop=Location(Place.HOME, key="home:S1")),
+            Lesson(student_id="S2", day=0, start=600, end=660, lesson_type=LessonType.STANDARD,
+                   pickup=Location(Place.HOME, key="home:S2"),
+                   drop=Location(Place.HOME, key="home:S2")),
+        )),
+        status="FEASIBLE", objective_gap=0.0, unscheduled=(), tiers_completed=1,
+        deterministic_time_used=0.5,
+    )
+
+    lessons = client.get("/api/review").json()["lessons"]
+
+    assert lessons[1]["solo_drive_minutes"] == 14
+    assert lessons[1]["solo_drive_is_long"] is False
+
+
 def test_review_after_a_solve_lists_lessons_and_unscheduled_and_is_not_partial(monkeypatch):
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
@@ -771,7 +831,7 @@ def test_review_after_a_solve_lists_lessons_and_unscheduled_and_is_not_partial(m
     assert set(lesson) == {
         "student_id", "day", "start", "end", "lesson_type", "pickup", "drop",
         "pickup_label", "drop_label", "chained", "locked",
-        "transfer_kind", "chained_drive_minutes", "solo_drive_minutes",
+        "transfer_kind", "chained_drive_minutes", "solo_drive_minutes", "solo_drive_is_long",
     }
     assert "possibly_nonreproducible" in body
     assert "deterministic_time_used" in body

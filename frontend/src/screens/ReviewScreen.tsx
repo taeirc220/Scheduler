@@ -208,7 +208,9 @@ function LessonRow({
         </td>
         <td><TransferBadge kind={lesson.transfer_kind} /></td>
         <td>{lesson.chained_drive_minutes ?? ''}</td>
-        <td>{lesson.solo_drive_minutes ?? ''}</td>
+        <td style={lesson.solo_drive_is_long ? { color: 'var(--color-danger)', fontWeight: 600 } : undefined}>
+          {lesson.solo_drive_minutes ?? ''}
+        </td>
         <td style={{ color: 'var(--color-text-muted)', fontSize: 13 }}>
           {selected ? 'נבחר' : 'לבחירה'}
         </td>

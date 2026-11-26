@@ -66,6 +66,7 @@ def _unscheduled_failure_rows(sheet):
 
 def _basic_export(
     lessons, students, unscheduled=(), places=None, home_resolutions=None, driving_tests=(),
+    settings=None, travel_minutes=None,
 ):
     parsed = ParseResult(students=students, issues=[])
     result = SolveResult(
@@ -73,11 +74,10 @@ def _basic_export(
         unscheduled=tuple(unscheduled), tiers_completed=3, deterministic_time_used=10.0,
         possibly_nonreproducible=False,
     )
-    settings = _settings()
     data = build_workbook(
-        parsed, result, settings, _fixed_travel(5), date(2026, 11, 15),
-        places or {}, home_resolutions or {}, 10.0, 20.0, "2026-11-15T09:00:00",
-        driving_tests,
+        parsed, result, settings or _settings(), travel_minutes or _fixed_travel(5),
+        date(2026, 11, 15), places or {}, home_resolutions or {}, 10.0, 20.0,
+        "2026-11-15T09:00:00", driving_tests,
     )
     return _workbook_sheets(data)
 
@@ -164,6 +164,50 @@ def test_weekly_sheet_leg_minutes_chained_vs_unchained():
     assert rows[1][8] == "מחובר"
     assert rows[1][9] == 5  # _fixed_travel(5): the chain leg is 5 minutes
     assert rows[1][10] is None  # chained -- nothing in the solo-drive column
+
+
+def test_weekly_sheet_highlights_a_long_solo_drive_in_red():
+    """SPEC §10 (added 2026-11-26): a solo drive over long_solo_drive_minutes (default 14) is
+    highlighted in red -- display only, never a rule."""
+    student_a = _student("A", "א", [Window(0, 480, 540, (Place.HOME,))])
+    student_b = _student("B", "ב", [Window(0, 480, 600, (Place.HOME,))])
+    first = Lesson(
+        student_id="A", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("A"), drop=_home("A"),
+    )
+    second = Lesson(
+        student_id="B", day=0, start=560, end=620, lesson_type=LessonType.STANDARD,
+        pickup=_home("B"), drop=_home("B"),
+    )
+    sheets = _basic_export(
+        [first, second], [student_a, student_b], travel_minutes=_fixed_travel(15),
+    )
+    sheet = sheets['לו"ז שבועי']
+    solo_cell = sheet.cell(row=3, column=11)  # row 2 is the first lesson, row 3 the second
+    assert solo_cell.value == 15
+    assert solo_cell.font.color.rgb == "FFCC0000"
+    assert solo_cell.font.bold is True
+
+
+def test_weekly_sheet_does_not_highlight_a_solo_drive_at_the_threshold():
+    student_a = _student("A", "א", [Window(0, 480, 540, (Place.HOME,))])
+    student_b = _student("B", "ב", [Window(0, 480, 600, (Place.HOME,))])
+    first = Lesson(
+        student_id="A", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("A"), drop=_home("A"),
+    )
+    second = Lesson(
+        student_id="B", day=0, start=554, end=614, lesson_type=LessonType.STANDARD,
+        pickup=_home("B"), drop=_home("B"),
+    )
+    sheets = _basic_export(
+        [first, second], [student_a, student_b], travel_minutes=_fixed_travel(14),
+    )
+    sheet = sheets['לו"ז שבועי']
+    solo_cell = sheet.cell(row=3, column=11)
+    assert solo_cell.value == 14
+    assert solo_cell.font.bold is not True
+    assert solo_cell.font.color is None or solo_cell.font.color.rgb != "FFCC0000"
 
 
 # --- by-student sheet ----------------------------------------------------------------------------

@@ -1033,6 +1033,11 @@ def _lesson_dict(
         "transfer_kind": transfer_kind,
         "chained_drive_minutes": chained_drive_minutes,
         "solo_drive_minutes": solo_drive_minutes,
+        # SPEC §10 (added 2026-11-26): display-only flag, never a rule -- a solo drive longer
+        # than long_solo_drive_minutes is highlighted in red.
+        "solo_drive_is_long": (
+            solo_drive_minutes is not None and solo_drive_minutes > settings.long_solo_drive_minutes
+        ),
     }
 
 

@@ -455,6 +455,9 @@ export interface ReviewLesson {
   transfer_kind: 'CHAINED' | 'HANDOVER' | 'SOLO' | null
   chained_drive_minutes: number | null
   solo_drive_minutes: number | null
+  // Display-only (SPEC §10, added 2026-11-26): true when solo_drive_minutes is longer than the
+  // long_solo_drive_minutes setting -- highlighted in red, never a rule.
+  solo_drive_is_long: boolean
 }
 
 export interface UnscheduledItem {
