@@ -303,15 +303,29 @@ class SetLessonTypeMode(BaseModel):
     mode: LessonTypeMode
 
 
+# TRANSITIONING (SPEC §6.3, added 2026-11-26; this minimum added 2026-11-27): a student who
+# gets a STANDARD lesson on their own first scheduled day and DOUBLE on every later one needs
+# at least 2 sessions a week for that to mean anything -- at 1, TRANSITIONING degenerates to
+# "one STANDARD lesson", which is just STANDARD_ONLY by another name.
+TRANSITIONING_MIN_SESSIONS_PER_WEEK = 2
+
+
 @app.post("/api/requests/{student_id}/lesson-type")
 def set_lesson_type_mode(student_id: str, body: SetLessonTypeMode) -> dict:
     """SPEC §5.1/§6.3: a required per-student lesson-type stage -- STANDARD_ONLY (default for a
     student with no saved stage), TRANSITIONING, or DOUBLE_ONLY. Remembered across weeks by
     student ID only (saved to LESSON_TYPE_MODES_FILE on every change); this is also the explicit
-    confirmation that clears the Requests screen's "unconfirmed" highlight."""
+    confirmation that clears the Requests screen's "unconfirmed" highlight. Switching to
+    TRANSITIONING (added 2026-11-27) raises max_sessions_per_week to
+    TRANSITIONING_MIN_SESSIONS_PER_WEEK if it was lower -- never silently left too low to mean
+    anything."""
     student = _find_student(student_id)
     session.lesson_type_modes[student_id] = body.mode
     save_lesson_type_modes(LESSON_TYPE_MODES_FILE, session.lesson_type_modes)
+    if body.mode == LessonTypeMode.TRANSITIONING:
+        current = session.max_sessions_per_week.get(student_id, 1)
+        if current < TRANSITIONING_MIN_SESSIONS_PER_WEEK:
+            session.max_sessions_per_week[student_id] = TRANSITIONING_MIN_SESSIONS_PER_WEEK
     _mark_schedule_outdated()
     return _student_requests_dict(student)
 
@@ -346,8 +360,18 @@ def set_max_sessions_per_week(student_id: str, body: SetMaxSessionsPerWeek) -> d
     Requests screen -- default 1 (most students take one lesson a week; the instructor raises
     it by hand for anyone who needs more). Session-only, like must_schedule: starts at the
     default each week and is never persisted to disk. A driving test's own block never counts
-    toward this."""
+    toward this. Rejected (added 2026-11-27) below TRANSITIONING_MIN_SESSIONS_PER_WEEK while the
+    student's current stage is TRANSITIONING -- that stage needs a real "later day" to put the
+    DOUBLE lesson on."""
     student = _find_student(student_id)
+    current_mode = session.lesson_type_modes.get(student_id, LessonTypeMode.STANDARD_ONLY)
+    if (
+        current_mode == LessonTypeMode.TRANSITIONING
+        and body.max_sessions_per_week < TRANSITIONING_MIN_SESSIONS_PER_WEEK
+    ):
+        raise HTTPException(
+            status_code=422, detail="MAX_SESSIONS_BELOW_TRANSITIONING_MINIMUM",
+        )
     session.max_sessions_per_week[student_id] = body.max_sessions_per_week
     _mark_schedule_outdated()
     return _student_requests_dict(student)

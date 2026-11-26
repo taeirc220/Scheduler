@@ -189,6 +189,10 @@ function MustScheduleToggle({
   )
 }
 
+// TRANSITIONING needs a real "later day" for its DOUBLE lesson (SPEC §6.3, added 2026-11-27) --
+// mirrors the backend's own TRANSITIONING_MIN_SESSIONS_PER_WEEK.
+const TRANSITIONING_MIN_SESSIONS_PER_WEEK = 2
+
 function MaxSessionsInput({
   student,
   onChange,
@@ -197,12 +201,23 @@ function MaxSessionsInput({
   onChange: (updated: StudentRequest) => void
 }) {
   const [draft, setDraft] = useState(String(student.max_sessions_per_week))
+  const [lastSeenValue, setLastSeenValue] = useState(student.max_sessions_per_week)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const isTransitioning = student.lesson_type_mode === 'TRANSITIONING'
+  const minAllowed = isTransitioning ? TRANSITIONING_MIN_SESSIONS_PER_WEEK : 1
+
+  // Keeps the shown value in sync when something else changes it externally (e.g. switching to
+  // TRANSITIONING auto-raises it on the server) -- adjusted during render, not in an effect,
+  // since this is just resetting derived display state from its source of truth (the prop).
+  if (student.max_sessions_per_week !== lastSeenValue) {
+    setLastSeenValue(student.max_sessions_per_week)
+    setDraft(String(student.max_sessions_per_week))
+  }
 
   async function commit() {
     const parsed = Number(draft)
-    if (!Number.isInteger(parsed) || parsed < 1) {
+    if (!Number.isInteger(parsed) || parsed < minAllowed) {
       setDraft(String(student.max_sessions_per_week))
       return
     }
@@ -211,7 +226,11 @@ function MaxSessionsInput({
     setError('')
     const result = await setMaxSessionsPerWeek(student.id, parsed)
     if (isError(result)) {
-      setError(result.error)
+      setError(
+        result.error === 'MAX_SESSIONS_BELOW_TRANSITIONING_MINIMUM'
+          ? 'מעבר לכפול דורש מקסימום של 2 מפגשים לפחות'
+          : result.error,
+      )
       setDraft(String(student.max_sessions_per_week))
     } else {
       onChange(result)
@@ -220,13 +239,18 @@ function MaxSessionsInput({
   }
 
   return (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+    <span style={{ display: 'inline-flex', flexDirection: 'column', gap: 4 }}>
       <input
-        type="number" min={1} step={1} disabled={busy} value={draft}
+        type="number" min={minAllowed} step={1} disabled={busy} value={draft}
         style={{ width: 56 }}
         onChange={(event) => setDraft(event.target.value)}
         onBlur={() => void commit()}
       />
+      {isTransitioning && (
+        <span style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>
+          מעבר לכפול דורש מקסימום של 2 מפגשים לפחות
+        </span>
+      )}
       {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
     </span>
   )

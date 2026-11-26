@@ -220,6 +220,63 @@ def test_set_lesson_type_mode_accepts_transitioning(monkeypatch, tmp_path):
     assert response.json()["lesson_type_mode"] == "TRANSITIONING"
 
 
+def test_switching_to_transitioning_raises_max_sessions_to_2(monkeypatch, tmp_path):
+    # SPEC §6.3 (added 2026-11-27): TRANSITIONING needs a real "later day" for the DOUBLE
+    # lesson, so switching to it must never leave the cap at the default of 1.
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
+    _upload_fixture()
+    assert client.get("/api/requests").json()["students"][0]["max_sessions_per_week"] == 1
+
+    response = client.post("/api/requests/S001/lesson-type", json={"mode": "TRANSITIONING"})
+
+    assert response.json()["max_sessions_per_week"] == 2
+
+
+def test_switching_to_transitioning_never_lowers_an_already_higher_max(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
+    _upload_fixture()
+    client.post("/api/requests/S001/max-sessions", json={"max_sessions_per_week": 4})
+
+    response = client.post("/api/requests/S001/lesson-type", json={"mode": "TRANSITIONING"})
+
+    assert response.json()["max_sessions_per_week"] == 4
+
+
+def test_lowering_max_sessions_below_2_is_rejected_while_transitioning(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
+    _upload_fixture()
+    client.post("/api/requests/S001/lesson-type", json={"mode": "TRANSITIONING"})
+
+    response = client.post("/api/requests/S001/max-sessions", json={"max_sessions_per_week": 1})
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "MAX_SESSIONS_BELOW_TRANSITIONING_MINIMUM"
+    # Rejected outright -- the previous value is unchanged.
+    assert client.get("/api/requests").json()["students"][0]["max_sessions_per_week"] == 2
+
+
+def test_max_sessions_below_2_is_fine_for_other_stages(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
+    _upload_fixture()
+    client.post("/api/requests/S001/lesson-type", json={"mode": "DOUBLE_ONLY"})
+
+    response = client.post("/api/requests/S001/max-sessions", json={"max_sessions_per_week": 1})
+
+    assert response.status_code == 200
+    assert response.json()["max_sessions_per_week"] == 1
+
+
+def test_switching_away_from_transitioning_allows_lowering_again(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
+    _upload_fixture()
+    client.post("/api/requests/S001/lesson-type", json={"mode": "TRANSITIONING"})
+    client.post("/api/requests/S001/lesson-type", json={"mode": "STANDARD_ONLY"})
+
+    response = client.post("/api/requests/S001/max-sessions", json={"max_sessions_per_week": 1})
+
+    assert response.status_code == 200
+
+
 def test_set_lesson_type_mode_unknown_student_is_404(monkeypatch, tmp_path):
     monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
     _upload_fixture()
