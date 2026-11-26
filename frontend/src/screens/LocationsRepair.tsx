@@ -199,7 +199,10 @@ function HomeRepair({ studentId, home, onUpdated }: RepairProps & {
   )
 }
 
-function PlaceRepair({ place, onUpdated }: RepairProps & { place: PlaceStatus }) {
+function PlaceRepair({ place, onUpdated, label }: RepairProps & {
+  place: PlaceStatus
+  label?: string
+}) {
   const [placeId, setPlaceId] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -220,7 +223,7 @@ function PlaceRepair({ place, onUpdated }: RepairProps & { place: PlaceStatus })
     <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <WarningIcon size={16} />
-        <strong>{place.kind === 'SCHOOL' ? 'בית ספר' : 'קניון'} לא מזוהה: {place.text}</strong>
+        <strong>{label ?? (place.kind === 'SCHOOL' ? 'בית ספר' : 'קניון')} לא מזוהה: {place.text}</strong>
       </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <input
@@ -282,8 +285,13 @@ function LocationsRepair({ onStatus, studentNames }: LocationsRepairProps) {
     (student) =>
       needsHomeRepair(student.home) || student.places.some((place) => place.status !== 'verified'),
   )
+  // SPEC §6.7/§8 (added 2026-11-28, instructor report): shown here, before Solve, like any
+  // other unresolved place -- not only as a post-solve failure alert once an internal test is
+  // actually entered on the Tests screen.
+  const meetingPointNeedsRepair = status.meeting_point !== null
+    && status.meeting_point.status !== 'verified'
 
-  if (problems.length === 0) {
+  if (problems.length === 0 && !meetingPointNeedsRepair) {
     return (
       <p className="banner banner-success">
         <CheckIcon />
@@ -294,7 +302,15 @@ function LocationsRepair({ onStatus, studentNames }: LocationsRepairProps) {
 
   return (
     <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <h3 style={{ fontSize: 16, fontWeight: 700 }}>כתובות ומקומות שדורשים בדיקה ({problems.length})</h3>
+      <h3 style={{ fontSize: 16, fontWeight: 700 }}>
+        כתובות ומקומות שדורשים בדיקה ({problems.length + (meetingPointNeedsRepair ? 1 : 0)})
+      </h3>
+      {meetingPointNeedsRepair && status.meeting_point && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <h4 style={{ margin: 0, fontSize: 15 }}>נקודת מפגש לטסט פנימי</h4>
+          <PlaceRepair place={status.meeting_point} onUpdated={handleUpdated} label="נקודת המפגש" />
+        </div>
+      )}
       {problems.map((student) => (
         <div key={student.student_id} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <h4 style={{ margin: 0, fontSize: 15 }}>

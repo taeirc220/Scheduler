@@ -146,6 +146,10 @@ export interface StudentLocationStatus {
 export interface LocationsStatus {
   geocoding_error: string | null
   students: StudentLocationStatus[]
+  // The internal test's fixed meeting point (SPEC §6.7/§8, added 2026-11-28): a standing
+  // setting, not tied to any one student -- null only if it's never been resolved at all
+  // (e.g. its Places entry was never geocoded even once).
+  meeting_point: PlaceStatus | null
 }
 
 export function getValidationLocations(): Promise<ApiResult<LocationsStatus>> {

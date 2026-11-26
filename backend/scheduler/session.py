@@ -15,7 +15,6 @@ from scheduler.models import (
     DrivingTest,
     InternalTest,
     LessonTypeMode,
-    Location,
     ParseResult,
     SolveResult,
     Student,
@@ -151,9 +150,6 @@ class Session:
     # starts empty every week, cleared by reset(). Folded into the same Tests-screen
     # confirmation as driving_tests_confirmed rather than a separate gate.
     internal_tests: list[InternalTest] = field(default_factory=list)
-    # Resolved once per solve (SPEC §6.7) by _prepare_week_and_travel, alongside week_routing --
-    # kept here so review()/export() can show the meeting point without re-resolving it.
-    internal_test_meeting_point: Location | None = None
     # Visual design pass, 2026-11-13: True once a change that could affect the schedule
     # (requests, driving tests, working hours, an address fix) happens *after* the current
     # solve_result exists -- so Review never keeps showing a schedule that no longer reflects
@@ -213,7 +209,6 @@ class Session:
         self.driving_tests_confirmed = False
         self.walk_in_test_students = {}
         self.internal_tests = []
-        self.internal_test_meeting_point = None
         self.week_start = None
         self.solve_status = "idle"
         self.solve_result = None

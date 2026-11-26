@@ -26,9 +26,9 @@ from scheduler.routing import (
     candidate_location_pairs,
     geocode_home,
     geocode_place_text,
+    internal_test_meeting_point_location,
     pin_is_in_service_area,
     resolve_home_location,
-    resolve_internal_test_meeting_point,
     resolve_mall_location,
     resolve_school_location,
     resolve_week,
@@ -199,29 +199,32 @@ def test_mall_is_resolved_from_a_fixed_name_not_per_student_text():
     assert location == Location(Place.MALL, key=f"place:{MALL_ENTRY.place_id}", verified=True)
 
 
-def test_internal_test_meeting_point_is_resolved_and_registers_its_own_coordinates():
-    # SPEC §6.7: the fixed meeting point is a Places-list entry, resolved the same way the
-    # mall is -- and its coordinates must land in week.coordinates (not just be returned),
-    # or build_travel_minutes KeyErrors on its own synthetic matrix-coverage candidate.
+def test_internal_test_meeting_point_is_resolved_unconditionally_by_resolve_week():
+    # SPEC §6.7/§8 (redesigned 2026-11-28): unlike the mall/a school, the meeting point is
+    # never referenced by any student window -- resolve_week still resolves it, every upload,
+    # since it's a standing instructor setting that needs to be checkable before Solve.
     entry = PlaceEntry(
-        place_id="ChIJ_meeting_fake_id", address="טבנקין/ברטונוב, תל אביב",
+        place_id="ChIJ_meeting_fake_id", address="טבנקין 37, תל אביב",
         aliases=(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME,),
     )
     provider = FakeProvider(place_details_result=GeoResult(lat=32.08, lng=34.78))
     places = {normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME): entry}
-    week = WeekRouting()
+    student = _student_with_windows(windows=(HOME_WINDOW,))
 
-    location = resolve_internal_test_meeting_point(provider, places, week)
+    _homes, place_texts = resolve_week(provider, [student], places)
+    location = internal_test_meeting_point_location(place_texts)
 
     assert location == Location(Place.MALL, key=f"place:{entry.place_id}", verified=True)
+    week = WeekRouting()
+    sync_week_coordinates(week, _homes, place_texts)
     assert week.coordinates[location.key] == (32.08, 34.78)
 
 
 def test_internal_test_meeting_point_not_in_places_list_is_none():
     provider = FakeProvider(place_details_result=GeoResult(lat=32.08, lng=34.78))
-    week = WeekRouting()
-    assert resolve_internal_test_meeting_point(provider, {}, week) is None
-    assert week.coordinates == {}
+    student = _student_with_windows(windows=(HOME_WINDOW,))
+    _homes, place_texts = resolve_week(provider, [student], {})
+    assert internal_test_meeting_point_location(place_texts) is None
 
 
 def test_school_text_matches_the_places_list_after_normalizing():
@@ -822,7 +825,9 @@ def test_resolve_week_resolves_only_referenced_places():
     student = _student_with_windows(windows=(HOME_WINDOW,))
     homes, place_texts = resolve_week(provider, [student], {})
     assert "S1" in homes
-    assert place_texts == {}  # no SCHOOL/MALL window -- nothing to resolve there
+    # No SCHOOL/MALL window -- nothing to resolve there, except the internal test's meeting
+    # point (SPEC §6.7/§8), always resolved regardless of this week's roster.
+    assert set(place_texts) == {normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME)}
 
 
 def test_resolve_week_resolves_home_for_a_student_with_only_school_windows():
@@ -875,8 +880,11 @@ def test_resolve_week_dedupes_a_school_shared_by_two_students():
         _student_with_windows("S2", school_text=SCHOOL_TEXT, windows=(SCHOOL_WINDOW,)),
     ]
     homes, place_texts = resolve_week(provider, students, {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY})
+    # Still only 1 call: the meeting point (§6.7) is always *attempted*, but isn't in this
+    # places dict, so geocode_place_text skips it without a provider call -- same as a school
+    # text with no matching Places entry.
     assert provider.calls == 1
-    assert len(place_texts) == 1
+    assert len(place_texts) == 2  # the shared school, plus the unresolved meeting-point entry
 
 
 def test_resolve_week_resolves_the_mall_once_for_every_student_referencing_it():
@@ -886,7 +894,7 @@ def test_resolve_week_resolves_the_mall_once_for_every_student_referencing_it():
         _student_with_windows("S2", windows=(MALL_WINDOW,)),
     ]
     homes, place_texts = resolve_week(provider, students, {MALL_ENTRY_KEY: MALL_ENTRY})
-    assert len(place_texts) == 1
+    assert len(place_texts) == 2  # the mall, plus the unresolved meeting-point entry
     assert next(iter(place_texts.values())).kind == Place.MALL
 
 

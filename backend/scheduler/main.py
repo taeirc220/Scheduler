@@ -53,7 +53,6 @@ from scheduler.routing import (
     geocode_home,
     geocode_place_text,
     pin_is_in_service_area,
-    resolve_internal_test_meeting_point,
     resolve_week,
     sync_week_coordinates,
     week_routing_from_resolutions,
@@ -226,7 +225,20 @@ def validation_locations() -> dict:
             if resolution is not None:
                 places.append(_place_status_dict(resolution))
         students.append({"student_id": student.id, "home": home, "places": places})
-    return {"geocoding_error": session.geocoding_error, "students": students}
+    # The internal test's fixed meeting point (SPEC §6.7/§8, added 2026-11-28, instructor
+    # report): a standing setting, not roster data, so shown once here rather than nested
+    # under any one student -- fixable the same way (map picker) before Solve, not only
+    # surfaced as a post-solve failure alert once an internal test is actually entered.
+    meeting_point_resolution = session.place_resolutions.get(
+        normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME),
+    )
+    meeting_point = (
+        _place_status_dict(meeting_point_resolution) if meeting_point_resolution else None
+    )
+    return {
+        "geocoding_error": session.geocoding_error, "students": students,
+        "meeting_point": meeting_point,
+    }
 
 
 def _mark_schedule_outdated() -> None:
@@ -918,11 +930,26 @@ def _prepare_week_and_travel(
             ]
     meeting_point: Location | None = None
     if internal_tests:
-        meeting_point = resolve_internal_test_meeting_point(provider, places, week)
-        # Same matrix-coverage trick as the driving test's mall sentinel above: a zero-duration
-        # synthetic candidate so the meeting point's own coordinates are guaranteed to be in
-        # the travel matrix even on a week with no other candidate located there.
+        # Resolved once already, at upload (SPEC §8/§6.7: resolve_week resolves it
+        # unconditionally, same as the mall) -- a plain lookup here, never a fresh provider
+        # call at solve time. `None` if it isn't a verified Places entry yet; the Tests screen's
+        # own failure alert (main.py's _internal_test_failures_dict) says so by name.
+        meeting_point_resolution = session.place_resolutions.get(
+            normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME),
+        )
+        meeting_point = (
+            meeting_point_resolution.location() if meeting_point_resolution else None
+        )
         if meeting_point is not None:
+            # `week.coordinates` may not already have this (e.g. `week` was just freshly
+            # built, or session.place_resolutions was set independently of it) -- registered
+            # explicitly rather than assumed, the exact gap found running this against real
+            # data (2026-11-27) and again by a test exercising the fresh-build path
+            # (2026-11-28): build_travel_minutes KeyErrors otherwise.
+            week.coordinates[meeting_point.key] = meeting_point_resolution.resolved_coordinates
+            # Same matrix-coverage trick as the driving test's mall sentinel above: a zero-
+            # duration synthetic candidate so the meeting point is guaranteed to be in the
+            # travel matrix even on a week with no other candidate located there.
             candidates = candidates + [Candidate(
                 student_id="__internal_test_matrix__", lesson_type=LessonType.TEST,
                 day=0, pickup=meeting_point, drop=meeting_point, duration=0,
@@ -951,7 +978,6 @@ def _run_solve(
         week, travel_minutes, meeting_point = _prepare_week_and_travel(
             parsed, settings, places, week_routing, driving_tests, internal_tests,
         )
-        session.internal_test_meeting_point = meeting_point
         # on_checkpoint (SPEC §12 M4 scope note, layer 3): published after every completed
         # tier, so GET /api/review can serve the latest checkpoint while this is still running,
         # and a killed job still leaves the last good schedule in the session, not nothing.
@@ -1185,19 +1211,36 @@ def _week_metrics_dict(metrics: WeekMetrics) -> dict:
     }
 
 
+_HOME_USABLE_STATUSES = frozenset({"verified", "overridden", "pinned"})
+
+
 def _internal_test_failure_reason(test: InternalTest) -> str:
-    """SPEC §6.7: a clear reason for why none of a student's offered options could be scheduled.
-    `build_internal_test_candidates` already screens out an option whose two drive legs don't
-    fit in the 75-minute teaching portion or whose locations/travel data are missing -- if that
-    leaves zero candidates at all, the problem is the offered times/locations themselves, not a
-    week-scheduling conflict (most likely: outside working hours, since H1 itself is only a
-    warning for an internal test)."""
-    if session.week_routing is None or session.internal_test_meeting_point is None:
-        return "לא ניתן היה לקבוע את נקודת המפגש לטסט הפנימי"
+    """SPEC §6.7/§8 (reasons split out 2026-11-28, instructor report): names which location is
+    actually the problem -- the meeting point (a standing setting, same fix for every student)
+    or this specific student's own home -- rather than one generic message that leaves the
+    instructor guessing. `build_internal_test_candidates` already screens out an option whose
+    two drive legs don't fit in the 75-minute teaching portion or whose locations/travel data
+    are missing -- if that leaves zero candidates at all (and both locations check out), the
+    problem is the offered times themselves, not a week-scheduling conflict (most likely:
+    outside working hours, since H1 itself is only a warning for an internal test)."""
+    meeting_point_resolution = session.place_resolutions.get(
+        normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME),
+    )
+    if meeting_point_resolution is None or meeting_point_resolution.status != "verified":
+        return (
+            f"נקודת המפגש לטסט הפנימי ({INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME}) "
+            "לא אומתה -- יש לתקן אותה במסך האימות"
+        )
+    home_resolution = session.home_resolutions.get(test.student_id)
+    if home_resolution is None or home_resolution.status not in _HOME_USABLE_STATUSES:
+        return "כתובת הבית של התלמיד/ה לא אומתה -- יש לתקן אותה במסך האימות"
+    if session.week_routing is None:
+        return "לא ניתן היה לשבץ את הטסט הפנימי בלוח השבוע"
+    meeting_point = meeting_point_resolution.location()
     settings = Settings(working_hours=_effective_working_hours())
     candidates = build_internal_test_candidates(
         (test,), _effective_parsed(), settings, session.week_routing.location_for,
-        session.internal_test_meeting_point, session.week_routing.travel_minutes,
+        meeting_point, session.week_routing.travel_minutes,
     )
     if not candidates:
         return "אף אחת מהאפשרויות שהוצעו לא ניתנת למימוש (זמן נסיעה אל/מנקודת המפגש)"

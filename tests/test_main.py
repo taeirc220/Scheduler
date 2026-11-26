@@ -28,6 +28,7 @@ from scheduler.models import (
 )
 from scheduler.places import PlaceEntry
 from scheduler.routing import (
+    INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME,
     MALL_DISPLAY_NAME,
     HomeResolution,
     PlaceResolution,
@@ -2760,6 +2761,78 @@ def test_a_new_upload_clears_internal_tests():
     )
     _upload_fixture()
     assert client.get("/api/internal-tests").json()["tests"] == []
+
+
+def _verified_meeting_point_resolution() -> PlaceResolution:
+    return PlaceResolution(
+        text=INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME, kind=Place.MALL,
+        place_id="meeting-place-id", resolved_coordinates=(32.08, 34.78),
+    )
+
+
+def test_internal_test_failure_names_the_meeting_point_when_it_is_unresolved(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    _set_minimal_ready_session()
+    # session.place_resolutions stays empty (session.reset()) -- the meeting point is not a
+    # verified Places entry yet, same as a real install that never added it (SPEC §6.7/§8).
+    client.post(
+        "/api/internal-tests",
+        json={"student_id": "S1", "options": [{"day": 0, "test_start": 900}]},
+    )
+    session.driving_tests_confirmed = True  # re-confirm: adding one resets the shared gate
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    failures = client.get("/api/review").json()["internal_test_failures"]
+
+    assert len(failures) == 1
+    assert failures[0]["student_id"] == "S1"
+    assert "נקודת המפגש" in failures[0]["reason"]
+
+
+def test_internal_test_failure_names_the_students_home_when_the_meeting_point_is_fine(
+    monkeypatch,
+):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    _set_minimal_ready_session()
+    session.place_resolutions = {
+        normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME): _verified_meeting_point_resolution(),
+    }
+    # session.home_resolutions stays empty -- S1's own home was never resolved.
+    client.post(
+        "/api/internal-tests",
+        json={"student_id": "S1", "options": [{"day": 0, "test_start": 900}]},
+    )
+    session.driving_tests_confirmed = True  # re-confirm: adding one resets the shared gate
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    failures = client.get("/api/review").json()["internal_test_failures"]
+
+    assert len(failures) == 1
+    assert failures[0]["student_id"] == "S1"
+    assert "כתובת הבית" in failures[0]["reason"]
+
+
+def test_validation_locations_reports_the_meeting_point_status(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    session.place_resolutions = {
+        normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME): _verified_meeting_point_resolution(),
+    }
+
+    body = client.get("/api/validation/locations").json()
+
+    assert body["meeting_point"] is not None
+    assert body["meeting_point"]["status"] == "verified"
+    assert body["meeting_point"]["text"] == INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME
+
+
+def test_validation_locations_meeting_point_is_none_before_any_resolution():
+    _set_minimal_ready_session()
+    body = client.get("/api/validation/locations").json()
+    assert body["meeting_point"] is None
 
 
 def _solve_with_a_driving_test(monkeypatch):

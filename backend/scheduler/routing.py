@@ -19,13 +19,16 @@ from scheduler.solver import Candidate, LocationFor
 # unlike a school, it needs no per-student free text to look up in the Places list.
 MALL_DISPLAY_NAME = "קניון איילון"
 
-# The internal test's fixed meeting point (SPEC §6.7, added 2026-11-27): resolved the same way
-# as the mall -- a Places-list entry, geocoded once, never per-student. Only ever used as a
-# transient waypoint for the two drive legs around the test (`solver.py`'s internal-test
-# candidate building) -- never a `Lesson`'s own pickup/drop, so its `Location.place` tag
-# (borrowed as `Place.MALL`, since `Location` requires one and nothing inspects it for this
-# Location) never matters for H1/display purposes.
-INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME = "טבנקין פינת ברטונוב, תל אביב"
+# The internal test's fixed meeting point (SPEC §6.7, added 2026-11-27; address corrected
+# 2026-11-28 -- the original intersection text, "טבנקין פינת ברטונוב", never matched any real
+# place and was never actually saved as a Places entry on the real install, so every real
+# internal test failed with PLACE_UNRESOLVED; the exact street address geocodes cleanly).
+# Resolved the same way as the mall -- a Places-list entry, geocoded once, never per-student.
+# Only ever used as a transient waypoint for the two drive legs around the test (`solver.py`'s
+# internal-test candidate building) -- never a `Lesson`'s own pickup/drop, so its
+# `Location.place` tag (borrowed as `Place.MALL`, since `Location` requires one and nothing
+# inspects it for this Location) never matters for H1/display purposes.
+INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME = "טבנקין 37, תל אביב"
 
 Coordinates = tuple[float, float]
 
@@ -99,23 +102,17 @@ def resolve_mall_location(
     return resolve_named_place_location(provider, places, MALL_DISPLAY_NAME, Place.MALL)
 
 
-def resolve_internal_test_meeting_point(
-    provider: GeoProvider, places: dict[str, PlaceEntry], week: "WeekRouting",
+def internal_test_meeting_point_location(
+    place_texts: dict[str, "PlaceResolution"],
 ) -> Location | None:
-    """SPEC §6.7 (added 2026-11-27): the internal test's fixed meeting point, resolved once a
-    week (only if at least one internal test is entered), the same way the mall is -- and, like
-    `build_location_for`'s own `named()` closure, registers its coordinates into `week
-    .coordinates` too: `build_travel_minutes` looks coordinates up there for every location in
-    its candidates, and a resolution that skipped this step would KeyError on the meeting
-    point's own synthetic matrix-coverage candidate (found running this against real data)."""
-    resolved = _resolve_named_place_with_coordinates(
-        provider, places, INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME, Place.MALL,
-    )
-    if resolved is None:
-        return None
-    location, coords = resolved
-    week.coordinates[location.key] = coords
-    return location
+    """SPEC §6.7/§8 (resolution redesigned 2026-11-28): the internal test's fixed meeting
+    point is resolved into `place_texts` exactly like the mall/a school -- unconditionally, by
+    `resolve_week`, not only when some student's window references it -- so this is a plain
+    dict lookup, never a fresh provider call at solve time. `None` if it isn't verified yet
+    (`PLACE_UNRESOLVED`, surfaced on the Validation screen before Solve, same as any other
+    unresolved place -- see `validation_locations` in main.py)."""
+    resolution = place_texts.get(normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME))
+    return resolution.location() if resolution else None
 
 
 @dataclass
@@ -452,6 +449,15 @@ def resolve_week(
                 place_texts[key] = geocode_place_text(
                     provider, places, MALL_DISPLAY_NAME, Place.MALL,
                 )
+    # The internal test's fixed meeting point (SPEC §6.7/§8, added 2026-11-28): unlike the
+    # mall/a school, never referenced by any student window, so resolved unconditionally here
+    # rather than only when "referenced" -- it's a standing instructor setting, not roster
+    # data, and needs to be checkable (and fixable, via the same Validation-screen flow as any
+    # other unresolved place) on every upload, whether or not this week actually uses it.
+    meeting_point_key = normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME)
+    place_texts[meeting_point_key] = geocode_place_text(
+        provider, places, INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME, Place.MALL,
+    )
     return homes, place_texts
 
 
