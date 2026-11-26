@@ -219,14 +219,21 @@ export interface RequestWindow {
   enabled: boolean
 }
 
-export type LessonTypeMode = 'AUTO' | 'STANDARD_ONLY' | 'DOUBLE_ONLY'
+// Three fixed stages (SPEC §6.3, redefined 2026-11-26) -- no "automatic" any more.
+export type LessonTypeMode = 'STANDARD_ONLY' | 'TRANSITIONING' | 'DOUBLE_ONLY'
 
 export interface StudentRequest {
   id: string
   name: string
   special_requests: string | null
   lesson_type_mode: LessonTypeMode
+  // False for a student with no explicitly saved stage (defaulted to STANDARD_ONLY) --
+  // highlighted on the Requests screen so the instructor confirms them.
+  lesson_type_confirmed: boolean
   must_schedule: boolean
+  // H8 (SPEC §6.1, added 2026-11-26): session-only cap on regular sessions this week, default
+  // 1. A driving test's own block never counts toward this.
+  max_sessions_per_week: number
   windows: RequestWindow[]
 }
 
@@ -257,6 +264,17 @@ export function setMustSchedule(
     method: 'POST',
     headers: jsonHeaders,
     body: JSON.stringify({ must_schedule: mustSchedule }),
+  }).then(asJsonOrError<StudentRequest>)
+}
+
+export function setMaxSessionsPerWeek(
+  studentId: string,
+  maxSessionsPerWeek: number,
+): Promise<ApiResult<StudentRequest>> {
+  return fetch(`/api/requests/${studentId}/max-sessions`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ max_sessions_per_week: maxSessionsPerWeek }),
   }).then(asJsonOrError<StudentRequest>)
 }
 
@@ -570,45 +588,6 @@ export function resolvePartial(): Promise<ApiResult<SolveStatus>> {
   return fetch('/api/review/resolve', { method: 'POST' }).then(asJsonOrError<SolveStatus>)
 }
 
-// --- 50/50 mode (SPEC §6.6, added 2026-11-13) -------------------------------------------------
-
-export interface ScheduleMetrics {
-  scheduled_count: number
-  total_lessons: number
-  double_count: number
-  double_ratio: number | null
-  total_teaching_minutes: number
-  zero_lesson_student_ids: string[]
-}
-
-export interface FiftyFiftyMetrics extends ScheduleMetrics {
-  repaired: boolean
-}
-
-export interface FiftyFiftyComparison {
-  current: ScheduleMetrics | null
-  fifty_fifty: FiftyFiftyMetrics
-}
-
-export interface FiftyFiftyStatus {
-  status: string // idle | running | done | error
-  elapsed_seconds: number | null
-  ceiling_seconds: number
-  comparison?: FiftyFiftyComparison
-  error?: string
-}
-
-export function try5050(): Promise<ApiResult<FiftyFiftyStatus>> {
-  return fetch('/api/review/try-5050', { method: 'POST' }).then(asJsonOrError<FiftyFiftyStatus>)
-}
-
-export function get5050Status(): Promise<FiftyFiftyStatus> {
-  return fetch('/api/review/5050-status').then(asJson<FiftyFiftyStatus>)
-}
-
-export function choose5050(): Promise<ApiResult<ReviewData>> {
-  return fetch('/api/review/choose-5050', { method: 'POST' }).then(asJsonOrError<ReviewData>)
-}
 
 export interface AddLessonBody {
   student_id: string

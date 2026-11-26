@@ -12,6 +12,7 @@ from collections import defaultdict
 from scheduler.models import (
     DrivingTest,
     Lesson,
+    LessonTypeMode,
     ParseResult,
     Schedule,
     Settings,
@@ -113,10 +114,21 @@ def greedy_solve(
     model (SPEC §6.2's fragility fix), making that model's hard floor constraint infeasible and
     silently falling back to this (H7-violating) schedule verbatim. Best-effort, not optimal:
     once some day has claimed the one allowed exception slot (session count > 7), no other day
-    is allowed to grow past 7 either, exactly mirroring the real hard rule, just greedily."""
+    is allowed to grow past 7 either, exactly mirroring the real hard rule, just greedily.
+
+    H8 (SPEC §6.1, added 2026-11-26): also respects each student's own max_sessions_per_week,
+    for the same reason -- an H8-violating floor would make the real model's hard per-student
+    cap infeasible."""
     test_session_counts = {
         _test_sentinel_id(test): len(test.student_ids) for test in driving_tests
     }
+    max_sessions_by_student = {s.id: s.max_sessions_per_week for s in parsed.students}
+    # TRANSITIONING (SPEC §6.3, added 2026-11-26): same reason as H7/H8 above -- a greedy
+    # schedule that mixed STANDARD/DOUBLE out of order for this student would be an invalid
+    # floor/hint for the real model's own TRANSITIONING ordering constraint.
+    transitioning_ids = frozenset(
+        s.id for s in parsed.students if s.lesson_type_mode == LessonTypeMode.TRANSITIONING
+    )
     day_lessons: dict[int, list[Lesson]] = defaultdict(list)
     scheduled_days: dict[str, set[int]] = defaultdict(set)
     sessions_by_day: dict[int, int] = defaultdict(int)
@@ -148,9 +160,15 @@ def greedy_solve(
         for student_id in student_ids:
             if len(scheduled_days[student_id]) != rank:
                 continue  # already at (or past) this rank from an earlier pass
+            if rank >= max_sessions_by_student.get(student_id, 1):
+                continue  # H8: already at this student's own weekly cap
             for candidate in by_student[student_id]:
                 if candidate.day in scheduled_days[student_id]:
                     continue
+                if student_id in transitioning_ids:
+                    wants_double = len(scheduled_days[student_id]) > 0
+                    if (candidate.lesson_type == LessonType.DOUBLE) != wants_double:
+                        continue  # not this student's day-ordered type yet
                 day = candidate.day
                 current_sessions = sessions_by_day[day]
                 if current_sessions >= settings.max_sessions_per_day_exception:

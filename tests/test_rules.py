@@ -225,6 +225,53 @@ def test_any_number_of_lessons_on_different_days_passes():
     assert "H3_DOUBLE_BOOKED" not in _codes(issues)
 
 
+# --- H8 max sessions per student per week (SPEC §6.1, added 2026-11-26) ----------------------
+
+
+def test_default_max_sessions_per_week_is_1():
+    student = Student(id="S1", name="t", row=2, windows=())
+    assert student.max_sessions_per_week == 1
+
+
+def test_exceeding_the_default_cap_of_1_fails():
+    student = _student("S1", [
+        Window(0, 480, 540, (HOME,)), Window(1, 480, 540, (HOME,)),
+    ])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S1", 1, 480, 540, LessonType.STANDARD, HOME, HOME),
+    )
+    issues = validate(Schedule(lessons), _parsed(student), _settings())
+    assert "H8_TOO_MANY_SESSIONS_FOR_STUDENT" in _codes(issues)
+
+
+def test_within_a_raised_cap_passes():
+    student = Student(
+        id="S1", name="t", row=2,
+        windows=(Window(0, 480, 540, (HOME,)), Window(1, 480, 540, (HOME,))),
+        max_sessions_per_week=2,
+    )
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S1", 1, 480, 540, LessonType.STANDARD, HOME, HOME),
+    )
+    issues = validate(Schedule(lessons), _parsed(student), _settings())
+    assert "H8_TOO_MANY_SESSIONS_FOR_STUDENT" not in _codes(issues)
+
+
+def test_a_driving_test_never_counts_toward_a_students_h8_cap():
+    """A test block is never a Lesson in schedule.lessons, so it can never trip H8 by itself --
+    a student with max 1 and a test can still get their one regular lesson."""
+    student = Student(
+        id="S1", name="t", row=2, windows=(Window(0, 480, 540, (HOME,)),),
+        max_sessions_per_week=1,
+    )
+    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    test = DrivingTest(day=3, test_start=14 * 60, student_ids=("S1",))
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings(), driving_tests=(test,))
+    assert "H8_TOO_MANY_SESSIONS_FOR_STUDENT" not in _codes(issues)
+
+
 # --- H7 daily session cap (SPEC §6.1, added 2026-11-25) --------------------------------------
 
 
@@ -939,8 +986,9 @@ def test_fixture_schedule_passes_validate():
 
     lessons = []
     used_days: set[int] = set()
+    used_students: set[str] = set()
     for student, option in candidates:
-        if option.day in used_days:
+        if option.day in used_days or student.id in used_students:
             continue
         pickup = Location(HOME, f"{student.id}:home")
         lessons.append(_lesson(
@@ -948,6 +996,7 @@ def test_fixture_schedule_passes_validate():
             LessonType.STANDARD, HOME, HOME, pickup=pickup, drop=pickup,
         ))
         used_days.add(option.day)
+        used_students.add(student.id)
         if len(lessons) == 2:
             break
 

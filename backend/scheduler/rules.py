@@ -6,11 +6,12 @@ tests all call it. No rule is implemented anywhere else.
 Checks, in the order `validate()` runs them: lesson shape (duration and drop place match the
 lesson's type), H1 (window fit), H2 (one car: overlap, chained consistency and leg length,
 unchained gap -- including the same-place handover floor, added 2026-11-25), H3 (per student),
-H7 (daily session cap, added 2026-11-25), H4 (locked lessons), H5 (verified location), H6
-(working hours), driving tests (SPEC §6.x: overlapping tests are an error; a test block outside
-working hours or a student's own window is only a warning -- the licensing office's schedule is
-fixed, not something the instructor controls). `travel_minutes` is required for H2's drive-time
-checks; a caller that doesn't supply it gets every other rule checked, with those skipped.
+H8 (max sessions per student per week, added 2026-11-26), H7 (daily session cap, added
+2026-11-25), H4 (locked lessons), H5 (verified location), H6 (working hours), driving tests
+(SPEC §6.x: overlapping tests are an error; a test block outside working hours or a student's
+own window is only a warning -- the licensing office's schedule is fixed, not something the
+instructor controls). `travel_minutes` is required for H2's drive-time checks; a caller that
+doesn't supply it gets every other rule checked, with those skipped.
 """
 
 import math
@@ -101,6 +102,26 @@ def _check_requests(schedule: Schedule) -> list[Issue]:
             issues.append(Issue(
                 Severity.ERROR, "H3_DOUBLE_BOOKED", student_id=student_id,
                 detail=f"{count} lessons on day {day}, at most 1 allowed",
+            ))
+    return issues
+
+
+def _check_max_sessions_per_week(schedule: Schedule, parsed: ParseResult) -> list[Issue]:
+    """H8 Max sessions per week (SPEC §6.1, added 2026-11-26): a per-student cap on regular
+    sessions this week (default 1, raised by the instructor on the Requests screen). A driving
+    test's own block, including its pre-test lesson, never counts -- it's never a `Lesson` in
+    `schedule.lessons` to begin with by the time validate() sees it."""
+    issues: list[Issue] = []
+    counts: dict[str, int] = defaultdict(int)
+    for lesson in schedule.lessons:
+        counts[lesson.student_id] += 1
+    for student_id, count in counts.items():
+        student = _student_by_id(parsed, student_id)
+        limit = student.max_sessions_per_week if student is not None else 1
+        if count > limit:
+            issues.append(Issue(
+                Severity.ERROR, "H8_TOO_MANY_SESSIONS_FOR_STUDENT", student_id=student_id,
+                detail=f"{count} lessons this week, max {limit}",
             ))
     return issues
 
@@ -466,6 +487,7 @@ def validate(
         issues.extend(_check_transfers(schedule, settings, travel_minutes))
         issues.extend(_check_chain_legs(schedule, settings, travel_minutes))
     issues.extend(_check_requests(schedule))
+    issues.extend(_check_max_sessions_per_week(schedule, parsed))
     issues.extend(_check_daily_session_cap(schedule, driving_tests, settings))
     issues.extend(_check_locked_lessons(schedule, locked_lessons))
     issues.extend(_check_verified_locations(schedule))

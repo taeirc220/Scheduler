@@ -3,10 +3,8 @@ import { useEffect } from 'react'
 import {
   addLesson,
   changeLessonType,
-  choose5050,
   deleteLesson,
   exportWorkbook,
-  get5050Status,
   getReview,
   getSolveStatus,
   getWorkingHours,
@@ -15,9 +13,6 @@ import {
   moveLesson,
   resolvePartial,
   swapLessons,
-  try5050,
-  type FiftyFiftyComparison,
-  type FiftyFiftyStatus,
   type ReviewData,
   type ReviewLesson,
   type SolveStatus,
@@ -34,20 +29,6 @@ import { ruleIssueLabel } from '../ruleIssueLabels'
 import { solveErrorMessage } from '../solveErrorLabels'
 import StudentName from '../StudentName'
 import TimeRange from '../TimeRange'
-
-/** SPEC §6.6: formats a DOUBLE ratio as a percentage, or "אין נתון" when there were no
- * DOUBLE-eligible lessons at all to compute a ratio over (ScheduleMetrics.double_ratio is
- * null in that case, not 0 -- 0% would wrongly imply "none were DOUBLE" rather than "nothing
- * to measure"). */
-function formatRatio(ratio: number | null): string {
-  return ratio === null ? 'אין נתון' : `${Math.round(ratio * 100)}%`
-}
-
-const HALF_TOLERANCE = 0.05
-
-function isCloseToHalf(ratio: number | null): boolean {
-  return ratio !== null && Math.abs(ratio - 0.5) <= HALF_TOLERANCE
-}
 
 interface ReviewScreenProps {
   studentNames: Record<string, string>
@@ -391,13 +372,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState('')
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
-  const [fiftyFiftyBusy, setFiftyFiftyBusy] = useState(false)
-  const [fiftyFiftyStatus, setFiftyFiftyStatus] = useState<FiftyFiftyStatus | null>(null)
-  const [fiftyFiftyError, setFiftyFiftyError] = useState('')
-  const [fiftyFiftyComparison, setFiftyFiftyComparison] = useState<FiftyFiftyComparison | null>(
-    null,
-  )
-  const anyActionRunning = resolving || fiftyFiftyBusy || exporting
+  const anyActionRunning = resolving || exporting
 
   useEffect(() => {
     getReview()
@@ -485,61 +460,6 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
     }
   }
 
-  async function handleTry5050() {
-    if (anyActionRunning) return // no double-click: a run is already in flight
-    setFiftyFiftyBusy(true)
-    setFiftyFiftyError('')
-    setFiftyFiftyComparison(null)
-    setFiftyFiftyStatus(null)
-    try {
-      const started = await try5050()
-      if (isError(started)) {
-        setFiftyFiftyError(started.error)
-        return
-      }
-      let status = started
-      setFiftyFiftyStatus(status)
-      while (status.status === 'running') {
-        await new Promise((resolve) => setTimeout(resolve, 500))
-        status = await get5050Status()
-        setFiftyFiftyStatus(status)
-      }
-      if (status.status === 'error') {
-        setFiftyFiftyError(status.error ? solveErrorMessage(status.error) : 'תקלה בהרצת חלוקת חצי חצי')
-      } else if (status.status === 'done' && status.comparison) {
-        setFiftyFiftyComparison(status.comparison)
-      }
-    } catch {
-      setFiftyFiftyError('תקלת תקשורת עם השרת')
-    } finally {
-      setFiftyFiftyBusy(false)
-      setFiftyFiftyStatus(null)
-    }
-  }
-
-  async function handleChoose5050() {
-    if (anyActionRunning) return
-    setFiftyFiftyBusy(true)
-    setFiftyFiftyError('')
-    try {
-      const result = await choose5050()
-      if (isError(result)) {
-        setFiftyFiftyError(result.error)
-        return
-      }
-      setReview(result)
-      setFiftyFiftyComparison(null)
-    } catch {
-      setFiftyFiftyError('תקלת תקשורת עם השרת')
-    } finally {
-      setFiftyFiftyBusy(false)
-    }
-  }
-
-  function handleKeepCurrent() {
-    setFiftyFiftyComparison(null)
-  }
-
   if (loadError) {
     return <p role="alert">לא ניתן לטעון את השיבוץ: {loadError}</p>
   }
@@ -597,22 +517,6 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
         </div>
       )}
 
-      {fiftyFiftyBusy && (
-        <div className="banner banner-info" role="status">
-          <ClockIcon />
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1 }}>
-            <strong>מריץ חלוקת חצי חצי… זה יכול לקחת כמה דקות.</strong>
-            <ProgressBar
-              elapsedSeconds={fiftyFiftyStatus?.elapsed_seconds ?? null}
-              ceilingSeconds={fiftyFiftyStatus?.ceiling_seconds ?? 1}
-            />
-            {fiftyFiftyStatus?.elapsed_seconds != null && (
-              <span style={{ fontSize: 13 }}>{fiftyFiftyStatus.elapsed_seconds.toFixed(0)} שניות</span>
-            )}
-          </div>
-        </div>
-      )}
-
       {resolveNotice && (
         <p role="status" className="banner banner-success">
           <CheckIcon />
@@ -622,7 +526,6 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
 
       {actionError && <p role="alert" className="banner banner-danger">{actionError}</p>}
       {exportError && <p role="alert" className="banner banner-danger">לא ניתן לייצא: {exportError}</p>}
-      {fiftyFiftyError && <p role="alert" className="banner banner-danger">{fiftyFiftyError}</p>}
 
       {review.auto_unlocked_students.length > 0 && (
         <p role="alert" className="banner banner-warning">
@@ -676,75 +579,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
         <button type="button" className="btn btn-secondary" disabled={anyActionRunning} onClick={() => void handleResolve()}>
           {resolving ? 'משבץ מחדש…' : 'שבץ מחדש (שומר על שיעורים נעולים)'}
         </button>
-        <button type="button" className="btn btn-secondary" disabled={anyActionRunning} onClick={() => void handleTry5050()}>
-          {fiftyFiftyBusy ? 'מריץ…' : 'נסה חלוקה של חצי חצי'}
-        </button>
       </div>
-
-      {fiftyFiftyComparison && (
-        <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <h3 style={{ fontSize: 16, fontWeight: 700 }}>השוואה: שיבוץ נוכחי לעומת חצי חצי</h3>
-          <table className="app-table">
-            <thead>
-              <tr><th></th><th>נוכחי</th><th>חצי חצי</th></tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>תלמידים משובצים</td>
-                <td>{fiftyFiftyComparison.current?.scheduled_count ?? '--'}</td>
-                <td>{fiftyFiftyComparison.fifty_fifty.scheduled_count}</td>
-              </tr>
-              <tr>
-                <td>שיעורים בסך הכל</td>
-                <td>{fiftyFiftyComparison.current?.total_lessons ?? '--'}</td>
-                <td>{fiftyFiftyComparison.fifty_fifty.total_lessons}</td>
-              </tr>
-              <tr>
-                <td>דקות הוראה בסך הכל</td>
-                <td>{fiftyFiftyComparison.current?.total_teaching_minutes ?? '--'}</td>
-                <td>{fiftyFiftyComparison.fifty_fifty.total_teaching_minutes}</td>
-              </tr>
-              <tr>
-                <td>יחס שיעורים כפולים</td>
-                <td>{formatRatio(fiftyFiftyComparison.current?.double_ratio ?? null)}</td>
-                <td>{formatRatio(fiftyFiftyComparison.fifty_fifty.double_ratio)}</td>
-              </tr>
-              <tr>
-                <td>תלמידים ללא שיעור</td>
-                <td>
-                  {(fiftyFiftyComparison.current?.zero_lesson_student_ids ?? [])
-                    .map((id) => studentLabel(id, studentNames[id]))
-                    .join(', ') || 'אין'}
-                </td>
-                <td>
-                  {fiftyFiftyComparison.fifty_fifty.zero_lesson_student_ids
-                    .map((id) => studentLabel(id, studentNames[id]))
-                    .join(', ') || 'אין'}
-                </td>
-              </tr>
-            </tbody>
-          </table>
-          {!isCloseToHalf(fiftyFiftyComparison.fifty_fifty.double_ratio) && (
-            <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-muted)' }}>
-              לא הושגה חלוקה מדויקת של חצי חצי -- זהו היחס הקרוב ביותר שהתאפשר.
-            </p>
-          )}
-          {fiftyFiftyComparison.fifty_fifty.repaired && (
-            <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-muted)' }}>
-              תלמיד/ה שהועבר/ה לשיעור כפול ונשאר/ה בלי שיעור הוחזר/ה אוטומטית לשיעור רגיל וההרצה
-              חזרה פעם אחת.
-            </p>
-          )}
-          <div style={{ display: 'flex', gap: 10 }}>
-            <button type="button" className="btn btn-primary btn-sm" disabled={fiftyFiftyBusy} onClick={() => void handleChoose5050()}>
-              בחר בחלוקת חצי חצי
-            </button>
-            <button type="button" className="btn btn-text btn-sm" disabled={fiftyFiftyBusy} onClick={handleKeepCurrent}>
-              השאר את השיבוץ הנוכחי
-            </button>
-          </div>
-        </section>
-      )}
 
       <section className="card">
         <h3 style={{ fontSize: 16, fontWeight: 700, margin: '0 0 10px' }}>סך הכל השבוע</h3>
@@ -820,7 +655,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
               className="app-table"
               style={{
                 marginTop: 8,
-                opacity: resolving || fiftyFiftyBusy ? 0.5 : 1,
+                opacity: resolving ? 0.5 : 1,
                 transition: 'opacity 0.2s ease',
               }}
             >
@@ -845,7 +680,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
                       studentNames={studentNames}
                       studentsById={studentsById}
                       selected={selectedIndex === entry.index}
-                      disabled={resolving || fiftyFiftyBusy}
+                      disabled={resolving}
                       onSelect={() => setSelectedIndex((current) => (
                         current === entry.index ? null : entry.index
                       ))}
@@ -880,7 +715,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
                 <AddLessonForm
                   studentId={item.student_id}
                   studentNames={studentNames}
-                  disabled={resolving || fiftyFiftyBusy}
+                  disabled={resolving}
                   onChanged={setReview}
                   onError={setActionError}
                 />

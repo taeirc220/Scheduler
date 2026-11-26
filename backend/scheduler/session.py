@@ -10,7 +10,6 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from scheduler.fairness_state import FairnessState, load_fairness_state
-from scheduler.fifty_fifty import FiftyFiftyResult
 from scheduler.lesson_type_prefs import load_lesson_type_modes
 from scheduler.models import (
     DrivingTest,
@@ -98,8 +97,14 @@ class Session:
     # weeks-long student trait -- starts empty each week and is cleared by reset(), never
     # persisted to disk.
     must_schedule_students: set[str] = field(default_factory=set)  # student_id
-    # Per-student lesson-type override (SPEC §5.1/§6.3). A student with no entry here is AUTO
-    # (the solver decides freely). Set on the Requests screen; remembered across weeks by
+    # Max sessions per week (SPEC §6.1/H8, added 2026-11-26): a per-student cap on the Requests
+    # screen, session-only like must_schedule_students above -- starts empty each week (a
+    # missing entry means the default of 1, applied by main.py's _effective_parsed()), never
+    # persisted to disk.
+    max_sessions_per_week: dict[str, int] = field(default_factory=dict)  # student_id -> int
+    # Per-student lesson-type stage (SPEC §5.1/§6.3, redefined 2026-11-26 -- no "automatic"
+    # stage any more). A student with no entry here defaults to STANDARD_ONLY and is shown
+    # unconfirmed on the Requests screen. Set on the Requests screen; remembered across weeks by
     # student ID only (2026-11-11 -- matches how the instructor actually works: a student stays
     # STANDARD_ONLY for weeks, then moves to DOUBLE_ONLY around their 15th lesson), loaded from
     # LESSON_TYPE_MODES_FILE at startup like `places`, and saved back on every change
@@ -140,19 +145,10 @@ class Session:
     # solving/review/export by main.py's _effective_parsed(). This run's own input, like
     # driving_tests above: starts empty every week, cleared by reset().
     walk_in_test_students: dict[str, Student] = field(default_factory=dict)
-    # 50/50 mode (SPEC §6.6, added 2026-11-13): an optional comparison run alongside the main
-    # solve job above, never replacing it until the instructor explicitly picks it
-    # (main.py's choose_5050). Its own status/result/error, mirroring the main solve job's.
-    solve_5050_status: str = "idle"  # idle | running | done | error
-    solve_5050_outcome: FiftyFiftyResult | None = None
-    solve_5050_error: str | None = None
-    solve_5050_thread: threading.Thread | None = None
-    solve_5050_started_at: float | None = None
     # Visual design pass, 2026-11-13: True once a change that could affect the schedule
     # (requests, driving tests, working hours, an address fix) happens *after* the current
     # solve_result exists -- so Review never keeps showing a schedule that no longer reflects
-    # the inputs without saying so. Cleared when a fresh solve starts, or when a 50/50 result
-    # is adopted (main.py's choose_5050) -- never on its own.
+    # the inputs without saying so. Cleared when a fresh solve starts -- never on its own.
     schedule_outdated: bool = False
     # SPEC §2 step 5 / §10: this run's week-start date (must be a Sunday), used by the export's
     # per-lesson dates and run-details sheet. Starts empty each week like blocked_ranges (not a
@@ -201,6 +197,7 @@ class Session:
         self.validation_acknowledged = False
         self.disabled_windows = set()
         self.must_schedule_students = set()
+        self.max_sessions_per_week = {}
         self.blocked_ranges = {}
         self.working_hours_confirmed = False
         self.driving_tests = []
@@ -214,11 +211,6 @@ class Session:
         self.solve_wall_seconds = None
         self.solve_thread = None
         self.auto_unlocked_students = ()
-        self.solve_5050_status = "idle"
-        self.solve_5050_outcome = None
-        self.solve_5050_error = None
-        self.solve_5050_thread = None
-        self.solve_5050_started_at = None
         self.schedule_outdated = False
         self.week_routing = None
         self.home_resolutions = {}

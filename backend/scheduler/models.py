@@ -30,16 +30,20 @@ class LessonType(StrEnum):
 
 
 class LessonTypeMode(StrEnum):
-    """SPEC §5.1/§6.3 (added 2026-11-10): an optional per-student override of which lesson
-    type the solver may give them -- set on the Requests screen, remembered across weeks by
-    student ID (2026-11-11). `AUTO` (default) is today's behaviour: the solver picks freely.
-    `STANDARD_ONLY` means stage 2 never upgrades that student. `DOUBLE_ONLY` means stage 1
-    builds that student's candidates as 80-minute DOUBLE directly (instead of STANDARD), so
-    stage 2 has nothing further to upgrade; if no DOUBLE candidate fits, the student is
-    unscheduled, never silently downgraded to STANDARD."""
+    """SPEC §5.1/§6.3: a required per-student lesson-type stage -- set on the Requests screen,
+    remembered across weeks by student ID (2026-11-11). Three fixed stages, no "automatic" any
+    more (removed 2026-11-26: with every type fixed, there is nothing left to decide at solve
+    time). `STANDARD_ONLY` (the default for a student with no saved stage, SPEC §6.3) means
+    every lesson is STANDARD. `DOUBLE_ONLY` means stage 1 builds that student's candidates as
+    80-minute DOUBLE directly; if no DOUBLE candidate fits, the student is unscheduled, never
+    silently downgraded to STANDARD. `TRANSITIONING` ("מעבר לכפול"): that student's
+    chronologically *first* lesson this week is STANDARD and every later one is DOUBLE (a
+    single lesson is always STANDARD) -- modelled directly in stage 1 (both candidate types,
+    DOUBLE allowed only on a day after that student's own STANDARD day), not decided by stage
+    2's (now-removed) automatic-upgrade logic."""
 
-    AUTO = "AUTO"
     STANDARD_ONLY = "STANDARD_ONLY"
+    TRANSITIONING = "TRANSITIONING"
     DOUBLE_ONLY = "DOUBLE_ONLY"
 
 
@@ -113,7 +117,10 @@ class Student:
     phone: str | None = None
     home_address: str | None = None
     school_text: str | None = None
-    lesson_type_mode: LessonTypeMode = LessonTypeMode.AUTO
+    # Default STANDARD_ONLY (SPEC §6.3, redefined 2026-11-26 -- no "automatic" stage any more):
+    # a student with no saved stage defaults here and is highlighted on the Requests screen so
+    # the instructor confirms them.
+    lesson_type_mode: LessonTypeMode = LessonTypeMode.STANDARD_ONLY
     # "חובה לשבץ" (SPEC §6.2, added 2026-11-18): session-only, never remembered across weeks
     # (unlike lesson_type_mode) -- applied fresh from session.must_schedule_students on every
     # solve via _effective_parsed(). Modelled as the solver's own highest-priority objective
@@ -129,6 +136,13 @@ class Student:
     # the Requests screen or in the uploaded-roster's own student list -- only merged in for
     # solving/review/export via main.py's _effective_parsed().
     walk_in_test: bool = False
+    # Max regular sessions per week (SPEC §6.1/H8, added 2026-11-26): a per-student cap on the
+    # Requests screen, session-only like must_schedule (never remembered across weeks). Default
+    # 1 -- most students take one lesson a week; the instructor raises it by hand for anyone who
+    # needs more. A driving test's own block (including its pre-test lesson) never counts toward
+    # this -- it isn't a regular lesson in schedule.lessons at all by the time validate() or the
+    # solver's own per-student count ever sees it.
+    max_sessions_per_week: int = 1
 
     @property
     def options(self) -> tuple[Option, ...]:

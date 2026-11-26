@@ -24,8 +24,14 @@ def _settings(**overrides):
     return Settings(**base)
 
 
-def _student(student_id, windows):
-    return Student(id=student_id, name="t", row=2, windows=tuple(windows))
+def _student(student_id, windows, max_sessions_per_week=100):
+    # Practically-unlimited cap by default (unlike the real Student model's own default of 1,
+    # SPEC §6.1/H8), matching test_solver.py's own _student helper, so tests written before H8
+    # existed keep exercising what they always meant to.
+    return Student(
+        id=student_id, name="t", row=2, windows=tuple(windows),
+        max_sessions_per_week=max_sessions_per_week,
+    )
 
 
 def _parsed(*students):

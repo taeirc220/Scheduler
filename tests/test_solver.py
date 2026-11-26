@@ -61,10 +61,18 @@ def _settings(**overrides):
     return Settings(**base)
 
 
-def _student(student_id, windows, lesson_type_mode=LessonTypeMode.AUTO, must_schedule=False):
+def _student(
+    student_id, windows, lesson_type_mode=LessonTypeMode.STANDARD_ONLY, must_schedule=False,
+    max_sessions_per_week=100,
+):
+    # Defaults to a practically-unlimited cap (unlike the real Student model's own default of
+    # 1, SPEC §6.1/H8) so every test written before H8 existed keeps exercising what it always
+    # meant to -- "how many lessons can this student get across their available days" -- without
+    # being incidentally capped. Tests about H8 itself pass max_sessions_per_week explicitly.
     return Student(
         id=student_id, name="t", row=2, windows=tuple(windows),
         lesson_type_mode=lesson_type_mode, must_schedule=must_schedule,
+        max_sessions_per_week=max_sessions_per_week,
     )
 
 
@@ -112,7 +120,9 @@ def test_standard_candidate_from_home_option():
 
 
 def test_double_candidate_from_home_drops_at_mall():
-    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    student = _student(
+        "S1", [Window(0, 480, 600, (HOME,))], lesson_type_mode=LessonTypeMode.DOUBLE_ONLY,
+    )
     locations = _locations({
         ("S1", HOME): _verified(HOME, ":S1"),
         ("S1", MALL): _verified(MALL),
@@ -127,7 +137,9 @@ def test_double_candidate_from_home_drops_at_mall():
 
 
 def test_double_candidate_from_mall_drops_at_home():
-    student = _student("S1", [Window(0, 480, 600, (MALL,))])
+    student = _student(
+        "S1", [Window(0, 480, 600, (MALL,))], lesson_type_mode=LessonTypeMode.DOUBLE_ONLY,
+    )
     locations = _locations({
         ("S1", HOME): _verified(HOME, ":S1"),
         ("S1", MALL): _verified(MALL),
@@ -156,7 +168,9 @@ def test_standard_candidate_from_school_option_drops_at_home():
 
 def test_double_candidate_from_school_option_drops_at_mall():
     # The instructor's correction: DOUBLE from school drops at the mall.
-    student = _student("S1", [Window(0, 480, 600, (SCHOOL,))])
+    student = _student(
+        "S1", [Window(0, 480, 600, (SCHOOL,))], lesson_type_mode=LessonTypeMode.DOUBLE_ONLY,
+    )
     locations = _locations({
         ("S1", SCHOOL): _verified(SCHOOL), ("S1", MALL): _verified(MALL),
     })
@@ -171,10 +185,12 @@ def test_double_candidate_from_school_option_drops_at_mall():
 # --- A1/A2 legality -----------------------------------------------------------------------------
 
 
-def test_default_lesson_types_includes_both():
-    # SPEC §6.3: the instructor no longer requests a type -- build_candidates considers both
-    # by default, for every student.
-    student = _student("S1", [Window(0, 480, 700, (HOME,))])
+def test_default_lesson_types_includes_both_for_a_transitioning_student():
+    # SPEC §6.3 (redefined 2026-11-26): every student's own stage decides, overriding whatever
+    # a caller asked for -- TRANSITIONING is the one stage that still builds both types.
+    student = _student(
+        "S1", [Window(0, 480, 700, (HOME,))], lesson_type_mode=LessonTypeMode.TRANSITIONING,
+    )
     locations = _locations({
         ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL),
     })
@@ -229,7 +245,9 @@ def test_unverified_pickup_produces_no_candidate():
 
 
 def test_unverified_drop_produces_no_candidate():
-    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    student = _student(
+        "S1", [Window(0, 480, 600, (HOME,))], lesson_type_mode=LessonTypeMode.DOUBLE_ONLY,
+    )
     locations = _locations({
         ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _unverified(MALL),
     })
@@ -310,6 +328,43 @@ def test_h3_allows_one_lesson_per_distinct_day():
     locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
     result = solve(_parsed(student), _settings(), _fixed_travel(0), locations)
     assert len(result.schedule.lessons) == 3
+
+
+# --- H8 max sessions per student per week (SPEC §6.1, added 2026-11-26) ----------------------
+
+
+def test_h8_default_cap_of_1_limits_a_student_with_several_available_days():
+    student = _student("S1", [
+        Window(0, 480, 540, (HOME,)), Window(1, 480, 540, (HOME,)), Window(2, 480, 540, (HOME,)),
+    ], max_sessions_per_week=1)
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    result = solve(_parsed(student), _settings(), _fixed_travel(0), locations)
+    assert len(result.schedule.lessons) == 1
+
+
+def test_h8_raised_cap_allows_more_lessons_up_to_the_cap():
+    student = _student("S1", [
+        Window(0, 480, 540, (HOME,)), Window(1, 480, 540, (HOME,)), Window(2, 480, 540, (HOME,)),
+    ], max_sessions_per_week=2)
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    result = solve(_parsed(student), _settings(), _fixed_travel(0), locations)
+    assert len(result.schedule.lessons) == 2
+
+
+def test_h8_a_driving_test_never_counts_toward_the_cap():
+    """SPEC §6.1 (added 2026-11-26): a test block, including its pre-test lesson, is never a
+    session for H8 -- a student with max 1 and a test this week can still get one regular
+    lesson, on a day before the test."""
+    settings = _settings()
+    student = _student("S1", [Window(0, 480, 540, (MALL,))], max_sessions_per_week=1)
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+    mall = _verified(MALL)
+    locations = _locations({("S1", MALL): mall})
+    result = solve(
+        _parsed(student), settings, _fixed_travel(0), locations, driving_tests=(test,),
+    )
+    assert len(result.schedule.lessons) == 1
+    assert result.schedule.lessons[0].day == 0
 
 
 # --- H7 daily session cap (SPEC §6.1, added 2026-11-25) --------------------------------------

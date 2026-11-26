@@ -179,11 +179,14 @@ def test_a_new_upload_clears_window_toggles():
 # --- Per-student lesson type (SPEC §5.1/§6.3, added 2026-11-10) -----------------------------
 
 
-def test_requests_default_to_auto_lesson_type():
+def test_requests_default_to_standard_only_lesson_type():
+    # SPEC §6.3 (redefined 2026-11-26): no "automatic" stage any more -- a student with no
+    # saved stage defaults to STANDARD_ONLY and is shown unconfirmed.
     session.lesson_type_modes = {}
     _upload_fixture()
     body = client.get("/api/requests").json()
-    assert all(s["lesson_type_mode"] == "AUTO" for s in body["students"])
+    assert all(s["lesson_type_mode"] == "STANDARD_ONLY" for s in body["students"])
+    assert all(s["lesson_type_confirmed"] is False for s in body["students"])
 
 
 def test_set_lesson_type_mode_round_trips(monkeypatch, tmp_path):
@@ -191,12 +194,30 @@ def test_set_lesson_type_mode_round_trips(monkeypatch, tmp_path):
     _upload_fixture()
     response = client.post("/api/requests/S001/lesson-type", json={"mode": "DOUBLE_ONLY"})
     assert response.json()["lesson_type_mode"] == "DOUBLE_ONLY"
+    assert response.json()["lesson_type_confirmed"] is True
     assert (
         client.get("/api/requests").json()["students"][0]["lesson_type_mode"] == "DOUBLE_ONLY"
     )
 
-    back_to_auto = client.post("/api/requests/S001/lesson-type", json={"mode": "AUTO"})
-    assert back_to_auto.json()["lesson_type_mode"] == "AUTO"
+    back_to_standard = client.post(
+        "/api/requests/S001/lesson-type", json={"mode": "STANDARD_ONLY"},
+    )
+    assert back_to_standard.json()["lesson_type_mode"] == "STANDARD_ONLY"
+    assert back_to_standard.json()["lesson_type_confirmed"] is True
+
+
+def test_set_lesson_type_mode_rejects_the_retired_auto_mode(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
+    _upload_fixture()
+    response = client.post("/api/requests/S001/lesson-type", json={"mode": "AUTO"})
+    assert response.status_code == 422
+
+
+def test_set_lesson_type_mode_accepts_transitioning(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
+    _upload_fixture()
+    response = client.post("/api/requests/S001/lesson-type", json={"mode": "TRANSITIONING"})
+    assert response.json()["lesson_type_mode"] == "TRANSITIONING"
 
 
 def test_set_lesson_type_mode_unknown_student_is_404(monkeypatch, tmp_path):
@@ -239,12 +260,15 @@ def test_set_lesson_type_mode_persists_to_disk_across_a_fresh_load(monkeypatch, 
     assert load_lesson_type_modes(path) == {"S001": LessonTypeMode.DOUBLE_ONLY}
 
 
-def test_a_student_never_seen_before_defaults_to_auto(monkeypatch, tmp_path):
+def test_a_student_never_seen_before_defaults_to_standard_only(monkeypatch, tmp_path):
     monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
     session.lesson_type_modes = {"SOME_OTHER_STUDENT": LessonTypeMode.DOUBLE_ONLY}
     _upload_fixture()
     body = client.get("/api/requests").json()
-    assert all(s["lesson_type_mode"] == "AUTO" for s in body["students"])
+    assert all(s["lesson_type_mode"] == "STANDARD_ONLY" for s in body["students"])
+    assert all(s["lesson_type_confirmed"] is False for s in body["students"])
+
+
 
 
 def test_requests_default_to_not_must_schedule():
@@ -279,6 +303,44 @@ def test_a_new_upload_clears_must_schedule():
 
     body = client.get("/api/requests").json()
     assert all(s["must_schedule"] is False for s in body["students"])
+
+
+def test_requests_default_max_sessions_per_week_to_1():
+    _upload_fixture()
+    body = client.get("/api/requests").json()
+    assert all(s["max_sessions_per_week"] == 1 for s in body["students"])
+
+
+def test_set_max_sessions_per_week_round_trips():
+    _upload_fixture()
+    response = client.post(
+        "/api/requests/S001/max-sessions", json={"max_sessions_per_week": 3},
+    )
+    assert response.json()["max_sessions_per_week"] == 3
+    assert client.get("/api/requests").json()["students"][0]["max_sessions_per_week"] == 3
+
+
+def test_set_max_sessions_per_week_unknown_student_is_404():
+    _upload_fixture()
+    response = client.post("/api/requests/NOPE/max-sessions", json={"max_sessions_per_week": 2})
+    assert response.status_code == 404
+
+
+def test_set_max_sessions_per_week_rejects_zero_or_negative():
+    _upload_fixture()
+    response = client.post("/api/requests/S001/max-sessions", json={"max_sessions_per_week": 0})
+    assert response.status_code == 422
+
+
+def test_a_new_upload_clears_max_sessions_per_week():
+    # Session-only (SPEC §6.1/H8), like must_schedule -- never carried over to the next week.
+    _upload_fixture()
+    client.post("/api/requests/S001/max-sessions", json={"max_sessions_per_week": 3})
+
+    _upload_fixture()  # fresh "next week" upload
+
+    body = client.get("/api/requests").json()
+    assert all(s["max_sessions_per_week"] == 1 for s in body["students"])
 
 
 def test_working_hours_start_with_sun_thu_defaults_no_blocks_and_unconfirmed():
@@ -1290,6 +1352,53 @@ def test_moving_a_lesson_past_the_h7_daily_session_cap_is_blocked():
     assert len(client.get("/api/review").json()["lessons"]) == 9
 
 
+def test_an_edit_that_would_exceed_a_students_h8_cap_is_blocked():
+    """SPEC §6.1 H8 (added 2026-11-26): a manual edit is rejected with a plain Hebrew-labelled
+    code if it would leave a student over their own max_sessions_per_week (default 1)."""
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(
+                id="S1", name="n1", row=2,
+                windows=(Window(day=0, start=0, end=24 * 60, places=(Place.HOME,)),
+                         Window(day=1, start=0, end=24 * 60, places=(Place.HOME,))),
+                home_address="address 1",
+            ),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60), 1: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+    session.solve_result = SolveResult(
+        schedule=Schedule((
+            Lesson(
+                student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+                pickup=Location(Place.HOME, key="home:S1"),
+                drop=Location(Place.HOME, key="home:S1"),
+            ),
+            Lesson(
+                student_id="S1", day=1, start=480, end=540, lesson_type=LessonType.STANDARD,
+                pickup=Location(Place.HOME, key="home:S1"),
+                drop=Location(Place.HOME, key="home:S1"),
+            ),
+        )),
+        status="FEASIBLE", objective_gap=0.0, unscheduled=(), tiers_completed=1,
+        deterministic_time_used=0.1,
+    )
+
+    # Any edit re-validates the whole schedule -- S1 already has 2 lessons, over the default
+    # cap of 1, so even an unrelated lock is rejected.
+    response = client.post("/api/review/lessons/0/lock", json={"locked": True})
+
+    assert response.status_code == 422
+    assert any(
+        issue["code"] == "H8_TOO_MANY_SESSIONS_FOR_STUDENT" for issue in response.json()["detail"]
+    )
+
+
 def test_delete_removes_the_lesson_and_does_not_add_it_to_unscheduled(monkeypatch):
     _solve_two_students(monkeypatch)
     before = client.get("/api/review").json()
@@ -1394,11 +1503,12 @@ def test_resolve_reuses_week_routing_with_no_further_geocode_calls(monkeypatch):
 
 def _solve_one_student_two_windows(monkeypatch):
     """S1 offers day 0 and day 1 -- SPEC §6.3: the solver gives up to one lesson per distinct
-    available day automatically, so solve() uses both."""
+    available day, up to max_sessions_per_week (H8, here raised to 2 so solve() uses both)."""
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
     session.reset()
     session.places = {}
+    session.max_sessions_per_week = {"S1": 2}
     session.parsed = ParseResult(
         students=[
             Student(id="S1", name="A", row=2,
@@ -1548,18 +1658,19 @@ def _solve_one_student_with_mall_known(monkeypatch):
 def test_change_type_recomputes_duration_and_drop_place(monkeypatch):
     _solve_one_student_with_mall_known(monkeypatch)
     before = client.get("/api/review").json()["lessons"][0]
-    # SPEC §6.3: with the mall known and no contention, stage 2 already upgraded this lone
-    # lesson to DOUBLE on its own (strictly more value, nothing to lose) -- change type is
-    # exercised going the other way, back to STANDARD.
-    assert (before["lesson_type"], before["drop"]) == ("DOUBLE", "MALL")
+    # SPEC §6.3 (redefined 2026-11-26): no automatic upgrade any more -- this student's default
+    # stage (STANDARD_ONLY, unconfirmed) is solved as STANDARD. The manual per-lesson type-change
+    # edit (a Review-screen override, independent of the student's own stage) is exercised going
+    # the other way, to DOUBLE, with the mall now known.
+    assert (before["lesson_type"], before["drop"]) == ("STANDARD", "HOME")
 
-    response = client.post("/api/review/lessons/0/type", json={"lesson_type": "STANDARD"})
+    response = client.post("/api/review/lessons/0/type", json={"lesson_type": "DOUBLE"})
 
     assert response.status_code == 200
     after = response.json()["lessons"][0]
-    assert after["lesson_type"] == "STANDARD"
-    assert after["drop"] == "HOME"  # A1/A2: STANDARD picked up at home drops at home
-    assert after["end"] - after["start"] == 60  # standard_minutes, not double_minutes
+    assert after["lesson_type"] == "DOUBLE"
+    assert after["drop"] == "MALL"  # A1/A2: DOUBLE picked up at home drops at the mall
+    assert after["end"] - after["start"] == 80  # double_minutes, not standard_minutes
 
 
 def test_change_type_to_double_without_the_mall_known_is_422(monkeypatch):
@@ -2570,88 +2681,6 @@ def test_solve_excludes_the_test_student_and_review_shows_the_test(monkeypatch):
     assert review["driving_tests"][0]["block_start"] == 13 * 60 + 10
 
 
-# --- 50/50 mode (SPEC §6.6, added 2026-11-13) ------------------------------------------------
-
-
-def _wait_for_5050(timeout=30):
-    deadline = time.monotonic() + timeout
-    status = client.get("/api/review/5050-status").json()
-    while status["status"] == "running" and time.monotonic() < deadline:
-        time.sleep(0.05)
-        status = client.get("/api/review/5050-status").json()
-    return status
-
-
-def test_try_5050_without_upload_reports_no_upload():
-    session.reset()
-    assert client.post("/api/review/try-5050").json() == {"error": "NO_UPLOAD"}
-
-
-def test_try_5050_without_a_solve_result_reports_no_solve_result():
-    _set_minimal_ready_session()
-    session.solve_result = None
-    assert client.post("/api/review/try-5050").json() == {"error": "NO_SOLVE_RESULT"}
-
-
-def test_5050_status_is_idle_by_default():
-    _set_minimal_ready_session()
-    assert client.get("/api/review/5050-status").json()["status"] == "idle"
-
-
-def test_try_5050_runs_and_returns_a_comparison(monkeypatch):
-    _solve_two_students(monkeypatch)
-
-    response = client.post("/api/review/try-5050")
-    assert response.json()["status"] in ("running", "done")
-    status = _wait_for_5050()
-
-    assert status["status"] == "done"
-    comparison = status["comparison"]
-    assert comparison["current"]["scheduled_count"] >= 0
-    assert "repaired" in comparison["fifty_fifty"]
-    assert "zero_lesson_student_ids" in comparison["fifty_fifty"]
-
-
-def test_try_5050_rejects_a_concurrent_run(monkeypatch):
-    _solve_two_students(monkeypatch)
-    session.solve_5050_status = "running"
-    response = client.post("/api/review/try-5050")
-    assert response.json()["error"] == "SOLVE_5050_ALREADY_RUNNING"
-
-
-def test_choose_5050_without_a_result_is_400():
-    _set_minimal_ready_session()
-    response = client.post("/api/review/choose-5050")
-    assert response.status_code == 400
-    assert response.json()["detail"] == "NO_5050_RESULT"
-
-
-def test_choose_5050_adopts_the_5050_schedule_and_clears_the_attempt(monkeypatch):
-    _solve_two_students(monkeypatch)
-    client.post("/api/review/try-5050")
-    _wait_for_5050()
-    original_lessons = client.get("/api/review").json()["lessons"]
-
-    response = client.post("/api/review/choose-5050")
-
-    assert response.status_code == 200
-    assert session.solve_5050_outcome is None
-    assert session.solve_5050_status == "idle"
-    # The adopted schedule is session.solve_result now -- review() reflects it directly.
-    assert client.get("/api/review").json()["lessons"] == response.json()["lessons"]
-    assert original_lessons is not None  # sanity: there was something to compare against
-
-
-def test_a_new_upload_resets_5050_state(monkeypatch):
-    _solve_two_students(monkeypatch)
-    client.post("/api/review/try-5050")
-    _wait_for_5050()
-
-    _upload_fixture()
-
-    assert client.get("/api/review/5050-status").json()["status"] == "idle"
-
-
 # --- Schedule outdated (visual design pass, 2026-11-13) --------------------------------------
 
 
@@ -2680,8 +2709,8 @@ def test_changing_lesson_type_mode_after_a_solve_marks_the_schedule_outdated(
     _solve_two_students(monkeypatch)
     client.post("/api/requests/S1/lesson-type", json={"mode": "DOUBLE_ONLY"})
     assert client.get("/api/review").json()["outdated"] is True
-    # Reset to AUTO so this doesn't leak into a later test via the shared in-memory dict.
-    client.post("/api/requests/S1/lesson-type", json={"mode": "AUTO"})
+    # Reset to the default so this doesn't leak into a later test via the shared in-memory dict.
+    client.post("/api/requests/S1/lesson-type", json={"mode": "STANDARD_ONLY"})
 
 
 def test_changing_day_hours_after_a_solve_marks_the_schedule_outdated(monkeypatch):
@@ -2744,12 +2773,3 @@ def test_starting_a_fresh_solve_clears_outdated(monkeypatch):
     assert client.get("/api/review").json()["outdated"] is False
 
 
-def test_choosing_5050_clears_outdated(monkeypatch):
-    _solve_two_students(monkeypatch)
-    client.post("/api/review/try-5050")
-    _wait_for_5050()
-    session.schedule_outdated = True  # simulate a change made while the 5050 attempt was running
-
-    client.post("/api/review/choose-5050")
-
-    assert client.get("/api/review").json()["outdated"] is False

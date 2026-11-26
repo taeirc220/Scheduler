@@ -175,14 +175,20 @@ def _lesson_types_for_student(
 ) -> tuple[LessonType, ...]:
     """SPEC §5.1/§6.3's per-student `lesson_type_mode` overrides whatever a caller asked for,
     not just narrows it: `DOUBLE_ONLY` means stage 1's own `(STANDARD,)` request becomes
-    `(DOUBLE,)` for this student (80-minute candidates built directly, not upgraded later), and
-    `STANDARD_ONLY` means a caller asking for both types never gets DOUBLE for this student at
-    all -- so stage 2 never even sees a DOUBLE drop-off location to consider upgrading into."""
+    `(DOUBLE,)` for this student (80-minute candidates built directly, never upgraded -- stage 2
+    no longer has any upgrade logic at all, 2026-11-26), `STANDARD_ONLY` means a caller asking
+    for both types never gets DOUBLE for this student at all, and `TRANSITIONING` means both
+    types are built (the day-ordering restriction is a stage-1 model constraint, not a
+    candidate-generation one)."""
     if student.lesson_type_mode == LessonTypeMode.STANDARD_ONLY:
         return (LessonType.STANDARD,)
     if student.lesson_type_mode == LessonTypeMode.DOUBLE_ONLY:
         return (LessonType.DOUBLE,)
-    return requested
+    # TRANSITIONING ("מעבר לכפול", SPEC §6.3, added 2026-11-26): both types are built as real
+    # candidates -- `_build_stage1_model`'s own TRANSITIONING block is what actually restricts
+    # DOUBLE to a day after this student's own STANDARD day (their chronologically first
+    # scheduled day), not this function.
+    return (LessonType.STANDARD, LessonType.DOUBLE)
 
 
 def build_candidates(
@@ -556,6 +562,8 @@ def _build_stage1_model(
     cost_floor_value: int | None = None,
     must_schedule_student_ids: frozenset[str] = frozenset(),
     test_session_counts: dict[str, int] | None = None,
+    max_sessions_by_student: dict[str, int] | None = None,
+    transitioning_student_ids: frozenset[str] = frozenset(),
 ) -> tuple[
     cp_model.CpModel, list[_Node], cp_model.LinearExpr, cp_model.LinearExpr,
     cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
@@ -565,7 +573,10 @@ def _build_stage1_model(
     """Stage 1's model: per-day circuit (H2, H4, H6; H5 via candidate generation), H3 (at most
     one lesson a day, no other cap -- SPEC §6.3), H7 (daily session cap, added 2026-11-25: hard
     max/exception-day limits plus a soft tier_sessions minimising sessions beyond the daily
-    ideal), and the combined fairness tier plus alone-driving/chain-overage/idle/tie-break
+    ideal), H8 (max sessions per student per week, added 2026-11-26: a hard `n_s <=
+    max_sessions_by_student.get(sid, 1)` per student, folded into the same per-student loop that
+    builds the fairness staircase), and the combined fairness tier plus alone-driving/chain-
+    overage/idle/tie-break
     expressions. Returns `(model, nodes, tier_must_schedule, tier_fairness, tier_sessions,
     tier2, tier3, tier4, tier_tiebreak, pair_chain, greedy_floor_value, greedy_winning,
     greedy_chain_resolved, max_days_by_student, max_k, num_students)` -- `pair_chain` records,
@@ -590,6 +601,7 @@ def _build_stage1_model(
     feasible candidate at all just stays unscheduled with the ordinary §7 reason instead of
     making the whole solve infeasible."""
     test_session_counts = test_session_counts or {}
+    max_sessions_by_student = max_sessions_by_student or {}
     model = cp_model.CpModel()
     nodes: list[_Node] = []
     by_day: dict[int, list[int]] = defaultdict(list)
@@ -840,6 +852,39 @@ def _build_stage1_model(
     for indices in by_student_day.values():
         model.Add(sum(nodes[i].scheduled for i in indices) <= 1)
 
+    # TRANSITIONING ("מעבר לכפול", SPEC §6.3, added 2026-11-26): this student's chronologically
+    # *first* scheduled day is STANDARD, every later scheduled day is DOUBLE (a single lesson is
+    # always STANDARD). Tracked via a running "scheduled days so far" count per student, built
+    # up day by day in order -- a day's STANDARD node may only be scheduled while that count is
+    # still 0, and a day's DOUBLE node only once it's >= 1.
+    for sid in transitioning_student_ids:
+        days_for_student = sorted(day for (s, day) in by_student_day if s == sid)
+        scheduled_so_far: object = 0  # LinearExpr; 0 (a plain int) until the first real day
+        for position, day in enumerate(days_for_student):
+            indices = by_student_day[(sid, day)]
+            std_indices = [
+                i for i in indices if nodes[i].candidate.lesson_type == LessonType.STANDARD
+            ]
+            dbl_indices = [
+                i for i in indices if nodes[i].candidate.lesson_type == LessonType.DOUBLE
+            ]
+            std_today = sum(nodes[i].scheduled for i in std_indices) if std_indices else 0
+            dbl_today = sum(nodes[i].scheduled for i in dbl_indices) if dbl_indices else 0
+            if position == 0:
+                # Nothing can have been scheduled before this student's own first candidate
+                # day -- DOUBLE is never legal here, with no reification needed at all.
+                if dbl_indices:
+                    model.Add(dbl_today == 0)
+            else:
+                had_earlier_day = model.NewBoolVar(f"transitioning_had_earlier_{sid}_{day}")
+                model.Add(scheduled_so_far >= 1).OnlyEnforceIf(had_earlier_day)
+                model.Add(scheduled_so_far == 0).OnlyEnforceIf(had_earlier_day.Not())
+                if dbl_indices:
+                    model.Add(dbl_today <= had_earlier_day)
+                if std_indices:
+                    model.Add(std_today <= 1 - had_earlier_day)
+            scheduled_so_far = scheduled_so_far + std_today + dbl_today
+
     # H7 Daily session cap (SPEC §6.1, added 2026-11-25): hard -- at most
     # max_sessions_per_day_exception (8) sessions on any day, and at most max_days_at_exception
     # (1) day in the week may reach that level; soft -- minimise sessions beyond
@@ -931,6 +976,9 @@ def _build_stage1_model(
         first_lesson_y: dict[str, cp_model.IntVar] = {}
         for student_num, (sid, indices) in enumerate(by_student.items()):
             n_s = sum(nodes[i].scheduled for i in indices)
+            # H8 (SPEC §6.1, added 2026-11-26): a hard per-student weekly cap, default 1 --
+            # never affects a driving test, which is excluded from `by_student` entirely.
+            model.Add(n_s <= max_sessions_by_student.get(sid, 1))
             boost = min(boost_by_student.get(sid, 0.0), settings.fairness_boost_max)
             ys = []
             prev_y = None
@@ -958,6 +1006,9 @@ def _build_stage1_model(
         first_lesson_y: dict[str, cp_model.IntVar] = {}
         for student_num, (sid, indices) in enumerate(by_student.items()):
             n_s = sum(nodes[i].scheduled for i in indices)
+            # H8 (SPEC §6.1, added 2026-11-26): a hard per-student weekly cap, default 1 --
+            # never affects a driving test, which is excluded from `by_student` entirely.
+            model.Add(n_s <= max_sessions_by_student.get(sid, 1))
             ys = []
             prev_y = None
             for k in range(1, max_days_by_student[sid] + 1):
@@ -1268,6 +1319,12 @@ def _solve_stage1(
     test_session_counts = {
         _test_sentinel_id(test): len(test.student_ids) for test in driving_tests
     }
+    # H8 max sessions per student per week (SPEC §6.1, added 2026-11-26).
+    max_sessions_by_student = {s.id: s.max_sessions_per_week for s in parsed.students}
+    # TRANSITIONING (SPEC §6.3, added 2026-11-26).
+    transitioning_ids = frozenset(
+        s.id for s in parsed.students if s.lesson_type_mode == LessonTypeMode.TRANSITIONING
+    )
 
     def run_fairness_tier(
         greedy_lessons: tuple[Lesson, ...], cost_floor_value: int | None = None,
@@ -1278,7 +1335,8 @@ def _solve_stage1(
                 _build_stage1_model(
                     standard_candidates, settings, travel_minutes, locked_lessons,
                     greedy_lessons, fairness_boost_by_student, cost_floor_value,
-                    must_schedule_ids, test_session_counts,
+                    must_schedule_ids, test_session_counts, max_sessions_by_student,
+                    transitioning_ids,
                 )
             )
 
@@ -1542,14 +1600,15 @@ def _solve_stage2(
                 continue
 
             student = students_by_id[cand.student_id]
-            # E (SPEC §5.1/§6.3): a candidate that's already DOUBLE (a DOUBLE_ONLY student,
-            # given straight to stage 1) can't be "upgraded" further -- and a STANDARD_ONLY
-            # student must never be upgraded even though their STANDARD candidate otherwise
-            # looks upgradable. Either way, no dbl_drop/upgrade var is built at all.
-            can_upgrade = (
-                cand.lesson_type == LessonType.STANDARD
-                and student.lesson_type_mode != LessonTypeMode.STANDARD_ONLY
-            )
+            # SPEC §6.3 (redefined 2026-11-26): every student's lesson type is now fully fixed
+            # by their own stage before stage 2 ever runs -- STANDARD_ONLY and DOUBLE_ONLY are
+            # already each the one type stage 1 built; TRANSITIONING's STANDARD-then-DOUBLE
+            # split is itself a stage 1 ordering constraint (`_build_stage1_model`'s own
+            # TRANSITIONING block), never a stage-2 value decision. So stage 2 never upgrades
+            # anything any more -- it only re-times each day's already-fixed sequence (the
+            # `upgrade_vars[idx] = 0` branch below then applies to every lesson, collapsing
+            # every `delta * upgrade` term elsewhere in this function to a plain 0).
+            can_upgrade = False
             dbl_place = drop_place_for(LessonType.DOUBLE, cand.pickup.place) if can_upgrade \
                 else None
             drop_loc = location_for(student, dbl_place) if dbl_place else None

@@ -13,7 +13,6 @@ from pydantic import BaseModel, Field, model_validator
 from scheduler import export
 from scheduler.day_metrics import DayMetrics, WeekMetrics, compute_week_metrics
 from scheduler.fairness_state import boost_for, save_fairness_state, update_after_export
-from scheduler.fifty_fifty import FiftyFiftyResult, schedule_metrics, solve_5050
 from scheduler.geo import GeoError
 from scheduler.geo_quality import is_pickable_result, normalize, precision_label
 from scheduler.lesson_type_prefs import save_lesson_type_modes
@@ -249,9 +248,14 @@ def _student_requests_dict(student) -> dict:
         "name": student.name,
         "special_requests": student.special_requests,
         "lesson_type_mode": session.lesson_type_modes.get(
-            student.id, LessonTypeMode.AUTO,
+            student.id, LessonTypeMode.STANDARD_ONLY,
         ).value,
+        # SPEC §6.3 (added 2026-11-26): false for a student with no explicitly saved stage --
+        # highlighted on the Requests screen so the instructor confirms them, rather than
+        # silently leaving them at the STANDARD_ONLY default forever.
+        "lesson_type_confirmed": student.id in session.lesson_type_modes,
         "must_schedule": student.id in session.must_schedule_students,
+        "max_sessions_per_week": session.max_sessions_per_week.get(student.id, 1),
         "windows": [
             {
                 "index": index, "day": w.day, "start": w.start, "end": w.end,
@@ -301,14 +305,12 @@ class SetLessonTypeMode(BaseModel):
 
 @app.post("/api/requests/{student_id}/lesson-type")
 def set_lesson_type_mode(student_id: str, body: SetLessonTypeMode) -> dict:
-    """SPEC §5.1/§6.3: an optional per-student override of which lesson type the solver may
-    give them -- AUTO (default), STANDARD_ONLY, or DOUBLE_ONLY. Remembered across weeks by
-    student ID only (saved to LESSON_TYPE_MODES_FILE on every change)."""
+    """SPEC §5.1/§6.3: a required per-student lesson-type stage -- STANDARD_ONLY (default for a
+    student with no saved stage), TRANSITIONING, or DOUBLE_ONLY. Remembered across weeks by
+    student ID only (saved to LESSON_TYPE_MODES_FILE on every change); this is also the explicit
+    confirmation that clears the Requests screen's "unconfirmed" highlight."""
     student = _find_student(student_id)
-    if body.mode == LessonTypeMode.AUTO:
-        session.lesson_type_modes.pop(student_id, None)
-    else:
-        session.lesson_type_modes[student_id] = body.mode
+    session.lesson_type_modes[student_id] = body.mode
     save_lesson_type_modes(LESSON_TYPE_MODES_FILE, session.lesson_type_modes)
     _mark_schedule_outdated()
     return _student_requests_dict(student)
@@ -330,6 +332,23 @@ def set_must_schedule(student_id: str, body: SetMustSchedule) -> dict:
         session.must_schedule_students.add(student_id)
     else:
         session.must_schedule_students.discard(student_id)
+    _mark_schedule_outdated()
+    return _student_requests_dict(student)
+
+
+class SetMaxSessionsPerWeek(BaseModel):
+    max_sessions_per_week: int = Field(ge=1)
+
+
+@app.post("/api/requests/{student_id}/max-sessions")
+def set_max_sessions_per_week(student_id: str, body: SetMaxSessionsPerWeek) -> dict:
+    """H8 (SPEC §6.1, added 2026-11-26): a per-student cap on regular sessions a week, on the
+    Requests screen -- default 1 (most students take one lesson a week; the instructor raises
+    it by hand for anyone who needs more). Session-only, like must_schedule: starts at the
+    default each week and is never persisted to disk. A driving test's own block never counts
+    toward this."""
+    student = _find_student(student_id)
+    session.max_sessions_per_week[student_id] = body.max_sessions_per_week
     _mark_schedule_outdated()
     return _student_requests_dict(student)
 
@@ -685,8 +704,9 @@ def _effective_parsed() -> ParseResult:
                 w for index, w in enumerate(s.windows)
                 if (s.id, index) not in session.disabled_windows
             ),
-            lesson_type_mode=session.lesson_type_modes.get(s.id, LessonTypeMode.AUTO),
+            lesson_type_mode=session.lesson_type_modes.get(s.id, LessonTypeMode.STANDARD_ONLY),
             must_schedule=s.id in session.must_schedule_students,
+            max_sessions_per_week=session.max_sessions_per_week.get(s.id, 1),
         )
         for s in session.parsed.students
     ]
@@ -842,44 +862,8 @@ def _run_solve(
         session.solve_status = "error"
 
 
-def _run_solve_5050(
-    parsed: ParseResult, settings: Settings, places: dict,
-    locked_lessons: tuple[Lesson, ...], week_routing: WeekRouting | None,
-    driving_tests: tuple[DrivingTest, ...],
-) -> None:
-    """SPEC §6.6: the 50/50 comparison, as a separate background job from the main solve --
-    never replaces `session.solve_result` on its own (choose_5050 does that, only if the
-    instructor picks it)."""
-    try:
-        week, travel_minutes = _prepare_week_and_travel(
-            parsed, settings, places, week_routing, driving_tests,
-        )
-        outcome = solve_5050(
-            parsed, settings, travel_minutes, week.location_for, locked_lessons,
-            driving_tests=driving_tests,
-        )
-        if _schedule_has_rule_violations(
-            outcome.result.schedule, parsed, settings, travel_minutes, driving_tests,
-        ):
-            session.solve_5050_outcome = None
-            session.solve_5050_error = "SCHEDULE_RULE_VIOLATION"
-            session.solve_5050_status = "error"
-            return
-        session.solve_5050_outcome = outcome
-        session.solve_5050_status = "done"
-    except GeoError as exc:
-        session.solve_5050_error = exc.category
-        session.solve_5050_status = "error"
-    except Exception:
-        logging.exception("solve_5050() failed unexpectedly")
-        session.solve_5050_error = "SOLVE_FAILED"
-        session.solve_5050_status = "error"
-
-
 def _build_solve_inputs() -> tuple[ParseResult, Settings, dict]:
-    """Shared by the main solve and the 50/50 comparison (SPEC §6.2's condition 4: 50/50 must
-    compare against the same objective as the default solve, so this is the one place that
-    decides it, for both)."""
+    """Shared by every solve path."""
     parsed = _effective_parsed()
     settings = Settings(
         working_hours=_effective_working_hours(), **default_settings_overrides(),
@@ -907,22 +891,6 @@ def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
         daemon=True,
     )
     session.solve_thread.start()
-
-
-def _start_solve_5050_thread(locked_lessons: tuple[Lesson, ...]) -> None:
-    week_routing = session.week_routing
-    parsed, settings, places = _build_solve_inputs()
-    driving_tests = tuple(session.driving_tests)
-    session.solve_5050_status = "running"
-    session.solve_5050_error = None
-    session.solve_5050_outcome = None
-    session.solve_5050_started_at = time.monotonic()
-    session.solve_5050_thread = threading.Thread(
-        target=_run_solve_5050,
-        args=(parsed, settings, places, locked_lessons, week_routing, driving_tests),
-        daemon=True,
-    )
-    session.solve_5050_thread.start()
 
 
 @app.post("/api/solve")
@@ -1483,89 +1451,6 @@ def resolve_partial() -> dict:
     session.auto_unlocked_students = auto_unlocked
     _start_solve_thread(locked_lessons=locked_lessons)
     return _solve_status_dict()
-
-
-# --- 50/50 mode (SPEC §6.6, added 2026-11-13) ------------------------------------------------
-
-
-def _metrics_dict(metrics) -> dict:
-    return {
-        "scheduled_count": metrics.scheduled_count,
-        "total_lessons": metrics.total_lessons,
-        "double_count": metrics.double_count,
-        "double_ratio": metrics.double_ratio,
-        "total_teaching_minutes": metrics.total_teaching_minutes,
-        "zero_lesson_student_ids": list(metrics.zero_lesson_student_ids),
-    }
-
-
-def _solve_5050_status_dict() -> dict:
-    elapsed = (
-        time.monotonic() - session.solve_5050_started_at
-        if session.solve_5050_started_at is not None else None
-    )
-    body: dict = {
-        "status": session.solve_5050_status, "elapsed_seconds": elapsed,
-        "ceiling_seconds": SOLVE_WALL_CLOCK_CEILING_SECONDS,
-    }
-    outcome: FiftyFiftyResult | None = session.solve_5050_outcome
-    if session.solve_5050_status == "done" and outcome is not None:
-        parsed = _effective_parsed()
-        settings = Settings(working_hours=_effective_working_hours())
-        body["comparison"] = {
-            "current": (
-                _metrics_dict(schedule_metrics(session.solve_result, parsed, settings))
-                if session.solve_result is not None else None
-            ),
-            "fifty_fifty": {
-                **_metrics_dict(schedule_metrics(outcome.result, parsed, settings)),
-                "repaired": outcome.repaired,
-            },
-        }
-    if session.solve_5050_status == "error":
-        body["error"] = session.solve_5050_error
-    return body
-
-
-@app.post("/api/review/try-5050")
-def try_5050() -> dict:
-    """SPEC §6.6: an optional comparison, never the default -- runs in the background
-    alongside (never instead of) the main solve job, against the same locked lessons, working
-    hours/blocked ranges, and driving tests as the current schedule."""
-    if session.parsed is None:
-        return {"error": "NO_UPLOAD"}
-    if session.solve_result is None:
-        return {"error": "NO_SOLVE_RESULT"}
-    if session.solve_5050_status == "running":
-        return {"error": "SOLVE_5050_ALREADY_RUNNING", **_solve_5050_status_dict()}
-
-    locked_lessons = tuple(
-        lesson for lesson in session.solve_result.schedule.lessons if lesson.locked
-    )
-    _start_solve_5050_thread(locked_lessons)
-    return _solve_5050_status_dict()
-
-
-@app.get("/api/review/5050-status")
-def solve_5050_status() -> dict:
-    return _solve_5050_status_dict()
-
-
-@app.post("/api/review/choose-5050")
-def choose_5050() -> dict:
-    """SPEC §6.6: the instructor picked the 50/50 schedule over the current one -- it becomes
-    the schedule for Review and export; the comparison itself is cleared (a fresh "try" starts
-    clean, not layered on an already-chosen 50/50 result)."""
-    if session.parsed is None:
-        return {"error": "NO_UPLOAD"}
-    if session.solve_5050_outcome is None:
-        raise HTTPException(status_code=400, detail="NO_5050_RESULT")
-    session.solve_result = session.solve_5050_outcome.result
-    session.solve_wall_seconds = None  # measured against a different job; don't show a stale number
-    session.solve_5050_status = "idle"
-    session.solve_5050_outcome = None
-    session.schedule_outdated = False  # adopted just now, against the same current inputs
-    return review()
 
 
 def _resolved_location_for(student, place: Place):

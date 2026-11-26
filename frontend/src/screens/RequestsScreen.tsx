@@ -2,6 +2,7 @@ import { useState } from 'react'
 import {
   isError,
   setLessonTypeMode,
+  setMaxSessionsPerWeek,
   setMustSchedule,
   toggleWindow,
   type LessonTypeMode,
@@ -14,8 +15,8 @@ import StudentName from '../StudentName'
 import TimeRange from '../TimeRange'
 
 const LESSON_TYPE_MODE_LABELS: Record<LessonTypeMode, string> = {
-  AUTO: 'אוטומטי',
   STANDARD_ONLY: 'רק שיעור וחצי',
+  TRANSITIONING: 'מעבר לכפול',
   DOUBLE_ONLY: 'רק שיעור כפול',
 }
 
@@ -118,21 +119,33 @@ function LessonTypeModeSelect({
   }
 
   return (
-    <span style={{ display: 'inline-flex', gap: 4 }}>
-      {Object.entries(LESSON_TYPE_MODE_LABELS).map(([mode, label]) => (
-        <button
-          key={mode}
-          type="button"
-          disabled={busy}
-          aria-pressed={student.lesson_type_mode === mode}
-          className={`btn btn-sm ${
-            student.lesson_type_mode === mode ? 'lesson-type-mode-active' : 'btn-secondary'
-          }`}
-          onClick={() => void handleChange(mode as LessonTypeMode)}
-        >
-          {label}
-        </button>
-      ))}
+    <span style={{ display: 'inline-flex', flexDirection: 'column', gap: 4 }}>
+      <span style={{ display: 'inline-flex', gap: 4 }}>
+        {Object.entries(LESSON_TYPE_MODE_LABELS).map(([mode, label]) => (
+          <button
+            key={mode}
+            type="button"
+            disabled={busy}
+            aria-pressed={student.lesson_type_mode === mode}
+            className={`btn btn-sm ${
+              student.lesson_type_mode === mode ? 'lesson-type-mode-active' : 'btn-secondary'
+            }`}
+            onClick={() => void handleChange(mode as LessonTypeMode)}
+          >
+            {label}
+          </button>
+        ))}
+      </span>
+      {!student.lesson_type_confirmed && (
+        <span style={{ fontSize: 12, color: 'var(--color-warning)' }}>
+          לא אושר -- נקבע כברירת מחדל, יש לאשר
+        </span>
+      )}
+      {student.lesson_type_mode === 'TRANSITIONING' && student.max_sessions_per_week === 1 && (
+        <span style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>
+          עם מקסימום מפגש אחד, התלמיד/ה יקבל/תקבל שיעור וחצי אחד בלבד
+        </span>
+      )}
       {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
     </span>
   )
@@ -176,6 +189,49 @@ function MustScheduleToggle({
   )
 }
 
+function MaxSessionsInput({
+  student,
+  onChange,
+}: {
+  student: StudentRequest
+  onChange: (updated: StudentRequest) => void
+}) {
+  const [draft, setDraft] = useState(String(student.max_sessions_per_week))
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function commit() {
+    const parsed = Number(draft)
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      setDraft(String(student.max_sessions_per_week))
+      return
+    }
+    if (parsed === student.max_sessions_per_week) return
+    setBusy(true)
+    setError('')
+    const result = await setMaxSessionsPerWeek(student.id, parsed)
+    if (isError(result)) {
+      setError(result.error)
+      setDraft(String(student.max_sessions_per_week))
+    } else {
+      onChange(result)
+    }
+    setBusy(false)
+  }
+
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      <input
+        type="number" min={1} step={1} disabled={busy} value={draft}
+        style={{ width: 56 }}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => void commit()}
+      />
+      {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
+    </span>
+  )
+}
+
 function StudentRow({
   student,
   onChange,
@@ -185,10 +241,11 @@ function StudentRow({
 }) {
   const [expanded, setExpanded] = useState(false)
   const hasRequest = Boolean(student.special_requests)
+  const needsConfirmation = !student.lesson_type_confirmed
 
   return (
     <>
-      <tr className={hasRequest ? 'requests-row-highlighted' : undefined}>
+      <tr className={hasRequest || needsConfirmation ? 'requests-row-highlighted' : undefined}>
         <td>
           <button type="button" className="btn btn-text btn-sm" onClick={() => setExpanded((v) => !v)} aria-expanded={expanded}>
             {expanded ? '▾' : '▸'}
@@ -207,11 +264,14 @@ function StudentRow({
         <td>
           <MustScheduleToggle student={student} onChange={onChange} />
         </td>
+        <td>
+          <MaxSessionsInput student={student} onChange={onChange} />
+        </td>
       </tr>
       {expanded && (
         <tr>
           <td></td>
-          <td colSpan={5}>
+          <td colSpan={6}>
             <WindowToggleList student={student} onChange={onChange} />
           </td>
         </tr>
@@ -247,6 +307,7 @@ function RequestsScreen({ requests, onChange, onContinue, onBack }: RequestsScre
             <th>זמינות</th>
             <th>סוג שיעור</th>
             <th>חובה לשבץ</th>
+            <th>מקסימום מפגשים השבוע</th>
           </tr>
         </thead>
         <tbody>

@@ -52,3 +52,21 @@ def test_load_unknown_mode_value_is_an_empty_dict_not_a_crash(tmp_path):
     path = tmp_path / "lesson_type_modes.json"
     path.write_text(json.dumps({"S1": "NOT_A_REAL_MODE"}), encoding="utf-8")
     assert load_lesson_type_modes(path) == {}
+
+
+def test_load_skips_only_the_one_bad_entry_not_the_whole_file(tmp_path):
+    path = tmp_path / "lesson_type_modes.json"
+    path.write_text(
+        json.dumps({"S1": "NOT_A_REAL_MODE", "S2": "DOUBLE_ONLY"}), encoding="utf-8",
+    )
+    assert load_lesson_type_modes(path) == {"S2": LessonTypeMode.DOUBLE_ONLY}
+
+
+def test_load_migrates_a_retired_auto_entry_to_standard_only(tmp_path):
+    # SPEC §6.3 (2026-11-26): "automatic" was removed -- a file saved before that still parses,
+    # migrated rather than discarded.
+    path = tmp_path / "lesson_type_modes.json"
+    path.write_text(json.dumps({"S1": "AUTO", "S2": "DOUBLE_ONLY"}), encoding="utf-8")
+    assert load_lesson_type_modes(path) == {
+        "S1": LessonTypeMode.STANDARD_ONLY, "S2": LessonTypeMode.DOUBLE_ONLY,
+    }
