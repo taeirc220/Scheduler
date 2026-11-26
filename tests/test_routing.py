@@ -17,6 +17,7 @@ from scheduler.models import (
 )
 from scheduler.places import PlaceEntry
 from scheduler.routing import (
+    INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME,
     MALL_DISPLAY_NAME,
     HomeResolution,
     WeekRouting,
@@ -27,6 +28,7 @@ from scheduler.routing import (
     geocode_place_text,
     pin_is_in_service_area,
     resolve_home_location,
+    resolve_internal_test_meeting_point,
     resolve_mall_location,
     resolve_school_location,
     resolve_week,
@@ -195,6 +197,31 @@ def test_mall_is_resolved_from_a_fixed_name_not_per_student_text():
     places = {MALL_ENTRY_KEY: MALL_ENTRY}
     location = resolve_mall_location(provider, places)
     assert location == Location(Place.MALL, key=f"place:{MALL_ENTRY.place_id}", verified=True)
+
+
+def test_internal_test_meeting_point_is_resolved_and_registers_its_own_coordinates():
+    # SPEC §6.7: the fixed meeting point is a Places-list entry, resolved the same way the
+    # mall is -- and its coordinates must land in week.coordinates (not just be returned),
+    # or build_travel_minutes KeyErrors on its own synthetic matrix-coverage candidate.
+    entry = PlaceEntry(
+        place_id="ChIJ_meeting_fake_id", address="טבנקין/ברטונוב, תל אביב",
+        aliases=(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME,),
+    )
+    provider = FakeProvider(place_details_result=GeoResult(lat=32.08, lng=34.78))
+    places = {normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME): entry}
+    week = WeekRouting()
+
+    location = resolve_internal_test_meeting_point(provider, places, week)
+
+    assert location == Location(Place.MALL, key=f"place:{entry.place_id}", verified=True)
+    assert week.coordinates[location.key] == (32.08, 34.78)
+
+
+def test_internal_test_meeting_point_not_in_places_list_is_none():
+    provider = FakeProvider(place_details_result=GeoResult(lat=32.08, lng=34.78))
+    week = WeekRouting()
+    assert resolve_internal_test_meeting_point(provider, {}, week) is None
+    assert week.coordinates == {}
 
 
 def test_school_text_matches_the_places_list_after_normalizing():

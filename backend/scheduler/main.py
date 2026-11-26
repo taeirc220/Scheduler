@@ -918,7 +918,7 @@ def _prepare_week_and_travel(
             ]
     meeting_point: Location | None = None
     if internal_tests:
-        meeting_point = resolve_internal_test_meeting_point(provider, places)
+        meeting_point = resolve_internal_test_meeting_point(provider, places, week)
         # Same matrix-coverage trick as the driving test's mall sentinel above: a zero-duration
         # synthetic candidate so the meeting point's own coordinates are guaranteed to be in
         # the travel matrix even on a week with no other candidate located there.

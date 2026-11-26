@@ -100,13 +100,22 @@ def resolve_mall_location(
 
 
 def resolve_internal_test_meeting_point(
-    provider: GeoProvider, places: dict[str, PlaceEntry],
+    provider: GeoProvider, places: dict[str, PlaceEntry], week: "WeekRouting",
 ) -> Location | None:
     """SPEC §6.7 (added 2026-11-27): the internal test's fixed meeting point, resolved once a
-    week (only if at least one internal test is entered), the same way the mall is."""
-    return resolve_named_place_location(
+    week (only if at least one internal test is entered), the same way the mall is -- and, like
+    `build_location_for`'s own `named()` closure, registers its coordinates into `week
+    .coordinates` too: `build_travel_minutes` looks coordinates up there for every location in
+    its candidates, and a resolution that skipped this step would KeyError on the meeting
+    point's own synthetic matrix-coverage candidate (found running this against real data)."""
+    resolved = _resolve_named_place_with_coordinates(
         provider, places, INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME, Place.MALL,
     )
+    if resolved is None:
+        return None
+    location, coords = resolved
+    week.coordinates[location.key] = coords
+    return location
 
 
 @dataclass
