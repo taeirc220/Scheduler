@@ -66,7 +66,14 @@ from scheduler.session import (
     next_sunday,
     session,
 )
-from scheduler.solver import Candidate, build_candidates, build_internal_test_candidates
+from scheduler.solver import (
+    Candidate,
+    LocationFor,
+    build_candidates,
+    build_internal_test_candidates,
+    internal_test_pickup_drop_locations,
+    internal_test_pickup_place,
+)
 from scheduler.solver import solve as solve_schedule
 
 # Loaded here, not just by the one-off scripts under scripts/ (each of which calls this
@@ -955,6 +962,32 @@ def _prepare_week_and_travel(
                 day=0, pickup=meeting_point, drop=meeting_point, duration=0,
                 earliest_start=0, latest_start=0,
             )]
+            # SPEC §6.7/§8 (fixed 2026-11-28, instructor report): the sentinel above only
+            # covers the meeting point itself -- a specific student's own pickup/drop
+            # (home/school/mall) for an offered option is covered by a *regular* candidate
+            # only if some day/place of theirs already produces one, which an internal test's
+            # own exemption from H1 makes no guarantee of at all (the offered day/time comes
+            # from the other instructor's own schedule, not this student's submitted windows).
+            # Without this, a pair simply missing from the matrix and a pair genuinely too far
+            # apart look identical to `drive_minutes` (both `None`) -- read as "too far" by
+            # build_internal_test_candidates, which is the bug this fixes: one more
+            # self-loop sentinel per distinct pickup/drop location actually needed, so every
+            # (that location, meeting_point) pair is in both the origins and destinations
+            # rectangle, same trick as the mall sentinel above.
+            locations_needed: dict[str, Location] = {}
+            for pickup_location, drop_location in internal_test_pickup_drop_locations(
+                internal_tests, parsed, week.location_for,
+            ):
+                locations_needed.setdefault(pickup_location.key, pickup_location)
+                locations_needed.setdefault(drop_location.key, drop_location)
+            candidates = candidates + [
+                Candidate(
+                    student_id=f"__internal_test_matrix_loc__{i}", lesson_type=LessonType.TEST,
+                    day=0, pickup=location, drop=location, duration=0,
+                    earliest_start=0, latest_start=0,
+                )
+                for i, location in enumerate(locations_needed.values())
+            ]
     _t2 = time.monotonic()
     travel_minutes = build_travel_minutes(provider, week, candidates)
     _t3 = time.monotonic()
@@ -1214,6 +1247,10 @@ def _week_metrics_dict(metrics: WeekMetrics) -> dict:
 _HOME_USABLE_STATUSES = frozenset({"verified", "overridden", "pinned"})
 
 
+def _minutes_to_hhmm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
 def _internal_test_failure_reason(test: InternalTest) -> str:
     """SPEC §6.7/§8 (reasons split out 2026-11-28, instructor report): names which location is
     actually the problem -- the meeting point (a standing setting, same fix for every student)
@@ -1238,13 +1275,64 @@ def _internal_test_failure_reason(test: InternalTest) -> str:
         return "לא ניתן היה לשבץ את הטסט הפנימי בלוח השבוע"
     meeting_point = meeting_point_resolution.location()
     settings = Settings(working_hours=_effective_working_hours())
+    location_for = session.week_routing.location_for
+    travel_minutes = session.week_routing.travel_minutes
     candidates = build_internal_test_candidates(
-        (test,), _effective_parsed(), settings, session.week_routing.location_for,
-        meeting_point, session.week_routing.travel_minutes,
+        (test,), _effective_parsed(), settings, location_for, meeting_point, travel_minutes,
     )
     if not candidates:
-        return "אף אחת מהאפשרויות שהוצעו לא ניתנת למימוש (זמן נסיעה אל/מנקודת המפגש)"
+        option_lines = _internal_test_option_diagnostics(
+            test, _effective_parsed(), settings, location_for, meeting_point, travel_minutes,
+        )
+        return "אף אחת מהאפשרויות שהוצעו לא ניתנת למימוש: " + "; ".join(option_lines)
     return "לא ניתן היה לשבץ את הטסט הפנימי בלוח השבוע (שעות עבודה או עומס שבועי)"
+
+
+def _internal_test_option_diagnostics(
+    test: InternalTest, parsed: ParseResult, settings: Settings, location_for: LocationFor,
+    meeting_point: Location, travel_minutes: TravelMinutes,
+) -> list[str]:
+    """SPEC §6.7/§8 (added 2026-11-28, instructor report): the actual drive-time numbers behind
+    an "infeasible" option, not a flat generic message -- or, if a leg's drive time genuinely
+    isn't in the matrix at all (distinct from a long-but-known one), says so explicitly rather
+    than letting that silently read as "too far" (the exact bug this diagnostic was added to
+    catch and explain)."""
+    student = next((s for s in parsed.students if s.id == test.student_id), None)
+    if student is None:
+        return ["התלמיד/ה לא נמצא/ה"]
+    lesson_minutes = settings.internal_test_lesson_minutes
+    lines = []
+    for option in test.options:
+        day_label = DAY_HEADERS[option.day] if option.day < len(DAY_HEADERS) else str(option.day)
+        pickup_place = internal_test_pickup_place(student, option.day)
+        if pickup_place is None:
+            lines.append(f"{day_label} {_minutes_to_hhmm(option.test_start)}: לא הציע/ה מקום איסוף")
+            continue
+        drop_place = drop_place_for(LessonType.INTERNAL_TEST, pickup_place)
+        pickup_location = location_for(student, pickup_place)
+        drop_location = location_for(student, drop_place) if drop_place is not None else None
+        if pickup_location is None or drop_location is None or not pickup_location.verified \
+                or not drop_location.verified:
+            lines.append(
+                f"{day_label} {_minutes_to_hhmm(option.test_start)}: "
+                "מקום האיסוף/ההורדה לא אומת",
+            )
+            continue
+        pre = drive_minutes(pickup_location, meeting_point, travel_minutes, settings)
+        post = drive_minutes(meeting_point, drop_location, travel_minutes, settings)
+        pre_text = f"{pre:.0f} דק'" if pre is not None else "לא ניתן לחשב"
+        post_text = f"{post:.0f} דק'" if post is not None else "לא ניתן לחשב"
+        if pre is None or post is None:
+            lines.append(
+                f"{day_label} {_minutes_to_hhmm(option.test_start)}: נסיעה לנקודת המפגש "
+                f"{pre_text}, משם ליעד {post_text} -- זמן נסיעה לא ידוע, לא בהכרח רחוק מדי",
+            )
+            continue
+        lines.append(
+            f"{day_label} {_minutes_to_hhmm(option.test_start)}: נסיעה לנקודת המפגש {pre_text}, "
+            f"משם ליעד {post_text} (סה״כ {pre + post:.0f} מתוך {lesson_minutes} דק' זמינות)",
+        )
+    return lines
 
 
 def _internal_test_failures_dict() -> list[dict]:

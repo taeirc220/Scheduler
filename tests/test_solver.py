@@ -1659,6 +1659,34 @@ def test_repair_pass_never_makes_the_result_worse():
 # --- internal tests (SPEC §6.7, added 2026-11-27) --------------------------------------------
 
 
+def test_internal_test_pickup_drop_locations_basic():
+    from scheduler.solver import internal_test_pickup_drop_locations
+
+    student = _student("S1", [Window(0, 480, 1020, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL, ":drop"),
+    })
+    test = InternalTest("S1", (InternalTestOption(day=0, test_start=900),))
+
+    pairs = internal_test_pickup_drop_locations((test,), _parsed(student), locations)
+
+    assert pairs == [(locations(student, HOME), locations(student, MALL))]
+
+
+def test_internal_test_pickup_drop_locations_skips_an_unresolved_location():
+    from scheduler.solver import internal_test_pickup_drop_locations
+
+    student = _student("S1", [Window(0, 480, 1020, (HOME,))])
+    # MALL never resolves -- the DOUBLE-rule drop for a HOME pickup -- so the whole pair is
+    # skipped, same as build_internal_test_candidates' own screening.
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    test = InternalTest("S1", (InternalTestOption(day=0, test_start=900),))
+
+    pairs = internal_test_pickup_drop_locations((test,), _parsed(student), locations)
+
+    assert pairs == []
+
+
 def test_build_internal_test_candidates_basic_shape():
     student = _student("S1", [Window(0, 480, 1020, (HOME,))])
     meeting_point = _verified(MALL, ":meeting")

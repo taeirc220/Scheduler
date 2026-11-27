@@ -220,7 +220,7 @@ def build_candidates(
     return candidates
 
 
-def _internal_test_pickup_place(student: Student, day: int) -> Place | None:
+def internal_test_pickup_place(student: Student, day: int) -> Place | None:
     """SPEC §6.7 (added 2026-11-27): the pickup place (DOUBLE's own table) for an internal
     test. H1 is exempt for the *time* (the other instructor's own fixed schedule decides that,
     not this student's submitted hours) -- but the *place* still comes from what this student
@@ -234,6 +234,48 @@ def _internal_test_pickup_place(student: Student, day: int) -> Place | None:
             if preferred in places:
                 return preferred
     return None
+
+
+def internal_test_pickup_drop_locations(
+    internal_tests: tuple["InternalTest", ...],
+    parsed: ParseResult,
+    location_for: LocationFor,
+) -> list[tuple[Location, Location]]:
+    """SPEC §6.7/§8 (split out 2026-11-28, instructor report): every offered option's own
+    (pickup, drop) pair, resolved and verified -- the location half of
+    `build_internal_test_candidates`, with no travel-time dependency, so a caller building the
+    travel matrix can use this to guarantee these exact locations (which H1 being exempt here
+    means may never otherwise appear in any of this student's *regular* candidates -- the
+    offered day/time comes from the other instructor's own schedule, not this student's
+    submitted windows) are actually requested and cached before the real candidates are built.
+    Found as a real bug: the meeting point's own matrix-coverage sentinel (main.py) covered the
+    meeting point itself, but not a specific student's home/school/mall if no regular candidate
+    of theirs happened to need it that day -- `drive_minutes` then saw a missing pair and
+    `build_internal_test_candidates` read that, indistinguishably from a genuinely long drive,
+    as "infeasible"."""
+    if not internal_tests:
+        return []
+    students_by_id = {s.id: s for s in parsed.students}
+    pairs: list[tuple[Location, Location]] = []
+    for test in internal_tests:
+        student = students_by_id.get(test.student_id)
+        if student is None:
+            continue
+        for option in test.options:
+            pickup_place = internal_test_pickup_place(student, option.day)
+            if pickup_place is None:
+                continue
+            drop_place = drop_place_for(LessonType.INTERNAL_TEST, pickup_place)
+            pickup_location = location_for(student, pickup_place)
+            drop_location = (
+                location_for(student, drop_place) if drop_place is not None else None
+            )
+            if pickup_location is None or drop_location is None:
+                continue
+            if not pickup_location.verified or not drop_location.verified:
+                continue
+            pairs.append((pickup_location, drop_location))
+    return pairs
 
 
 def build_internal_test_candidates(
@@ -251,7 +293,12 @@ def build_internal_test_candidates(
     before it and `drive(meeting_point, drop)` after -- so the *session's* own start has a
     flexible range even though the test's own start is fixed by the option. No candidate at
     all if that pair of minimums doesn't fit in 75 minutes, or any leg's drive time or location
-    is unavailable -- counted as this option failing, not a crash."""
+    is unavailable -- counted as this option failing, not a crash. The caller is responsible
+    for making sure `travel_minutes` actually covers every (pickup/drop, meeting_point) pair
+    these options need (`internal_test_pickup_drop_locations`, used by main.py's own
+    matrix-coverage step) -- a missing pair here and an infeasible drive look identical, by
+    design (`drive_minutes` returns `None` either way), which is exactly the bug this split
+    was found fixing: never silently treat a missing pair as "too far"."""
     if not internal_tests or meeting_point is None:
         return []
     students_by_id = {s.id: s for s in parsed.students}
@@ -262,7 +309,7 @@ def build_internal_test_candidates(
         if student is None:
             continue
         for option in test.options:
-            pickup_place = _internal_test_pickup_place(student, option.day)
+            pickup_place = internal_test_pickup_place(student, option.day)
             if pickup_place is None:
                 continue
             drop_place = drop_place_for(LessonType.INTERNAL_TEST, pickup_place)

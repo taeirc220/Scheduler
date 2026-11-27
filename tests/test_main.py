@@ -32,6 +32,7 @@ from scheduler.routing import (
     MALL_DISPLAY_NAME,
     HomeResolution,
     PlaceResolution,
+    resolve_week,
     week_routing_from_resolutions,
 )
 from scheduler.session import next_sunday, session
@@ -2833,6 +2834,88 @@ def test_validation_locations_meeting_point_is_none_before_any_resolution():
     _set_minimal_ready_session()
     body = client.get("/api/validation/locations").json()
     assert body["meeting_point"] is None
+
+
+def test_internal_test_is_scheduled_when_the_meeting_point_is_added_after_upload(monkeypatch):
+    """SPEC §6.7/§8 (regression, 2026-11-28 instructor report): a student offered an internal
+    test on a day she has *no* regular window at all (H1 is exempt for an internal test's own
+    time) -- so none of her own regular candidates would otherwise pull her home into this
+    week's travel matrix. The meeting point is fixed via the Validation screen's own
+    create-place + map-to-alias flow, *after* upload -- not pre-seeded -- exercising the exact
+    sequence that broke in production: a pair simply missing from the matrix must not be read
+    as "too far"."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {
+        normalize(MALL_DISPLAY_NAME): PlaceEntry(
+            place_id="mall-place-id", address="mall address", aliases=(MALL_DISPLAY_NAME,),
+        ),
+    }
+    student = Student(
+        id="S1", name="A", row=2,
+        windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+        home_address="some address",
+    )
+    # A second student with a MALL window, so the mall itself is resolved the ordinary way
+    # (resolve_week only resolves it when *some* window references it) -- matching a real
+    # roster, where some other student's own DOUBLE/mall window almost always exists; isolates
+    # this test to the travel-matrix bug specifically, not a second, separate gap (the mall
+    # never being resolved at all when literally no one references it).
+    other_student = Student(
+        id="S2", name="B", row=3,
+        windows=(Window(day=0, start=480, end=600, places=(Place.MALL,)),),
+        home_address="some other address",
+    )
+    session.parsed = ParseResult(students=[student, other_student], issues=[])
+    provider = _FakeProvider()
+    homes, place_texts = resolve_week(provider, session.parsed.students, session.places)
+    session.home_resolutions = homes
+    session.place_resolutions = place_texts
+    session.week_routing = week_routing_from_resolutions(homes, place_texts)
+    session.validation_acknowledged = True
+    session.default_working_hours = {d: WorkingRange(0, 24 * 60) for d in range(5)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+
+    # The meeting point starts unresolved (never in session.places) -- fixed now, after
+    # upload, the same way an unmatched school/mall text is fixed.
+    meeting_point_key = normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME)
+    assert session.place_resolutions[meeting_point_key].status == "unresolved"
+    create_response = client.post(
+        "/api/places",
+        json={
+            "place_id": "meeting-place-id", "address": "some address",
+            "alias": INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME,
+        },
+    )
+    assert create_response.status_code == 200
+    map_response = client.post(
+        "/api/validation/locations/place/alias",
+        json={"text": INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME, "place_id": "meeting-place-id"},
+    )
+    assert map_response.status_code == 200
+    assert session.place_resolutions[meeting_point_key].status == "verified"
+
+    # Day 2: S1 offers no availability there at all -- the bug this regression test targets.
+    add_response = client.post(
+        "/api/internal-tests",
+        json={"student_id": "S1", "options": [{"day": 2, "test_start": 900}]},
+    )
+    assert add_response.status_code == 200
+    session.driving_tests_confirmed = True  # re-confirm: adding one resets the shared gate
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    review = client.get("/api/review").json()
+
+    assert review["internal_test_failures"] == []
+    internal_test_lessons = [
+        lesson for lesson in review["lessons"] if lesson["lesson_type"] == "INTERNAL_TEST"
+    ]
+    assert len(internal_test_lessons) == 1
+    assert internal_test_lessons[0]["student_id"] == "S1"
+    assert internal_test_lessons[0]["day"] == 2
 
 
 def _solve_with_a_driving_test(monkeypatch):
