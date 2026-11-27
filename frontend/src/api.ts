@@ -212,6 +212,46 @@ export function mapPlaceAlias(
   }).then(asJsonOrError<LocationsStatus>)
 }
 
+// SPEC §5.2/§8 (added 2026-11-28): the Places list itself, and the search-by-name/address
+// alternative to typing a raw Google place ID -- the instructor picks a place, never an ID.
+
+export interface PlaceListEntry {
+  place_id: string
+  address: string
+  aliases: string[]
+}
+
+export function getPlaces(): Promise<ApiResult<{ places: PlaceListEntry[] }>> {
+  return fetch('/api/places').then(asJson<ApiResult<{ places: PlaceListEntry[] }>>)
+}
+
+export interface PlaceSearchCandidate {
+  label: string
+  place_id: string
+  lat: number
+  lng: number
+}
+
+export function searchPlace(query: string): Promise<ApiResult<{ candidates: PlaceSearchCandidate[] }>> {
+  return fetch('/api/validation/locations/place/search', {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ query }),
+  }).then(asJsonOrError<{ candidates: PlaceSearchCandidate[] }>)
+}
+
+export function matchPlace(
+  text: string,
+  placeId: string,
+  address: string,
+): Promise<ApiResult<LocationsStatus>> {
+  return fetch('/api/validation/locations/place/match', {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ text, place_id: placeId, address }),
+  }).then(asJsonOrError<LocationsStatus>)
+}
+
 // --- Requests (SPEC §2 step 3, §6.3) ---------------------------------------------------------
 
 export interface RequestWindow {

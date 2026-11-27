@@ -61,6 +61,7 @@ from scheduler.rules import TravelMinutes, drive_minutes, transfer_info, validat
 from scheduler.session import (
     FAIRNESS_STATE_FILE,
     LESSON_TYPE_MODES_FILE,
+    PLACES_BACKUP_DIR,
     PLACES_FILE,
     default_settings_overrides,
     next_sunday,
@@ -1468,7 +1469,7 @@ def add_alias_to_place(place_id: str, body: AddAlias) -> dict:
         session.places = add_place_alias_to(session.places, place_id, body.alias)
     except KeyError:
         raise HTTPException(status_code=404, detail="PLACE_NOT_FOUND") from None
-    save_places(PLACES_FILE, session.places)
+    save_places(PLACES_FILE, session.places, PLACES_BACKUP_DIR)
     _mark_schedule_outdated()
     return get_places()
 
@@ -1487,7 +1488,7 @@ def create_place(body: CreatePlace) -> dict:
         session.places = add_new_place_to(session.places, body.place_id, body.address, body.alias)
     except ValueError:
         raise HTTPException(status_code=409, detail="PLACE_ALREADY_EXISTS") from None
-    save_places(PLACES_FILE, session.places)
+    save_places(PLACES_FILE, session.places, PLACES_BACKUP_DIR)
     _mark_schedule_outdated()
     return get_places()
 
@@ -1604,7 +1605,72 @@ def map_place_to_alias(body: MapPlaceAlias) -> dict:
         session.places = add_place_alias_to(session.places, body.place_id, body.text)
     except KeyError:
         raise HTTPException(status_code=404, detail="PLACE_NOT_FOUND") from None
-    save_places(PLACES_FILE, session.places)
+    save_places(PLACES_FILE, session.places, PLACES_BACKUP_DIR)
+    try:
+        provider = make_provider()
+    except GeoError as exc:
+        raise HTTPException(status_code=502, detail=exc.category) from None
+    session.place_resolutions[key] = geocode_place_text(
+        provider, session.places, body.text, existing.kind,
+    )
+    _resync_week_routing()
+    _mark_schedule_outdated()
+    return validation_locations()
+
+
+class SearchPlace(BaseModel):
+    query: str
+
+
+@app.post("/api/validation/locations/place/search")
+def search_place(body: SearchPlace) -> dict:
+    """SPEC §5.2/§8 (added 2026-11-28, instructor report): the instructor can't reasonably know
+    a raw Google place ID -- this is the "search by name/address" alternative to typing one, a
+    plain text search (not tied to any one unresolved text) whose results are themselves
+    pickable via `/api/validation/locations/place/match`. Only a result with its own place ID
+    is returned (the only Google content allowed to be stored, SPEC §5.2) -- a provider without
+    one (e.g. ORS) simply returns no candidates here, same as a Places search finding nothing."""
+    if not body.query.strip():
+        return {"candidates": []}
+    try:
+        provider = make_provider()
+    except GeoError as exc:
+        raise HTTPException(status_code=502, detail=exc.category) from None
+    try:
+        results = provider.geocode(body.query)
+    except GeoError as exc:
+        raise HTTPException(status_code=502, detail=exc.category) from None
+    return {
+        "candidates": [
+            {"label": r.label, "place_id": r.place_id, "lat": r.lat, "lng": r.lng}
+            for r in results if r.place_id is not None
+        ],
+    }
+
+
+class MatchPlace(BaseModel):
+    text: str
+    place_id: str
+    address: str
+
+
+@app.post("/api/validation/locations/place/match")
+def match_place(body: MatchPlace) -> dict:
+    """SPEC §5.2/§8 (added 2026-11-28): the instructor picked a search result (`search_place`
+    above) for an unresolved text -- adds it as a brand-new Places entry if this place_id isn't
+    already in the list, or just an alias if it is (same two cases `create_place`/
+    `add_alias_to_place` already cover separately, unified here since the instructor is
+    choosing a *result*, not deciding up front which of the two applies)."""
+    key = normalize(body.text)
+    existing = session.place_resolutions.get(key)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="PLACE_TEXT_NOT_FOUND")
+    already_listed = any(entry.place_id == body.place_id for entry in session.places.values())
+    if already_listed:
+        session.places = add_place_alias_to(session.places, body.place_id, body.text)
+    else:
+        session.places = add_new_place_to(session.places, body.place_id, body.address, body.text)
+    save_places(PLACES_FILE, session.places, PLACES_BACKUP_DIR)
     try:
         provider = make_provider()
     except GeoError as exc:

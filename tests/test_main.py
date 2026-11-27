@@ -1055,6 +1055,94 @@ def test_add_alias_to_an_unknown_place_is_404(monkeypatch, tmp_path):
     assert response.status_code == 404
 
 
+class _SearchResultProvider(_FakeProvider):
+    """geocode() returns a mix of results with and without a place_id (SPEC §5.2: only a
+    place_id'd result may be stored) -- search_place must filter the latter out."""
+
+    def geocode(self, text):
+        return [
+            GeoResult(lat=32.0, lng=34.8, place_id="search-hit-1", label="תוצאה א"),
+            GeoResult(lat=32.1, lng=34.9, place_id=None, label="תוצאה בלי מזהה"),
+        ]
+
+
+def test_search_place_returns_only_results_with_a_place_id(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _SearchResultProvider())
+    response = client.post("/api/validation/locations/place/search", json={"query": "בליך"})
+    assert response.status_code == 200
+    candidates = response.json()["candidates"]
+    assert len(candidates) == 1
+    assert candidates[0]["place_id"] == "search-hit-1"
+    assert candidates[0]["label"] == "תוצאה א"
+
+
+def test_search_place_with_a_blank_query_returns_no_candidates(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _SearchResultProvider())
+    response = client.post("/api/validation/locations/place/search", json={"query": "   "})
+    assert response.status_code == 200
+    assert response.json()["candidates"] == []
+
+
+def _set_session_for_place_match_tests(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "PLACES_FILE", tmp_path / "places.json")
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    session.reset()
+    session.places = {}
+    student = Student(
+        id="S1", name="A", row=2,
+        windows=(Window(day=0, start=480, end=600, places=(Place.SCHOOL,)),),
+        school_text="בית ספר לא ידוע",
+    )
+    session.parsed = ParseResult(students=[student], issues=[])
+    homes, place_texts = resolve_week(_FakeProvider(), session.parsed.students, session.places)
+    session.home_resolutions = homes
+    session.place_resolutions = place_texts
+    session.week_routing = week_routing_from_resolutions(homes, place_texts)
+    return "בית ספר לא ידוע"
+
+
+def test_match_place_adds_a_brand_new_place_and_resolves_it(monkeypatch, tmp_path):
+    text = _set_session_for_place_match_tests(monkeypatch, tmp_path)
+    assert session.place_resolutions[normalize(text)].status == "unresolved"
+
+    response = client.post(
+        "/api/validation/locations/place/match",
+        json={"text": text, "place_id": "new-school-id", "address": "some address"},
+    )
+
+    assert response.status_code == 200
+    assert session.place_resolutions[normalize(text)].status == "verified"
+    assert any(e.place_id == "new-school-id" for e in session.places.values())
+
+
+def test_match_place_adds_an_alias_to_an_already_listed_place(monkeypatch, tmp_path):
+    text = _set_session_for_place_match_tests(monkeypatch, tmp_path)
+    session.places = {
+        normalize("שם אחר"): PlaceEntry(
+            place_id="existing-id", address="addr", aliases=("שם אחר",),
+        ),
+    }
+
+    response = client.post(
+        "/api/validation/locations/place/match",
+        json={"text": text, "place_id": "existing-id", "address": "addr"},
+    )
+
+    assert response.status_code == 200
+    entry = next(e for e in session.places.values() if e.place_id == "existing-id")
+    assert text in entry.aliases
+    assert "שם אחר" in entry.aliases  # the original alias is kept, not replaced
+
+
+def test_match_place_unknown_text_is_404(monkeypatch, tmp_path):
+    _set_session_for_place_match_tests(monkeypatch, tmp_path)
+    response = client.post(
+        "/api/validation/locations/place/match",
+        json={"text": "לא קיים בכלל", "place_id": "x", "address": "addr"},
+    )
+    assert response.status_code == 404
+
+
 def test_school_resolution_in_a_solve_uses_the_places_list(monkeypatch, tmp_path):
     """End-to-end: a school added via the Places list resolves during solve() instead of
     staying PLACE_UNRESOLVED, confirming session.places is actually wired into the pipeline."""
@@ -2916,6 +3004,88 @@ def test_internal_test_is_scheduled_when_the_meeting_point_is_added_after_upload
     assert len(internal_test_lessons) == 1
     assert internal_test_lessons[0]["student_id"] == "S1"
     assert internal_test_lessons[0]["day"] == 2
+
+
+def test_internal_test_options_on_a_day_the_student_did_submit_are_still_feasible(monkeypatch):
+    """SPEC §6.7/§8 (regression, 2026-11-28 instructor report, follow-up): the matrix-coverage
+    fix above was checked only for a day with *no* regular window at all -- here the student
+    *does* submit that day, with a SCHOOL pickup (not HOME), and offers *two* internal-test
+    options on it. Both must still land in the matrix: `internal_test_pickup_drop_locations`
+    (solver.py) resolves every offered option's own pickup/drop independently of whether a
+    regular candidate already exists that day, so this should already hold -- this test is the
+    actual proof, not just the "no window at all" case."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {
+        normalize("בית ספר לדוגמה"): PlaceEntry(
+            place_id="school-place-id", address="school address", aliases=("בית ספר לדוגמה",),
+        ),
+        normalize(MALL_DISPLAY_NAME): PlaceEntry(
+            place_id="mall-place-id", address="mall address", aliases=(MALL_DISPLAY_NAME,),
+        ),
+    }
+    student = Student(
+        id="S1", name="A", row=2,
+        windows=(Window(day=2, start=870, end=1200, places=(Place.SCHOOL,)),),
+        home_address="some address", school_text="בית ספר לדוגמה",
+    )
+    # A second student with a MALL window, so the mall -- the DOUBLE-rule drop for a SCHOOL
+    # pickup -- is resolved the ordinary way (same real-roster assumption as the sibling test
+    # above); this test is about the day-she-submitted pairing specifically, not the separate
+    # "mall never resolved at all" gap.
+    other_student = Student(
+        id="S2", name="B", row=3,
+        windows=(Window(day=0, start=480, end=600, places=(Place.MALL,)),),
+        home_address="some other address",
+    )
+    session.parsed = ParseResult(students=[student, other_student], issues=[])
+    provider = _FakeProvider()
+    homes, place_texts = resolve_week(provider, session.parsed.students, session.places)
+    session.home_resolutions = homes
+    session.place_resolutions = place_texts
+    session.week_routing = week_routing_from_resolutions(homes, place_texts)
+    session.validation_acknowledged = True
+    session.default_working_hours = {d: WorkingRange(0, 24 * 60) for d in range(5)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+
+    client.post(
+        "/api/places",
+        json={
+            "place_id": "meeting-place-id", "address": "some address",
+            "alias": INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME,
+        },
+    )
+    client.post(
+        "/api/validation/locations/place/alias",
+        json={"text": INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME, "place_id": "meeting-place-id"},
+    )
+    assert session.place_resolutions[normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME)].status \
+        == "verified"
+
+    # Day 2 (Tuesday): she *did* submit this window -- two offered options inside it.
+    add_response = client.post(
+        "/api/internal-tests",
+        json={
+            "student_id": "S1",
+            "options": [{"day": 2, "test_start": 900}, {"day": 2, "test_start": 980}],
+        },
+    )
+    assert add_response.status_code == 200
+    session.driving_tests_confirmed = True
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    review = client.get("/api/review").json()
+
+    assert review["internal_test_failures"] == []
+    internal_test_lessons = [
+        lesson for lesson in review["lessons"] if lesson["lesson_type"] == "INTERNAL_TEST"
+    ]
+    assert len(internal_test_lessons) == 1
+    assert internal_test_lessons[0]["student_id"] == "S1"
+    assert internal_test_lessons[0]["pickup"] == "SCHOOL"
 
 
 def _solve_with_a_driving_test(monkeypatch):

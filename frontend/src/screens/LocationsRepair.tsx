@@ -1,16 +1,21 @@
 import { useEffect, useState } from 'react'
 import {
   editHomeAddress,
+  getPlaces,
   getValidationLocations,
   isError,
   mapPlaceAlias,
+  matchPlace,
   overrideHome,
+  searchPlace,
   selectHomeCandidate,
   setHomePin,
   type ApiResult,
   type Candidate,
   type HomeStatus,
   type LocationsStatus,
+  type PlaceListEntry,
+  type PlaceSearchCandidate,
   type PlaceStatus,
   type StudentLocationStatus,
 } from '../api'
@@ -199,18 +204,61 @@ function HomeRepair({ studentId, home, onUpdated }: RepairProps & {
   )
 }
 
+/** SPEC §5.2/§8 (redesigned 2026-11-28, instructor report): the instructor can't reasonably
+ * type a raw Google place ID. Two ways to fix an unresolved school/mall/meeting-point text
+ * instead, both picking an actual place, never an ID: choose one already in the Places list
+ * (`mapPlaceAlias`, unchanged endpoint), or search by name/address and pick a match
+ * (`matchPlace`, which adds it as a new Places entry or an alias of an existing one,
+ * whichever applies). */
 function PlaceRepair({ place, onUpdated, label }: RepairProps & {
   place: PlaceStatus
   label?: string
 }) {
-  const [placeId, setPlaceId] = useState('')
+  const [existingPlaces, setExistingPlaces] = useState<PlaceListEntry[] | null>(null)
+  const [selectedPlaceId, setSelectedPlaceId] = useState('')
+  const [query, setQuery] = useState('')
+  const [searching, setSearching] = useState(false)
+  const [candidates, setCandidates] = useState<PlaceSearchCandidate[] | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-  async function handleMap() {
+  useEffect(() => {
+    void getPlaces().then((result) => {
+      if (!isError(result)) setExistingPlaces(result.places)
+    })
+  }, [])
+
+  async function handleUseExisting() {
+    if (!selectedPlaceId) return
     setBusy(true)
     setError('')
-    const result = await mapPlaceAlias(place.text, placeId)
+    const result = await mapPlaceAlias(place.text, selectedPlaceId)
+    if (isError(result)) {
+      setError(result.error)
+    } else {
+      onUpdated(result)
+    }
+    setBusy(false)
+  }
+
+  async function handleSearch() {
+    if (!query.trim()) return
+    setSearching(true)
+    setError('')
+    const result = await searchPlace(query.trim())
+    if (isError(result)) {
+      setError(result.error)
+      setCandidates(null)
+    } else {
+      setCandidates(result.candidates)
+    }
+    setSearching(false)
+  }
+
+  async function handlePickCandidate(candidate: PlaceSearchCandidate) {
+    setBusy(true)
+    setError('')
+    const result = await matchPlace(place.text, candidate.place_id, candidate.label)
     if (isError(result)) {
       setError(result.error)
     } else {
@@ -220,22 +268,81 @@ function PlaceRepair({ place, onUpdated, label }: RepairProps & {
   }
 
   return (
-    <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+    <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <WarningIcon size={16} />
         <strong>{label ?? (place.kind === 'SCHOOL' ? 'בית ספר' : 'קניון')} לא מזוהה: {place.text}</strong>
       </div>
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        <input
-          value={placeId}
-          onChange={(event) => setPlaceId(event.target.value)}
-          placeholder="מזהה מקום קיים (Google place ID)"
-          style={{ flex: 1, minWidth: 220 }}
-        />
-        <button type="button" className="btn btn-secondary btn-sm" disabled={busy || !placeId} onClick={() => void handleMap()}>
-          שייך לכתובת שם קיים ברשימת המקומות
-        </button>
+
+      {existingPlaces !== null && existingPlaces.length > 0 && (
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <select
+            value={selectedPlaceId}
+            onChange={(event) => setSelectedPlaceId(event.target.value)}
+            style={{ flex: 1, minWidth: 220 }}
+          >
+            <option value="">-- בחר/י מקום קיים ברשימה --</option>
+            {existingPlaces.map((entry) => (
+              <option key={entry.place_id} value={entry.place_id}>
+                {entry.aliases[0] ?? entry.address} ({entry.address})
+              </option>
+            ))}
+          </select>
+          <button
+            type="button" className="btn btn-secondary btn-sm"
+            disabled={busy || !selectedPlaceId}
+            onClick={() => void handleUseExisting()}
+          >
+            שייך למקום הנבחר
+          </button>
+        </div>
+      )}
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="חיפוש לפי שם או כתובת"
+            style={{ flex: 1, minWidth: 220 }}
+          />
+          <button
+            type="button" className="btn btn-secondary btn-sm"
+            disabled={searching || !query.trim()}
+            onClick={() => void handleSearch()}
+          >
+            חיפוש
+          </button>
+        </div>
+        {candidates !== null && (
+          candidates.length === 0 ? (
+            <span style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>לא נמצאו תוצאות</span>
+          ) : (
+            <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {candidates.map((candidate) => (
+                <li
+                  key={candidate.place_id}
+                  style={{
+                    display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+                    padding: '8px 10px', border: '1px solid var(--color-border)',
+                    borderRadius: 'var(--radius-sm)',
+                  }}
+                >
+                  <MapPinIcon size={14} />
+                  <span style={{ flex: 1 }}>{candidate.label}</span>
+                  <button
+                    type="button" className="btn btn-primary btn-sm" disabled={busy}
+                    onClick={() => void handlePickCandidate(candidate)}
+                  >
+                    בחר/י תוצאה זו
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )
+        )}
       </div>
+
       {error && <p role="alert" className="banner banner-danger">{error}</p>}
     </div>
   )

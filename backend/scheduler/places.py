@@ -11,10 +11,18 @@ screen itself (search, pick a candidate) belongs to M4's frontend, not here.
 """
 
 import json
+import shutil
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 from scheduler.geo_quality import normalize
+
+# SPEC §5.2/§8 (added 2026-11-28, instructor report): save_places overwrites the one real
+# Places list in place, with no version history of its own -- a test that forgets to redirect
+# PLACES_FILE (found twice now) silently destroyed it with no way back. Keeping the last few
+# versions here means an accidental overwrite, from any source, is always recoverable.
+PLACES_BACKUP_KEEP = 10
 
 
 @dataclass(frozen=True)
@@ -58,9 +66,29 @@ def load_places(path: str | Path) -> dict[str, PlaceEntry]:
     return _index(entries)
 
 
-def save_places(path: str | Path, places: dict[str, PlaceEntry]) -> None:
+def _backup_before_overwrite(file: Path, backup_dir: str | Path | None) -> None:
+    """SPEC §5.2/§8 (added 2026-11-28): a timestamped copy of the file *as it stood before this
+    write*, so an accidental overwrite (a test that forgot to redirect PLACES_FILE, or a bad
+    edit) is always recoverable -- a no-op if there's nothing to back up yet (first save ever)
+    or no backup_dir was given (e.g. a test's own isolated temp path). Keeps only the most
+    recent `PLACES_BACKUP_KEEP` backups; older ones are pruned, oldest first."""
+    if backup_dir is None or not file.exists():
+        return
+    backup_dir = Path(backup_dir)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    shutil.copy2(file, backup_dir / f"{file.stem}_{timestamp}{file.suffix}")
+    backups = sorted(backup_dir.glob(f"{file.stem}_*{file.suffix}"), key=lambda p: p.name)
+    for stale in backups[:-PLACES_BACKUP_KEEP]:
+        stale.unlink(missing_ok=True)
+
+
+def save_places(
+    path: str | Path, places: dict[str, PlaceEntry], backup_dir: str | Path | None = None,
+) -> None:
     file = Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
+    _backup_before_overwrite(file, backup_dir)
     file.write_text(
         json.dumps([asdict(e) for e in _entries(places)], ensure_ascii=False, indent=2),
         encoding="utf-8",

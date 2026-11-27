@@ -115,3 +115,42 @@ def test_add_place_rejects_a_place_id_already_in_the_list():
     except ValueError:
         raised = True
     assert raised
+
+
+# --- Backups (SPEC §5.2/§8, added 2026-11-28, instructor report) ---------------------------
+
+
+def test_save_places_backs_up_the_previous_version_first(tmp_path):
+    path = tmp_path / "places.json"
+    backup_dir = tmp_path / "backups"
+    save_places(path, _as_lookup(MALL), backup_dir)  # first save: nothing to back up yet
+    assert not backup_dir.exists() or list(backup_dir.glob("*")) == []
+
+    save_places(path, _as_lookup(MALL, SCHOOL), backup_dir)  # second: backs up the first
+
+    backups = list(backup_dir.glob("places_*.json"))
+    assert len(backups) == 1
+    backed_up = json.loads(backups[0].read_text(encoding="utf-8"))
+    assert [e["place_id"] for e in backed_up] == [MALL.place_id]  # the version *before* SCHOOL
+
+
+def test_save_places_without_a_backup_dir_is_unaffected():
+    # No backup_dir given (e.g. a test's own isolated setup) -- just saves, no error.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        path = f"{tmp}/places.json"
+        save_places(path, _as_lookup(MALL))
+        assert load_places(path)["קניון איילון"] == MALL
+
+
+def test_save_places_prunes_old_backups_beyond_the_keep_limit(tmp_path):
+    from scheduler.places import PLACES_BACKUP_KEEP
+
+    path = tmp_path / "places.json"
+    backup_dir = tmp_path / "backups"
+    for i in range(PLACES_BACKUP_KEEP + 3):
+        places = add_place(_as_lookup(MALL), f"ChIJ_{i}", "addr", f"school {i}")
+        save_places(path, places, backup_dir)
+
+    backups = list(backup_dir.glob("places_*.json"))
+    assert len(backups) == PLACES_BACKUP_KEEP

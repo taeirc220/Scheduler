@@ -49,6 +49,14 @@ PLACES_FILE = Path(os.environ.get(
     "PLACES_FILE", Path(__file__).resolve().parents[2] / "data" / "places.json",
 ))
 
+# SPEC §5.2/§8 (added 2026-11-28, instructor report): a timestamped copy of places.json as it
+# stood right before each overwrite, kept outside the repo tree entirely (same real-data home
+# as C:\SchedulerData's own roster uploads) -- an accidental overwrite (confirmed to have
+# happened twice: a test that forgot to redirect PLACES_FILE) is otherwise unrecoverable, since
+# save_places() has no version history of its own. Overridable the same way, so a test redirects
+# it alongside PLACES_FILE and never touches the real backup folder either.
+PLACES_BACKUP_DIR = Path(os.environ.get("PLACES_BACKUP_DIR", r"C:\SchedulerData\backups"))
+
 # Per-student lesson-type preference (SPEC §5.1/§6.3, 2026-11-11): ID-only and non-personal, so
 # it persists the same way -- same `data/` directory, same .gitignore coverage, overridable for
 # tests via LESSON_TYPE_MODES_FILE.
