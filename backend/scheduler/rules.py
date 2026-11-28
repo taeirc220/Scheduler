@@ -5,13 +5,14 @@ tests all call it. No rule is implemented anywhere else.
 
 Checks, in the order `validate()` runs them: lesson shape (duration and drop place match the
 lesson's type), H1 (window fit), H2 (one car: overlap, chained consistency and leg length,
-unchained gap -- including the same-place handover floor, added 2026-11-25), H3 (per student),
-H8 (max sessions per student per week, added 2026-11-26), H7 (daily session cap, added
-2026-11-25), H4 (locked lessons), H5 (verified location), H6 (working hours), driving tests
-(SPEC §6.x: overlapping tests are an error; a test block outside working hours or a student's
-own window is only a warning -- the licensing office's schedule is fixed, not something the
-instructor controls). `travel_minutes` is required for H2's drive-time checks; a caller that
-doesn't supply it gets every other rule checked, with those skipped.
+unchained gap -- including the same-place handover floor, added 2026-11-25), H9 (at most 2
+consecutive sessions without a real break, added 2026-11-28), H3 (per student), H8 (max
+sessions per student per week, added 2026-11-26), H7 (daily session cap, added 2026-11-25), H4
+(locked lessons), H5 (verified location), H6 (working hours), driving tests (SPEC §6.x:
+overlapping tests are an error; a test block outside working hours or a student's own window is
+only a warning -- the licensing office's schedule is fixed, not something the instructor
+controls). `travel_minutes` is required for H2's drive-time checks; a caller that doesn't supply
+it gets every other rule checked, with those skipped.
 """
 
 import math
@@ -342,6 +343,35 @@ def _check_chain_legs(
     return issues
 
 
+def _check_max_consecutive_without_a_break(
+    schedule: Schedule, settings: Settings,
+) -> list[Issue]:
+    """H9 At most 2 consecutive sessions without a break of at least `handover_break_minutes`
+    (added 2026-11-28): two sessions in a row with a short gap (chained -- gap 0 -- or any other
+    pair under the break floor, e.g. a very short unchained drive) is fine, but a *third* in a
+    row without that break is not -- the gap right after any such pair must be at least
+    `handover_break_minutes`, the same floor a mall handover already guarantees on its own.
+    Reuses that one setting rather than adding a second minimum-gap number: a handover's own
+    gap already counts as "a break" here by construction (it's never under the floor), so this
+    rule only ever bites on a *chained* pair or an unusually short solo drive. Checked as a
+    sliding window of 3 consecutive lessons; one violation per such window, not per day."""
+    issues: list[Issue] = []
+    threshold = settings.handover_break_minutes
+    for day, lessons in _by_day(schedule).items():
+        for first, second, third in zip(lessons, lessons[1:], lessons[2:], strict=False):
+            first_gap = second.start - first.end
+            second_gap = third.start - second.end
+            if first_gap < threshold and second_gap < threshold:
+                issues.append(Issue(
+                    Severity.ERROR, "H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK",
+                    student_id=third.student_id,
+                    detail=f"day {day}: a third session in a row with under "
+                           f"{threshold} min since the previous one -- needs a real break "
+                           f"after 2",
+                ))
+    return issues
+
+
 def _check_locked_lessons(
     schedule: Schedule, locked_lessons: tuple[Lesson, ...] | None,
 ) -> list[Issue]:
@@ -505,6 +535,7 @@ def validate(
 
     issues.extend(_check_overlap(schedule))
     issues.extend(_check_chain_consistency(schedule))
+    issues.extend(_check_max_consecutive_without_a_break(schedule, settings))
     if travel_minutes is not None:
         issues.extend(_check_transfers(schedule, settings, travel_minutes))
         issues.extend(_check_chain_legs(schedule, settings, travel_minutes))

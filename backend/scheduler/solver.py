@@ -818,6 +818,13 @@ def _build_stage1_model(
         n = len(indices)
         start_node, end_node = n, n + 1
         arcs = []
+        # H9 (added 2026-11-28): at most 2 consecutive sessions without a real break -- i.e.
+        # at most one "tight" arc (actual gap under handover_break_minutes) touching any one
+        # node, on either side. tight_into[j]/tight_outof[j] collect every candidate arc's own
+        # "is this specific arc, if used, tight" boolean; summed per node below, after the
+        # pairwise loop, into `sum(tight_into[j]) + sum(tight_outof[j]) <= 1`.
+        tight_into: dict[int, list] = defaultdict(list)
+        tight_outof: dict[int, list] = defaultdict(list)
 
         close = model.NewBoolVar(f"close_d{day}")
         model.Add(close == 1)
@@ -915,6 +922,9 @@ def _build_stage1_model(
                     if overage:
                         tier3_terms.append(overage * adjacent)
                     pair_chain[(global_i, global_j)] = True
+                    # H9: chained means gap 0, always under the break threshold.
+                    tight_outof[local_i].append(adjacent)
+                    tight_into[local_j].append(adjacent)
                 elif gap is not None and not chain_ok:
                     # Only the unchained gap works: being adjacent means driving alone.
                     model.Add(
@@ -929,6 +939,18 @@ def _build_stage1_model(
                     model.Add(idle == 0).OnlyEnforceIf(adjacent.Not())
                     tier4_terms.append(idle)
                     pair_chain[(global_i, global_j)] = False
+                    # H9: the minimum gap alone already clears the break floor (true for any
+                    # real drive, or a handover's own exact handover_break_minutes) -- tight
+                    # only if that minimum is itself under the threshold *and* the solver added
+                    # no padding on top of it.
+                    if gap < settings.handover_break_minutes:
+                        tight = model.NewBoolVar(f"tight_d{day}_{local_i}_{local_j}")
+                        slack = settings.handover_break_minutes - gap
+                        model.Add(idle <= slack - 1).OnlyEnforceIf([adjacent, tight])
+                        model.Add(idle >= slack).OnlyEnforceIf([adjacent, tight.Not()])
+                        model.Add(tight == 0).OnlyEnforceIf(adjacent.Not())
+                        tight_outof[local_i].append(tight)
+                        tight_into[local_j].append(tight)
                 else:
                     # Both are legal: the solver picks freely per pair (H2).
                     chained = model.NewBoolVar(f"chained_d{day}_{local_i}_{local_j}")
@@ -962,6 +984,31 @@ def _build_stage1_model(
                     model.Add(idle == 0).OnlyEnforceIf(unchained_adjacent.Not())
                     tier4_terms.append(idle)
                     pair_chain[(global_i, global_j)] = chained
+                    # H9: tight whenever chained (`both`), or unchained with the minimum gap
+                    # itself under the threshold and no padding added on top (same reasoning
+                    # as the gap-only branch above).
+                    tight_outof[local_i].append(both)
+                    tight_into[local_j].append(both)
+                    if gap < settings.handover_break_minutes:
+                        tight = model.NewBoolVar(f"tight_d{day}_{local_i}_{local_j}")
+                        slack = settings.handover_break_minutes - gap
+                        model.Add(idle <= slack - 1).OnlyEnforceIf(
+                            [adjacent, both.Not(), tight],
+                        )
+                        model.Add(idle >= slack).OnlyEnforceIf(
+                            [adjacent, both.Not(), tight.Not()],
+                        )
+                        model.Add(tight == 0).OnlyEnforceIf(adjacent.Not())
+                        model.Add(tight == 0).OnlyEnforceIf(both)
+                        tight_outof[local_i].append(tight)
+                        tight_into[local_j].append(tight)
+        # H9: a node can be the shared middle of at most one tight connection -- the arc into
+        # it and the arc out of it can't *both* be tight, since AddCircuit guarantees each used
+        # node has exactly one of each, so this sum is naturally 0 or 1 per side already.
+        for local_j in range(n):
+            terms = tight_into[local_j] + tight_outof[local_j]
+            if terms:
+                model.Add(sum(terms) <= 1)
         model.AddCircuit(arcs)
         if cost_aware:
             day_span = model.NewIntVar(0, 24 * 60, f"day_span_{day}")
@@ -1814,6 +1861,14 @@ def _solve_stage2(
     value_terms, tier2_terms, tier3_terms, idle_terms = [], [], [], []
 
     for items in by_day.values():
+        # H9 (added 2026-11-28): tight_by_pos[pos] is the arc *into* items[pos] (from
+        # items[pos-1]) -- 1/0/a bool for whether its realized gap is itself under the break
+        # threshold. Order and chain/unchain nature are fixed here (stage 1 already decided
+        # them), so this is simpler than stage 1's own circuit version: a chained pair is
+        # always tight (gap 0 by construction); an unchained one is never tight once its own
+        # minimum gap alone already clears the threshold (idle can only ever add time, same
+        # reasoning as stage 1), and otherwise depends on how much idle stage 2 actually adds.
+        tight_by_pos: dict[int, object] = {}
         for pos, (idx, cand, _) in enumerate(items):
             upgrade = upgrade_vars[idx]
             if cost_aware:
@@ -1877,6 +1932,7 @@ def _solve_stage2(
                 overage = model.NewIntVar(0, 120, f"overage_{prev_idx}_{idx}")
                 model.AddMaxEquality(overage, [leg_expr - settings.transfer_target_minutes, 0])
                 tier3_terms.append(overage)
+                tight_by_pos[pos] = 1  # H9: chained always means gap 0
             else:
                 gap_expr = gap_base + (gap_dbl - gap_base) * prev_upgrade
                 model.Add(start_vars[idx] >= start_vars[prev_idx] + duration_expr + gap_expr)
@@ -1892,6 +1948,23 @@ def _solve_stage2(
                     idle_terms.append(
                         start_vars[idx] - start_vars[prev_idx] - duration_expr - gap_expr,
                     )
+                # H9: with no upgrade possible any more, gap_base is a plain number here (not a
+                # genuine decision) -- a minimum that alone already clears the break threshold
+                # can never be tight, no matter how stage 2 times it.
+                if gap_base >= settings.handover_break_minutes:
+                    tight_by_pos[pos] = 0
+                else:
+                    tight = model.NewBoolVar(f"tight2_{prev_idx}_{idx}")
+                    threshold = settings.handover_break_minutes
+                    model.Add(
+                        start_vars[idx] <= start_vars[prev_idx] + duration_expr + threshold - 1,
+                    ).OnlyEnforceIf(tight)
+                    model.Add(
+                        start_vars[idx] >= start_vars[prev_idx] + duration_expr + threshold,
+                    ).OnlyEnforceIf(tight.Not())
+                    tight_by_pos[pos] = tight
+        for pos in range(1, len(items) - 1):
+            model.Add(tight_by_pos[pos] + tight_by_pos[pos + 1] <= 1)
 
     day_span_terms = []
     if cost_aware:

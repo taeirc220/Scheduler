@@ -149,3 +149,32 @@ def test_deterministic_across_runs():
     first = greedy_solve(_parsed(student1, student2), _settings(), _fixed_travel(5), locations)
     second = greedy_solve(_parsed(student1, student2), _settings(), _fixed_travel(5), locations)
     assert first.schedule == second.schedule
+
+
+def test_never_chains_a_third_session_in_a_row():
+    """H9 (added 2026-11-28): a third wide-open student, chained greedily like the first two,
+    would be an invalid floor/hint for the real solver's own H9-constrained model -- same
+    reasoning as H7/H8/TRANSITIONING. Three students with the same wide-open window and zero
+    travel time would otherwise all chain back-to-back; the third must be forced to an
+    unchained gap of at least handover_break_minutes instead."""
+    student1 = _student("S1", [Window(0, 0, 1440, (HOME,))])
+    student2 = _student("S2", [Window(0, 0, 1440, (HOME,))])
+    student3 = _student("S3", [Window(0, 0, 1440, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+        ("S3", HOME): _verified(HOME, ":S3"),
+    })
+
+    result = greedy_solve(
+        _parsed(student1, student2, student3), _settings(), _fixed_travel(0), locations,
+    )
+
+    by_student = {lesson.student_id: lesson for lesson in result.schedule.lessons}
+    assert by_student["S2"].chained is True  # the first two still chain as before
+    assert by_student["S3"].chained is False
+    assert by_student["S3"].start - by_student["S2"].end >= 5
+    issues = validate(
+        result.schedule, _parsed(student1, student2, student3), _settings(),
+        travel_minutes=_fixed_travel(0),
+    )
+    assert issues == []

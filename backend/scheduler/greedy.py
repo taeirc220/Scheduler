@@ -34,6 +34,19 @@ def _grid_aligned(value: int, time_step_minutes: int) -> bool:
     return value % time_step_minutes == 0
 
 
+def _was_tight(day_lessons: list[Lesson], settings: Settings) -> bool:
+    """H9 (added 2026-11-28): whether the connection into the day's current last lesson was
+    itself under the break threshold -- chained (gap 0) or an unchained gap that happened to be
+    that short. No lesson, or only one so far, is trivially not tight (nothing to be the third
+    of yet)."""
+    if len(day_lessons) < 2:
+        return False
+    prev, last = day_lessons[-2], day_lessons[-1]
+    if last.chained:
+        return True
+    return last.start - prev.end < settings.handover_break_minutes
+
+
 def _try_append(
     candidate: Candidate,
     day_lessons: list[Lesson],
@@ -42,8 +55,16 @@ def _try_append(
 ) -> Lesson | None:
     """Try to add `candidate` after everything already scheduled that day, chained if that's
     legal and available, else unchained with enough of a gap (H2). Returns None if it doesn't
-    fit -- the caller tries the next candidate or gives up on this request-unit."""
+    fit -- the caller tries the next candidate or gives up on this request-unit.
+
+    H9 (SPEC §6.1, added 2026-11-28): also respects "at most 2 consecutive sessions without a
+    real break" -- a greedy schedule that chained (or packed unusually tight) a third session
+    in a row would be an invalid floor/hint for the real model's own H9-constrained circuit,
+    for the same reason H7/H8/TRANSITIONING already are above. If the connection into the
+    day's last lesson was itself tight, this one is forced unchained with at least
+    `handover_break_minutes`, even overriding an otherwise-legal chain."""
     last = day_lessons[-1] if day_lessons else None
+    must_break = _was_tight(day_lessons, settings)
 
     if last is None:
         start = candidate.earliest_start
@@ -52,7 +73,8 @@ def _try_append(
         chain_start = last.end
         leg = drive_minutes(candidate.pickup, last.drop, travel_minutes, settings)
         can_chain = (
-            last.lesson_type != LessonType.TEST  # SPEC §6.x: never chain into a driving test
+            not must_break
+            and last.lesson_type != LessonType.TEST  # SPEC §6.x: never chain into a test
             and leg is not None
             and leg <= settings.transfer_max_minutes
             and candidate.earliest_start <= chain_start <= candidate.latest_start
@@ -64,7 +86,10 @@ def _try_append(
             drive = drive_minutes(last.drop, candidate.pickup, travel_minutes, settings)
             if drive is None:
                 return None
-            required = last.end + drive + settings.pickup_buffer_minutes
+            minimum_gap = drive + settings.pickup_buffer_minutes
+            if must_break:
+                minimum_gap = max(minimum_gap, settings.handover_break_minutes)
+            required = last.end + minimum_gap
             start = max(candidate.earliest_start, required)
             remainder = start % settings.time_step_minutes
             if remainder != 0:

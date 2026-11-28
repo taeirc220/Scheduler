@@ -1798,3 +1798,53 @@ def test_internal_test_picks_at_most_one_offered_option():
         if lesson.lesson_type == LessonType.INTERNAL_TEST
     ]
     assert len(test_lessons) == 1
+
+
+# --- H9: at most 2 consecutive sessions without a break (added 2026-11-28) -------------------
+
+
+def test_solver_never_produces_three_tight_sessions_in_a_row():
+    """Three students whose windows are each exactly one lesson wide and line up back-to-back
+    with zero slack (480-540, 540-600, 600-660) -- with zero travel time everywhere, chaining
+    (or an unchained arc with no padding) all three is otherwise the obviously best fit. H9
+    forbids it: at most 2 of the 3 can ever be scheduled that tightly packed, and whichever
+    subset the solver does pick must itself be clean of any H9 violation."""
+    s1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    s2 = _student("S2", [Window(0, 540, 600, (HOME,))])
+    s3 = _student("S3", [Window(0, 600, 660, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"),
+        ("S2", HOME): _verified(HOME, ":S2"),
+        ("S3", HOME): _verified(HOME, ":S3"),
+    })
+
+    result = solve(_parsed(s1, s2, s3), _settings(), _fixed_travel(0), locations)
+
+    scheduled_ids = {lesson.student_id for lesson in result.schedule.lessons}
+    assert len(scheduled_ids) <= 2  # all 3, back-to-back with zero slack, is impossible under H9
+    issues = validate(
+        result.schedule, _parsed(s1, s2, s3), _settings(), travel_minutes=_fixed_travel(0),
+    )
+    assert "H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK" not in {i.code for i in issues}
+
+
+def test_solver_schedules_all_three_once_the_middle_window_has_slack():
+    """Same three students, but S2's window is widened by 5 minutes on each side -- enough
+    slack for the solver to land either neighbour's gap at exactly handover_break_minutes
+    instead of 0, so all three fit without ever violating H9."""
+    s1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    s2 = _student("S2", [Window(0, 535, 610, (HOME,))])
+    s3 = _student("S3", [Window(0, 600, 670, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"),
+        ("S2", HOME): _verified(HOME, ":S2"),
+        ("S3", HOME): _verified(HOME, ":S3"),
+    })
+
+    result = solve(_parsed(s1, s2, s3), _settings(), _fixed_travel(0), locations)
+
+    assert {lesson.student_id for lesson in result.schedule.lessons} == {"S1", "S2", "S3"}
+    issues = validate(
+        result.schedule, _parsed(s1, s2, s3), _settings(), travel_minutes=_fixed_travel(0),
+    )
+    assert "H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK" not in {i.code for i in issues}

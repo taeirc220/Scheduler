@@ -510,6 +510,94 @@ def test_different_places_are_not_treated_as_a_handover():
     assert "H2_GAP_TOO_SHORT" not in _codes(issues)
 
 
+# --- H9: at most 2 consecutive sessions without a break (added 2026-11-28) -------------------
+
+
+def test_three_chained_sessions_in_a_row_is_rejected():
+    student1 = _student("S1", [Window(0, 480, 800, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 800, (HOME,))])
+    student3 = _student("S3", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True),
+        _lesson("S3", 0, 600, 660, LessonType.STANDARD, HOME, HOME, chained=True),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student1, student2, student3), _settings(),
+        travel_minutes=_fixed_travel(0),
+    )
+    assert "H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK" in _codes(issues)
+
+
+def test_two_chained_sessions_then_a_real_break_is_fine():
+    student1 = _student("S1", [Window(0, 480, 800, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 800, (HOME,))])
+    student3 = _student("S3", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True),
+        _lesson("S3", 0, 605, 665, LessonType.STANDARD, HOME, HOME),  # exactly 5 min later
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student1, student2, student3), _settings(),
+        travel_minutes=_fixed_travel(0),
+    )
+    assert "H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK" not in _codes(issues)
+
+
+def test_chained_then_a_too_short_unchained_gap_is_also_rejected():
+    """Not just two chains in a row -- any third session, chained or not, that starts under
+    the break threshold after a tight pair violates H9."""
+    student1 = _student("S1", [Window(0, 480, 800, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 800, (HOME,))])
+    student3 = _student("S3", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True),
+        _lesson("S3", 0, 603, 663, LessonType.STANDARD, HOME, HOME),  # only 3 min later
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student1, student2, student3), _settings(),
+        travel_minutes=_fixed_travel(0),
+    )
+    assert "H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK" in _codes(issues)
+
+
+def test_mall_handovers_already_satisfy_the_break_and_never_trigger_h9():
+    """SPEC: "mall handovers already have their 5-minute gap" -- back-to-back handovers, each
+    exactly handover_break_minutes apart, must never trip H9."""
+    mall = Location(MALL, "shared:mall")
+    student1 = _student("S1", [Window(0, 480, 800, (MALL,))])
+    student2 = _student("S2", [Window(0, 480, 800, (MALL,))])
+    student3 = _student("S3", [Window(0, 480, 800, (MALL,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall),
+        _lesson("S2", 0, 545, 605, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall),
+        _lesson("S3", 0, 610, 670, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student1, student2, student3), _settings(),
+        travel_minutes=_fixed_travel(0),
+    )
+    assert "H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK" not in _codes(issues)
+
+
+def test_two_consecutive_lessons_alone_never_trigger_h9():
+    """Needs a third session to even be checkable -- two tightly connected sessions on their
+    own (the end of a day, say) are exactly what the rule allows."""
+    student1 = _student("S1", [Window(0, 480, 800, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME),
+        _lesson("S2", 0, 540, 600, LessonType.STANDARD, HOME, HOME, chained=True),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student1, student2), _settings(),
+        travel_minutes=_fixed_travel(0),
+    )
+    assert "H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK" not in _codes(issues)
+
+
 # --- Transfer classification (SPEC §6.1/H2, added 2026-11-25) --------------------------------
 
 
