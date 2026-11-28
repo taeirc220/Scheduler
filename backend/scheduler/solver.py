@@ -728,8 +728,10 @@ def _build_stage1_model(
     ideal), H8 (max sessions per student per week, added 2026-11-26: a hard `n_s <=
     max_sessions_by_student.get(sid, 1)` per student, folded into the same per-student loop that
     builds the fairness staircase), and the combined fairness tier plus alone-driving/chain-
-    overage/idle/tie-break
-    expressions. Returns `(model, nodes, tier_must_schedule, tier_fairness, tier_sessions,
+    overage/idle/tie-break, and rule A (soft tier_A, added 2026-11-28: minimise days beyond
+    max_days_with_long_break that contain any gap over long_break_minutes, ranked right after
+    fairness and above tier_sessions)
+    expressions. Returns `(model, nodes, tier_must_schedule, tier_fairness, tier_A, tier_sessions,
     tier2, tier3, tier4, tier_tiebreak, pair_chain, greedy_floor_value, greedy_winning,
     greedy_chain_resolved, max_days_by_student, max_k, num_students)` -- `pair_chain` records,
     for every (i, j) pair an adjacency arc was built for, whether being adjacent means chained
@@ -837,6 +839,7 @@ def _build_stage1_model(
     pair_chain: dict[tuple[int, int], object] = {}
     max_idle = 24 * 60  # a day's worth of minutes -- idle can never exceed that
     cost_aware = settings.objective_mode == "cost_aware"
+    long_break_day_vars = []  # rule A: one bool per day, OR of that day's own long-break arcs
 
     for day, indices in by_day.items():
         n = len(indices)
@@ -849,6 +852,7 @@ def _build_stage1_model(
         # pairwise loop, into `sum(tight_into[j]) + sum(tight_outof[j]) <= 1`.
         tight_into: dict[int, list] = defaultdict(list)
         tight_outof: dict[int, list] = defaultdict(list)
+        long_break_terms: list = []  # rule A: this day's own long-break arc booleans
 
         close = model.NewBoolVar(f"close_d{day}")
         model.Add(close == 1)
@@ -975,6 +979,20 @@ def _build_stage1_model(
                         model.Add(tight == 0).OnlyEnforceIf(adjacent.Not())
                         tight_outof[local_i].append(tight)
                         tight_into[local_j].append(tight)
+                    # Rule A (added 2026-11-28): this arc's actual gap is gap (fixed) + idle (the
+                    # objective's own padding on top). If the fixed minimum alone already
+                    # exceeds the threshold, the arc is long whenever used, full stop; otherwise
+                    # it's long only if idle padding pushes the total past the threshold -- the
+                    # same idle-vs-slack reification `tight` above uses, just the opposite side.
+                    if gap > settings.long_break_minutes:
+                        long_break_terms.append(adjacent)
+                    else:
+                        slack_a = settings.long_break_minutes - gap
+                        is_long = model.NewBoolVar(f"longbreak_d{day}_{local_i}_{local_j}")
+                        model.Add(idle <= slack_a).OnlyEnforceIf([adjacent, is_long.Not()])
+                        model.Add(idle >= slack_a + 1).OnlyEnforceIf([adjacent, is_long])
+                        model.Add(is_long == 0).OnlyEnforceIf(adjacent.Not())
+                        long_break_terms.append(is_long)
                 else:
                     # Both are legal: the solver picks freely per pair (H2).
                     chained = model.NewBoolVar(f"chained_d{day}_{local_i}_{local_j}")
@@ -1026,6 +1044,24 @@ def _build_stage1_model(
                         model.Add(tight == 0).OnlyEnforceIf(both)
                         tight_outof[local_i].append(tight)
                         tight_into[local_j].append(tight)
+                    # Rule A: same reification as the gap-only branch above, but gated on
+                    # unchained_adjacent (adjacent AND NOT chained) instead of adjacent alone --
+                    # expressed via [adjacent, both.Not()] rather than negating unchained_adjacent
+                    # itself (an IntVar, not a genuine BoolVar, so it has no .Not()).
+                    if gap > settings.long_break_minutes:
+                        long_break_terms.append(unchained_adjacent)
+                    else:
+                        slack_a = settings.long_break_minutes - gap
+                        is_long = model.NewBoolVar(f"longbreak_d{day}_{local_i}_{local_j}")
+                        model.Add(idle <= slack_a).OnlyEnforceIf(
+                            [adjacent, both.Not(), is_long.Not()],
+                        )
+                        model.Add(idle >= slack_a + 1).OnlyEnforceIf(
+                            [adjacent, both.Not(), is_long],
+                        )
+                        model.Add(is_long == 0).OnlyEnforceIf(adjacent.Not())
+                        model.Add(is_long == 0).OnlyEnforceIf(both)
+                        long_break_terms.append(is_long)
         # H9: a node can be the shared middle of at most one tight connection -- the arc into
         # it and the arc out of it can't *both* be tight, since AddCircuit guarantees each used
         # node has exactly one of each, so this sum is naturally 0 or 1 per side already.
@@ -1033,6 +1069,13 @@ def _build_stage1_model(
             terms = tight_into[local_j] + tight_outof[local_j]
             if terms:
                 model.Add(sum(terms) <= 1)
+        # Rule A: this day has a long break iff any of its own long-break arcs is actually used.
+        day_has_long_break = model.NewBoolVar(f"long_break_day_{day}")
+        if long_break_terms:
+            model.AddMaxEquality(day_has_long_break, long_break_terms)
+        else:
+            model.Add(day_has_long_break == 0)
+        long_break_day_vars.append(day_has_long_break)
         model.AddCircuit(arcs)
         if cost_aware:
             day_span = model.NewIntVar(0, 24 * 60, f"day_span_{day}")
@@ -1138,6 +1181,18 @@ def _build_stage1_model(
     if exception_day_vars:
         model.Add(sum(exception_day_vars) <= settings.max_days_at_exception)
     tier_sessions = sum(excess_terms) if excess_terms else 0
+
+    # Rule A (SPEC §6.1, added 2026-11-28): minimise days-with-a-long-break beyond
+    # max_days_with_long_break (1), ranked right after fairness/must-schedule, above
+    # tier_sessions (see Settings.long_break_minutes docstring).
+    tier_A = 0
+    if long_break_day_vars:
+        long_break_day_count = sum(long_break_day_vars)
+        long_break_excess = model.NewIntVar(0, len(long_break_day_vars), "long_break_excess")
+        model.AddMaxEquality(
+            long_break_excess, [long_break_day_count - settings.max_days_with_long_break, 0],
+        )
+        tier_A = long_break_excess
 
     # Combined fairness tier (no per-k reification): y[s,k] <= y[s,k-1] (a monotonic
     # "staircase" per student) and sum_k y[s,k] <= n_s (that student's own scheduled count).
@@ -1271,7 +1326,7 @@ def _build_stage1_model(
     )
 
     return (
-        model, nodes, tier_must_schedule, tier_fairness, tier_sessions,
+        model, nodes, tier_must_schedule, tier_fairness, tier_A, tier_sessions,
         sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier_tiebreak, pair_chain,
         greedy_floor_value, greedy_winning, greedy_chain_resolved,
         max_days_by_student, max_k, num_students,
@@ -1459,6 +1514,7 @@ class _Stage1FairnessResult:
     max_days_by_student: dict[str, int]
     max_k: int
     num_students: int
+    tier_A: cp_model.LinearExpr
     tier_sessions: cp_model.LinearExpr
     tier2: cp_model.LinearExpr
     tier3: cp_model.LinearExpr
@@ -1564,8 +1620,8 @@ def _solve_stage1(
     def run_fairness_tier(
         greedy_lessons: tuple[Lesson, ...], cost_floor_value: int | None = None,
     ) -> _Stage1FairnessResult:
-        model, nodes, tier_must_schedule, tier_fairness, tier_sessions, tier2, tier3, tier4, \
-            tier_tiebreak, pair_chain, greedy_floor_value, greedy_winning, \
+        model, nodes, tier_must_schedule, tier_fairness, tier_A, tier_sessions, tier2, tier3, \
+            tier4, tier_tiebreak, pair_chain, greedy_floor_value, greedy_winning, \
             greedy_chain_resolved, max_days_by_student, max_k, num_students = (
                 _build_stage1_model(
                     standard_candidates, settings, travel_minutes, locked_lessons,
@@ -1612,7 +1668,7 @@ def _solve_stage1(
             result=result, winning=winning, chain_resolved=chain_resolved, model=model,
             nodes=nodes, pair_chain=pair_chain, used_greedy_floor=used_greedy_floor,
             max_days_by_student=max_days_by_student, max_k=max_k, num_students=num_students,
-            tier_sessions=tier_sessions, tier2=tier2, tier3=tier3, tier4=tier4,
+            tier_A=tier_A, tier_sessions=tier_sessions, tier2=tier2, tier3=tier3, tier4=tier4,
             tier_tiebreak=tier_tiebreak,
         )
 
@@ -1691,11 +1747,13 @@ def _solve_stage1(
         # stay legacy-only (cost_aware already folds those into its own combined objective).
         remaining_tiers = (
             (
+                (chosen.tier_A, True, None),
                 (chosen.tier_sessions, True, None),
                 (chosen.tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
             )
             if settings.objective_mode == "cost_aware"
             else (
+                (chosen.tier_A, True, None),
                 (chosen.tier_sessions, True, None),
                 (chosen.tier2, True, None), (chosen.tier3, True, None),
                 (chosen.tier4, True, None),

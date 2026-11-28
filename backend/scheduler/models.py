@@ -208,6 +208,15 @@ class Settings:
     max_sessions_per_day: int = 7
     max_sessions_per_day_exception: int = 8
     max_days_at_exception: int = 1
+    # Rule A (SPEC §6.1, added 2026-11-28). Soft: minimise the number of days beyond
+    # max_days_with_long_break (1) that contain any gap longer than long_break_minutes (30)
+    # between two sessions (a chained leg is never long; a same-place handover almost never is).
+    # Ranked right after fairness/must-schedule, above ideal_sessions_per_day's own spreading
+    # tier (tier_sessions) -- so the solver would rather add a 7th session on a day than let a
+    # second day acquire a long break, but would rather spread sessions than let a break grow
+    # long in the first place.
+    long_break_minutes: int = 30
+    max_days_with_long_break: int = 1
     # Display-only (SPEC §10, added 2026-11-26): a solo drive longer than this many minutes is
     # highlighted in red on the Review screen and in the export's "נסיעה לבד לפני האיסוף" column
     # -- never a rule, just a visual flag for the instructor to notice a long alone-drive.

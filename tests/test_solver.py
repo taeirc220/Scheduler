@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import zlib
+from collections import defaultdict
 from pathlib import Path
 
 import pytest
@@ -1426,8 +1427,8 @@ def test_a_test_node_never_offers_a_chained_arc_even_when_chaining_would_otherwi
     test_lesson = scheduler.solver._test_lesson(test, settings, mall)
 
     (
-        _model, nodes, _tier_must_schedule, _tier_fairness, _tier_sessions, _tier2, _tier3,
-        _tier4, _tier_tiebreak, pair_chain, _greedy_floor_value, _greedy_winning,
+        _model, nodes, _tier_must_schedule, _tier_fairness, _tier_A, _tier_sessions, _tier2,
+        _tier3, _tier4, _tier_tiebreak, pair_chain, _greedy_floor_value, _greedy_winning,
         _greedy_chain_resolved, _max_days_by_student, _max_k, _num_students,
     ) = scheduler.solver._build_stage1_model(
         candidates, settings, _fixed_travel(0), (test_lesson,),
@@ -1848,6 +1849,51 @@ def test_solver_schedules_all_three_once_the_middle_window_has_slack():
         result.schedule, _parsed(s1, s2, s3), _settings(), travel_minutes=_fixed_travel(0),
     )
     assert "H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK" not in {i.code for i in issues}
+
+
+# --- Rule A: at most one day a week may have a gap over long_break_minutes (added 2026-11-28) --
+
+
+def test_solver_closes_one_of_two_forced_long_gaps_with_a_flexible_student():
+    """Day 0 (S1 480-540, S2 605-665) and day 1 (S4 480-540, S5 605-665) each have their own
+    forced 65-minute gap, unavoidable no matter what (rule A can't undo a window-forced gap --
+    it only tolerates up to max_days_with_long_break=1 for free). S3 is flexible across three
+    options: close day 0's gap (541-601, home), close day 1's gap (same window shape), or sit
+    alone on day 2 and close neither. Closing one gap leaves exactly 1 long-break day (allowed
+    for free); closing neither leaves 2 (rule A's own excess tier, ranked above tier_sessions,
+    must push the solver away from that) -- with zero travel cost everywhere, nothing else
+    distinguishes the three options, so rule A alone must be what picks one of the first two."""
+    # S3's own candidate on day 0/1 (545-605) leaves a 5-minute gap on each side of her --
+    # exactly handover_break_minutes, so neither gap counts as "tight" under H9 (which would
+    # otherwise forbid 3 back-to-back tight sessions) and neither is a long break either.
+    s1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    s2 = _student("S2", [Window(0, 610, 670, (HOME,))])
+    s4 = _student("S4", [Window(1, 480, 540, (HOME,))])
+    s5 = _student("S5", [Window(1, 610, 670, (HOME,))])
+    s3 = _student("S3", [
+        Window(0, 545, 605, (HOME,)), Window(1, 545, 605, (HOME,)), Window(2, 0, 1440, (HOME,)),
+    ], max_sessions_per_week=1)  # one lesson only -- forces a choice of exactly one day
+    locations = _locations({
+        (sid, HOME): _verified(HOME, f":{sid}") for sid in ("S1", "S2", "S3", "S4", "S5")
+    })
+
+    result = solve(_parsed(s1, s2, s3, s4, s5), _settings(), _fixed_travel(0), locations)
+
+    scheduled_ids = {lesson.student_id for lesson in result.schedule.lessons}
+    assert scheduled_ids == {"S1", "S2", "S3", "S4", "S5"}
+    by_day: dict[int, list] = defaultdict(list)
+    for lesson in result.schedule.lessons:
+        by_day[lesson.day].append(lesson)
+    long_break_days = 0
+    for lessons in by_day.values():
+        lessons.sort(key=lambda lesson: lesson.start)
+        for prev, nxt in zip(lessons, lessons[1:]):
+            if nxt.start - prev.end > 30:
+                long_break_days += 1
+                break
+    assert long_break_days == 1  # rule A tolerates exactly 1, but no more, given the choice
+    s3_lesson = next(l for l in result.schedule.lessons if l.student_id == "S3")
+    assert s3_lesson.day in (0, 1)  # must close one of the two gaps, not sit it out on day 2
 
 
 # --- H10: an internal test's own session must contain its fixed test time (added 2026-11-29,
