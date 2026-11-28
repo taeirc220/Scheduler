@@ -30,7 +30,7 @@ from scheduler.models import (
 )
 from scheduler.places import PlaceEntry
 from scheduler.routing import INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME, HomeResolution
-from scheduler.rules import TravelMinutes, transfer_info
+from scheduler.rules import TravelMinutes, internal_test_option_for_lesson, transfer_info
 
 # Bare day names (no "יום" prefix -- that's its own column), Sunday first, matching DAY_HEADERS'
 # own order (SPEC §4).
@@ -294,6 +294,8 @@ def _messages_sheet(
     students: list[Student], places_by_id: dict[str, PlaceEntry],
     driving_tests: tuple[DrivingTest, ...] = (),
     internal_tests: tuple[InternalTest, ...] = (),
+    travel_minutes: TravelMinutes | None = None,
+    meeting_point: Location | None = None,
 ) -> None:
     """A ready-to-copy Hebrew message per student listing their lessons this week -- the
     instructor sends these manually (SPEC §8's Q14 decision: v1 never sends anything itself).
@@ -306,8 +308,8 @@ def _messages_sheet(
     tests_by_student: dict[str, DrivingTest] = {
         sid: test for test in driving_tests for sid in test.student_ids
     }
-    internal_test_options_by_student: dict[str, tuple] = {
-        test.student_id: test.options for test in internal_tests
+    internal_tests_by_student: dict[str, InternalTest] = {
+        test.student_id: test for test in internal_tests
     }
     for student in sorted(students, key=lambda s: s.name):
         lessons = sorted(
@@ -326,10 +328,16 @@ def _messages_sheet(
         for lesson in lessons:
             lesson_date = (week_start + timedelta(days=lesson.day)).strftime("%d/%m")
             if lesson.lesson_type == LessonType.INTERNAL_TEST:
-                # SPEC §6.7: the exact test time, not the session's own start/end -- recovered
-                # from this student's offered options the same way review()'s own display does.
-                options = internal_test_options_by_student.get(student.id, ())
-                option = next((o for o in options if o.day == lesson.day), None)
+                # SPEC §6.7/§8 (fixed 2026-11-29, instructor report): the exact test time, not
+                # the session's own start/end -- disambiguated by each offered option's own
+                # feasible start window (internal_test_option_for_lesson, solver.py), not just
+                # matching by day, which is ambiguous whenever 2+ options share a day.
+                internal_test = internal_tests_by_student.get(student.id)
+                option = (
+                    internal_test_option_for_lesson(
+                        internal_test, lesson, settings, meeting_point, travel_minutes,
+                    ) if internal_test is not None and travel_minutes is not None else None
+                )
                 test_time = _format_time(option.test_start) if option is not None else ""
                 lines.append(
                     f"טסט פנימי ביום {_DAY_NAMES[lesson.day]} ({lesson_date}) ב-{test_time}, "
@@ -492,6 +500,7 @@ def build_workbook(
     generated_at: str,
     driving_tests: tuple[DrivingTest, ...] = (),
     internal_tests: tuple[InternalTest, ...] = (),
+    internal_test_meeting_point: Location | None = None,
 ) -> bytes:
     """The full export workbook (SPEC §10): one sheet per artifact, all RTL. Pure function --
     every input explicit, so this is testable without a running session."""
@@ -519,7 +528,7 @@ def build_workbook(
     )
     _messages_sheet(
         workbook, result.schedule, settings, week_start, parsed.students, places_by_id,
-        driving_tests, internal_tests,
+        driving_tests, internal_tests, travel_minutes, internal_test_meeting_point,
     )
     _day_metrics_sheet(workbook, compute_week_metrics(result.schedule, settings, travel_minutes))
     _run_details_sheet(

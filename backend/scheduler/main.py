@@ -57,7 +57,13 @@ from scheduler.routing import (
     sync_week_coordinates,
     week_routing_from_resolutions,
 )
-from scheduler.rules import TravelMinutes, drive_minutes, transfer_info, validate
+from scheduler.rules import (
+    TravelMinutes,
+    drive_minutes,
+    internal_test_option_for_lesson,
+    transfer_info,
+    validate,
+)
 from scheduler.session import (
     FAIRNESS_STATE_FILE,
     LESSON_TYPE_MODES_FILE,
@@ -848,6 +854,8 @@ def _effective_parsed() -> ParseResult:
 def _schedule_has_rule_violations(
     schedule: Schedule, parsed: ParseResult, settings: Settings,
     travel_minutes: TravelMinutes | None, driving_tests: tuple[DrivingTest, ...] = (),
+    internal_tests: tuple[InternalTest, ...] = (),
+    internal_test_meeting_point: Location | None = None,
 ) -> bool:
     """A final safety net, not a second rule implementation (CLAUDE.md): the solver trusts its
     own constraints by construction and never calls validate() on its own output -- but one
@@ -860,7 +868,10 @@ def _schedule_has_rule_violations(
     the caller must refuse the result outright (never show it in Review or export) when this
     returns True -- logging alone, as it used to, let an instructor-facing H6 violation through
     silently."""
-    issues = validate(schedule, parsed, settings, travel_minutes, driving_tests=driving_tests)
+    issues = validate(
+        schedule, parsed, settings, travel_minutes, driving_tests=driving_tests,
+        internal_tests=internal_tests, internal_test_meeting_point=internal_test_meeting_point,
+    )
     errors = [i for i in issues if i.severity == Severity.ERROR]
     if errors:
         logging.error(
@@ -1028,6 +1039,7 @@ def _run_solve(
         )
         if _schedule_has_rule_violations(
             session.solve_result.schedule, parsed, settings, travel_minutes, driving_tests,
+            internal_tests, meeting_point,
         ):
             session.solve_result = None
             session.solve_error = "SCHEDULE_RULE_VIOLATION"
@@ -1166,23 +1178,30 @@ def _previous_by_lesson(schedule: Schedule) -> dict[int, Lesson | None]:
     return previous
 
 
-def _internal_test_start_for(lesson: Lesson) -> int | None:
-    """SPEC §6.7: the fixed test start, recovered from the session's own offered options (the
-    lesson itself only carries the session's start, not the test's) -- always exactly the
-    matching option's test_start by construction (build_internal_test_candidates), never
-    something to recompute."""
-    for test in session.internal_tests:
-        if test.student_id != lesson.student_id:
-            continue
-        for option in test.options:
-            if option.day == lesson.day:
-                return option.test_start
-    return None
+def _internal_test_start_for(
+    lesson: Lesson, settings: Settings, meeting_point: Location | None,
+    travel_minutes: TravelMinutes,
+) -> int | None:
+    """SPEC §6.7/§8 (fixed 2026-11-29, instructor report -- critical display bug): the fixed
+    test start, recovered from the session's own offered options -- matching by day alone
+    (the original approach) is ambiguous whenever a student has 2+ offered options the same
+    day, and once showed one option's test_start on a session whose solved start/end only
+    actually fit a *different* same-day option, putting the displayed test time outside the
+    session's own span. `internal_test_option_for_lesson` (solver.py) disambiguates by each
+    option's own feasible start window instead."""
+    test = next(
+        (t for t in session.internal_tests if t.student_id == lesson.student_id), None,
+    )
+    if test is None:
+        return None
+    option = internal_test_option_for_lesson(test, lesson, settings, meeting_point, travel_minutes)
+    return option.test_start if option else None
 
 
 def _lesson_dict(
     lesson: Lesson, previous: Lesson | None, places_by_id: dict[str, PlaceEntry],
     settings: Settings, travel_minutes: TravelMinutes,
+    meeting_point: Location | None = None,
 ) -> dict:
     if previous is None:
         transfer_kind, chained_drive_minutes, solo_drive_minutes = None, None, None
@@ -1214,7 +1233,10 @@ def _lesson_dict(
         ),
         # SPEC §6.7 (added 2026-11-27): "טסט פנימי" display -- the fixed test time and meeting
         # point, None for every other lesson.
-        "internal_test_start": _internal_test_start_for(lesson) if is_internal_test else None,
+        "internal_test_start": (
+            _internal_test_start_for(lesson, settings, meeting_point, travel_minutes)
+            if is_internal_test else None
+        ),
         "internal_test_meeting_point_label": (
             INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME if is_internal_test else None
         ),
@@ -1370,6 +1392,10 @@ def review() -> dict:
         session.week_routing.travel_minutes if session.week_routing
         else (lambda origin, destination: None)
     )
+    meeting_point_resolution = session.place_resolutions.get(
+        normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME),
+    )
+    meeting_point = meeting_point_resolution.location() if meeting_point_resolution else None
     previous_by_lesson = _previous_by_lesson(result.schedule)
     return {
         **_solve_result_dict(),
@@ -1377,6 +1403,7 @@ def review() -> dict:
         "lessons": [
             _lesson_dict(
                 lesson, previous_by_lesson[id(lesson)], places_by_id, settings, travel_minutes,
+                meeting_point,
             )
             for lesson in result.schedule.lessons
         ],
@@ -1437,6 +1464,12 @@ def export_workbook() -> Response:
         datetime.now().isoformat(timespec="seconds"),
         tuple(session.driving_tests),
         tuple(session.internal_tests),
+        (
+            session.place_resolutions[normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME)]
+            .location()
+            if normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME) in session.place_resolutions
+            else None
+        ),
     )
     return Response(
         content=data,
@@ -1709,9 +1742,14 @@ def _validate_edit(schedule: Schedule) -> list[Issue]:
     student's window)."""
     settings = Settings(working_hours=_effective_working_hours())
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
+    meeting_point_resolution = session.place_resolutions.get(
+        normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME),
+    )
+    meeting_point = meeting_point_resolution.location() if meeting_point_resolution else None
     return validate(
         schedule, _effective_parsed(), settings, travel_minutes,
         driving_tests=tuple(session.driving_tests),
+        internal_tests=tuple(session.internal_tests), internal_test_meeting_point=meeting_point,
     )
 
 

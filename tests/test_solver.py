@@ -32,7 +32,7 @@ from scheduler.models import (
     WorkingRange,
 )
 from scheduler.parser import parse_workbook
-from scheduler.rules import validate
+from scheduler.rules import internal_test_option_for_lesson, validate
 from scheduler.solver import (
     _hit_wall_clock_cap,
     build_candidates,
@@ -1848,3 +1848,50 @@ def test_solver_schedules_all_three_once_the_middle_window_has_slack():
         result.schedule, _parsed(s1, s2, s3), _settings(), travel_minutes=_fixed_travel(0),
     )
     assert "H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK" not in {i.code for i in issues}
+
+
+# --- H10: an internal test's own session must contain its fixed test time (added 2026-11-29,
+# instructor report -- critical bug: the solved session and the displayed/stored test time
+# came from two different offered options when a student had several on the same day) -------
+
+
+def test_internal_test_with_several_same_day_options_matches_its_own_chosen_one():
+    """Several offered options on the same day -- whichever one solve() actually uses, its own
+    test_start must fall inside the session it produced (internal_test_option_for_lesson,
+    rules.py), and validate() must report no H10 violation."""
+    student = _student("S1", [Window(1, 0, 1440, (HOME,))])
+    meeting_point = _verified(MALL, ":meeting")
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S1", MALL): _verified(MALL, ":drop"),
+    })
+    travel = _travel_table({
+        (f"{HOME.value}:S1", f"{MALL.value}:meeting"): 10,
+        (f"{MALL.value}:meeting", f"{MALL.value}:drop"): 10,
+    })
+    test = InternalTest("S1", (
+        InternalTestOption(day=1, test_start=900),
+        InternalTestOption(day=1, test_start=980),
+        InternalTestOption(day=1, test_start=1050),
+    ))
+
+    result = solve(
+        _parsed(student), _settings(), travel, locations,
+        internal_tests=(test,), internal_test_meeting_point=meeting_point,
+    )
+
+    test_lessons = [
+        lesson for lesson in result.schedule.lessons
+        if lesson.lesson_type == LessonType.INTERNAL_TEST
+    ]
+    assert len(test_lessons) == 1
+    lesson = test_lessons[0]
+    option = internal_test_option_for_lesson(test, lesson, _settings(), meeting_point, travel)
+    assert option is not None  # the chosen session must match exactly one offered option
+    assert lesson.start + 10 <= option.test_start  # start + drive(pickup, meeting) <= T
+    assert option.test_start + 25 + 10 <= lesson.end  # T + 25 + drive(meeting, drop) <= end
+
+    issues = validate(
+        result.schedule, _parsed(student), _settings(), travel_minutes=travel,
+        internal_tests=(test,), internal_test_meeting_point=meeting_point,
+    )
+    assert not any(i.code.startswith("H10_") for i in issues)

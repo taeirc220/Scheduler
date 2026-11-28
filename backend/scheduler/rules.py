@@ -11,8 +11,9 @@ sessions per student per week, added 2026-11-26), H7 (daily session cap, added 2
 (locked lessons), H5 (verified location), H6 (working hours), driving tests (SPEC §6.x:
 overlapping tests are an error; a test block outside working hours or a student's own window is
 only a warning -- the licensing office's schedule is fixed, not something the instructor
-controls). `travel_minutes` is required for H2's drive-time checks; a caller that doesn't supply
-it gets every other rule checked, with those skipped.
+controls), H10 (an internal test's own session must actually contain its fixed test time, added
+2026-11-29). `travel_minutes` is required for H2's drive-time checks and H10; a caller that
+doesn't supply it gets every other rule checked, with those skipped.
 """
 
 import math
@@ -21,6 +22,8 @@ from collections.abc import Callable
 
 from scheduler.models import (
     DrivingTest,
+    InternalTest,
+    InternalTestOption,
     Issue,
     Lesson,
     LessonType,
@@ -504,6 +507,101 @@ def _check_test_bounds(
     return issues
 
 
+def internal_test_option_for_lesson(
+    test: InternalTest,
+    lesson: Lesson,
+    settings: Settings,
+    meeting_point: Location | None,
+    travel_minutes: TravelMinutes,
+) -> InternalTestOption | None:
+    """SPEC §6.7/§8 (added 2026-11-29, instructor report -- critical display bug): which
+    offered option a *solved* INTERNAL_TEST lesson actually came from. Matching by day alone
+    is ambiguous whenever a student has 2+ offered options the same day: both the review
+    screen and the export's messages sheet once did exactly that, each showing one option's
+    test_start on a session whose solved start/end only actually fit a *different*, same-day
+    option -- putting the displayed test time outside the session's own span. Uses the
+    lesson's own already-resolved `pickup`/`drop` directly (no need to re-derive them via
+    `location_for` -- every option on the same day shares the same pickup/drop, only the
+    test's own time differs), so `pre`/`post` are computed once. Each option's own
+    [earliest_start, latest_start] window is then a simple shift of any other same-day
+    option's by their test_start difference, so at most one actually contains the lesson's own
+    solved start; `None` only if none does (shouldn't happen for a lesson the solver itself
+    produced from this test) or `meeting_point`/travel data is unavailable. Lives here, not in
+    solver.py, so `_check_internal_test_bounds` below (and solver.py, which imports it back)
+    can share the one implementation without a circular import."""
+    if meeting_point is None:
+        return None
+    lesson_minutes = settings.internal_test_lesson_minutes
+    pre = drive_minutes(lesson.pickup, meeting_point, travel_minutes, settings)
+    post = drive_minutes(meeting_point, lesson.drop, travel_minutes, settings)
+    if pre is None or post is None or pre + post > lesson_minutes:
+        return None
+    for option in test.options:
+        if option.day != lesson.day:
+            continue
+        earliest_start = option.test_start - (lesson_minutes - post)
+        remainder = earliest_start % settings.time_step_minutes
+        if remainder != 0:
+            earliest_start += settings.time_step_minutes - remainder
+        latest_start = option.test_start - pre
+        if earliest_start <= lesson.start <= latest_start:
+            return option
+    return None
+
+
+def _check_internal_test_bounds(
+    schedule: Schedule, internal_tests: tuple[InternalTest, ...], settings: Settings,
+    travel_minutes: TravelMinutes | None, meeting_point: Location | None,
+) -> list[Issue]:
+    """SPEC §6.7/§8 (added 2026-11-29, instructor report -- critical bug): the test itself must
+    actually fall inside its own session -- `start + drive(pickup, meeting point) <= T` and
+    `T + internal_test_duration_minutes + drive(meeting point, drop) <= end` -- found violated
+    once by a stored/displayed test time that came from a *different* offered option than the
+    one the solved session's own start/end actually matched (`internal_test_option_for_lesson`
+    above now makes that pairing unambiguous, but this check guards the invariant itself,
+    independent of any display code ever getting the pairing right). Duration
+    (`end - start == internal_test_total_minutes`) is already covered generically by
+    `_check_lesson_shape`'s H1_SHAPE_DURATION; overlap with any other lesson is already
+    covered by `_check_overlap` -- neither is re-checked here."""
+    if travel_minutes is None or not internal_tests:
+        return []
+    tests_by_student = {test.student_id: test for test in internal_tests}
+    issues: list[Issue] = []
+    for lesson in schedule.lessons:
+        if lesson.lesson_type != LessonType.INTERNAL_TEST:
+            continue
+        test = tests_by_student.get(lesson.student_id)
+        if test is None:
+            continue
+        option = internal_test_option_for_lesson(
+            test, lesson, settings, meeting_point, travel_minutes,
+        )
+        if option is None:
+            issues.append(Issue(
+                Severity.ERROR, "H10_INTERNAL_TEST_OPTION_MISMATCH", student_id=lesson.student_id,
+                detail=f"day {lesson.day}: session {lesson.start}-{lesson.end} matches none of "
+                       "the offered options",
+            ))
+            continue
+        pre = drive_minutes(lesson.pickup, meeting_point, travel_minutes, settings)
+        post = drive_minutes(meeting_point, lesson.drop, travel_minutes, settings)
+        test_start = option.test_start
+        test_end = test_start + settings.internal_test_duration_minutes
+        if pre is None or lesson.start + pre > test_start:
+            issues.append(Issue(
+                Severity.ERROR, "H10_INTERNAL_TEST_BOUNDS", student_id=lesson.student_id,
+                detail=f"day {lesson.day}: not enough time from the session's start "
+                       f"({lesson.start}) to the test ({test_start})",
+            ))
+        if post is None or test_end + post > lesson.end:
+            issues.append(Issue(
+                Severity.ERROR, "H10_INTERNAL_TEST_BOUNDS", student_id=lesson.student_id,
+                detail=f"day {lesson.day}: not enough time from the test's end ({test_end}) "
+                       f"to the session's end ({lesson.end})",
+            ))
+    return issues
+
+
 def validate(
     schedule: Schedule,
     parsed: ParseResult,
@@ -511,6 +609,8 @@ def validate(
     travel_minutes: TravelMinutes | None = None,
     locked_lessons: tuple[Lesson, ...] | None = None,
     driving_tests: tuple[DrivingTest, ...] = (),
+    internal_tests: tuple[InternalTest, ...] = (),
+    internal_test_meeting_point: Location | None = None,
 ) -> list[Issue]:
     """Check every hard constraint (SPEC §6.1). Returns one `Issue` per violation; an empty list
     means the schedule is valid. `travel_minutes` is required for the H2 transfer checks; without
@@ -547,6 +647,9 @@ def validate(
     issues.extend(_check_working_hours(schedule, settings))
     issues.extend(_check_test_overlap(driving_tests, settings))
     issues.extend(_check_test_bounds(driving_tests, parsed, settings))
+    issues.extend(_check_internal_test_bounds(
+        schedule, internal_tests, settings, travel_minutes, internal_test_meeting_point,
+    ))
 
     # Deterministic order (CLAUDE.md): same input and settings always give the same issue list,
     # regardless of dict/set iteration order inside the individual checks above.

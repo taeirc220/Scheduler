@@ -10,6 +10,8 @@ from pathlib import Path
 from scheduler.models import (
     DayHours,
     DrivingTest,
+    InternalTest,
+    InternalTestOption,
     Issue,
     Lesson,
     LessonType,
@@ -24,7 +26,7 @@ from scheduler.models import (
     WorkingRange,
 )
 from scheduler.parser import parse_workbook
-from scheduler.rules import validate
+from scheduler.rules import internal_test_option_for_lesson, validate
 
 HOME = Place.HOME
 MALL = Place.MALL
@@ -1101,6 +1103,107 @@ def test_internal_test_cannot_be_chained_out_of():
     )
     issues = validate(Schedule((test_lesson, after)), _parsed(student1, student2), _settings())
     assert "H2_INTERNAL_TEST_NEVER_CHAINED" in _codes(issues)
+
+
+# --- H10: an internal test's own session must contain its fixed test time (added 2026-11-29,
+# instructor report -- critical bug: a session shown with the test after it ended) ------------
+
+
+def _travel_table(table):
+    return lambda origin, destination: table.get((origin.key, destination.key))
+
+
+def test_internal_test_option_for_lesson_disambiguates_same_day_options():
+    """The exact bug: two offered options the same day (15:00 and 16:20) -- a session that
+    structurally only fits the 15:00 one must never be matched to the 16:20 one just because
+    it comes first/last in the tuple."""
+    home = Location(Place.HOME, "home:S1")
+    meeting = Location(Place.MALL, "place:meeting")
+    mall = Location(Place.MALL, "place:mall")
+    travel = _travel_table({
+        ("home:S1", "place:meeting"): 30, ("place:meeting", "place:mall"): 45,
+    })
+    test = InternalTest("S1", (
+        InternalTestOption(day=2, test_start=900),  # 15:00
+        InternalTestOption(day=2, test_start=980),  # 16:20
+    ))
+    # 14:30-16:10 (870-970): only the 15:00 option's window (pre=30, post=45, so
+    # [earliest 870, latest 870]) actually contains this session's start.
+    lesson = Lesson(
+        student_id="S1", day=2, start=870, end=970, lesson_type=LessonType.INTERNAL_TEST,
+        pickup=home, drop=mall,
+    )
+    option = internal_test_option_for_lesson(test, lesson, _settings(), meeting, travel)
+    assert option is not None
+    assert option.test_start == 900
+
+
+def _internal_test_lesson(student_id, day, start, pickup, drop):
+    return Lesson(
+        student_id=student_id, day=day, start=start, end=start + 100,
+        lesson_type=LessonType.INTERNAL_TEST, pickup=pickup, drop=drop,
+    )
+
+
+def test_internal_test_bounds_pass_for_a_consistent_session():
+    home = Location(Place.HOME, "home:S1")
+    meeting = Location(Place.MALL, "place:meeting")
+    mall = Location(Place.MALL, "place:mall")
+    travel = _travel_table({
+        ("home:S1", "place:meeting"): 30, ("place:meeting", "place:mall"): 45,
+    })
+    student = _student("S1", [Window(2, 0, 1440, (Place.HOME,))])
+    lesson = _internal_test_lesson("S1", 2, 870, home, mall)  # 14:30-16:10, test at 15:00
+    test = InternalTest("S1", (InternalTestOption(day=2, test_start=900),))
+
+    issues = validate(
+        Schedule((lesson,)), _parsed(student), _settings(), travel_minutes=travel,
+        internal_tests=(test,), internal_test_meeting_point=meeting,
+    )
+    assert not any(i.code.startswith("H10_") for i in issues)
+
+
+def test_internal_test_bounds_reject_a_test_time_after_the_session_ends():
+    """The actual reported bug, reproduced directly: the *displayed/stored* test time (16:20)
+    doesn't fit inside the session the solver actually produced for the *other* option
+    (14:30-16:10) -- must be a hard rejection, not merely a display glitch."""
+    home = Location(Place.HOME, "home:S1")
+    meeting = Location(Place.MALL, "place:meeting")
+    mall = Location(Place.MALL, "place:mall")
+    travel = _travel_table({
+        ("home:S1", "place:meeting"): 30, ("place:meeting", "place:mall"): 45,
+    })
+    student = _student("S1", [Window(2, 0, 1440, (Place.HOME,))])
+    lesson = _internal_test_lesson("S1", 2, 870, home, mall)  # 14:30-16:10
+    # Only the 16:20 option exists -- the session above was never actually feasible for it.
+    test = InternalTest("S1", (InternalTestOption(day=2, test_start=980),))
+
+    issues = validate(
+        Schedule((lesson,)), _parsed(student), _settings(), travel_minutes=travel,
+        internal_tests=(test,), internal_test_meeting_point=meeting,
+    )
+    assert "H10_INTERNAL_TEST_OPTION_MISMATCH" in _codes(issues)
+
+
+def test_internal_test_bounds_reject_too_little_time_before_the_test():
+    home = Location(Place.HOME, "home:S1")
+    meeting = Location(Place.MALL, "place:meeting")
+    mall = Location(Place.MALL, "place:mall")
+    # The drive to the meeting point (40 min) no longer fits before the fixed test time, given
+    # this session's own start.
+    travel = _travel_table({
+        ("home:S1", "place:meeting"): 40, ("place:meeting", "place:mall"): 10,
+    })
+    student = _student("S1", [Window(2, 0, 1440, (Place.HOME,))])
+    lesson = _internal_test_lesson("S1", 2, 870, home, mall)  # 14:30-16:10, test at 15:00
+    test = InternalTest("S1", (InternalTestOption(day=2, test_start=900),))
+
+    issues = validate(
+        Schedule((lesson,)), _parsed(student), _settings(), travel_minutes=travel,
+        internal_tests=(test,), internal_test_meeting_point=meeting,
+    )
+    assert "H10_INTERNAL_TEST_OPTION_MISMATCH" in _codes(issues) \
+        or "H10_INTERNAL_TEST_BOUNDS" in _codes(issues)
 
 
 # --- integration: the real fixture ---------------------------------------------------------

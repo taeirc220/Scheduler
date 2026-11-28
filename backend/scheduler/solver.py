@@ -23,6 +23,7 @@ from scheduler.models import (
     HAS_TEST_REASON,
     DrivingTest,
     InternalTest,
+    InternalTestOption,
     Lesson,
     LessonType,
     LessonTypeMode,
@@ -278,6 +279,50 @@ def internal_test_pickup_drop_locations(
     return pairs
 
 
+def _internal_test_option_place_and_bounds(
+    option: InternalTestOption,
+    student: Student,
+    settings: Settings,
+    location_for: LocationFor,
+    meeting_point: Location | None,
+    travel_minutes: TravelMinutes,
+) -> tuple[Location, Location, int, int] | None:
+    """One offered option's own pickup/drop locations and session [earliest_start,
+    latest_start] window (SPEC §6.7) -- the per-option core shared by
+    `build_internal_test_candidates` (building real candidates) and
+    `internal_test_option_for_lesson` (added 2026-11-29: recovering, after the fact, which
+    offered option a *solved* lesson actually came from). `None` for any reason that option
+    simply isn't feasible (no legal pickup place that day, an unresolved/unverified location,
+    no travel data, or the two drive legs not fitting in the 75-minute teaching portion) --
+    counted as this option failing, not a crash."""
+    if meeting_point is None:
+        return None
+    pickup_place = internal_test_pickup_place(student, option.day)
+    if pickup_place is None:
+        return None
+    drop_place = drop_place_for(LessonType.INTERNAL_TEST, pickup_place)
+    pickup_location = location_for(student, pickup_place)
+    drop_location = location_for(student, drop_place) if drop_place is not None else None
+    if pickup_location is None or drop_location is None:
+        return None
+    if not pickup_location.verified or not drop_location.verified:
+        return None
+    lesson_minutes = settings.internal_test_lesson_minutes
+    pre_minimum = drive_minutes(pickup_location, meeting_point, travel_minutes, settings)
+    post_minimum = drive_minutes(meeting_point, drop_location, travel_minutes, settings)
+    if pre_minimum is None or post_minimum is None:
+        return None
+    if pre_minimum + post_minimum > lesson_minutes:
+        return None  # not enough time budget for both legs around the test
+    earliest_start = _grid_earliest(
+        option.test_start - (lesson_minutes - post_minimum), settings.time_step_minutes,
+    )
+    latest_start = option.test_start - pre_minimum
+    if earliest_start > latest_start:
+        return None
+    return pickup_location, drop_location, earliest_start, latest_start
+
+
 def build_internal_test_candidates(
     internal_tests: tuple["InternalTest", ...],
     parsed: ParseResult,
@@ -291,48 +336,27 @@ def build_internal_test_candidates(
     The session is 100 minutes total: a 75-minute teaching portion split around a fixed
     25-minute test at `meeting_point`, with at least `drive(pickup, meeting_point)` minutes
     before it and `drive(meeting_point, drop)` after -- so the *session's* own start has a
-    flexible range even though the test's own start is fixed by the option. No candidate at
-    all if that pair of minimums doesn't fit in 75 minutes, or any leg's drive time or location
-    is unavailable -- counted as this option failing, not a crash. The caller is responsible
-    for making sure `travel_minutes` actually covers every (pickup/drop, meeting_point) pair
-    these options need (`internal_test_pickup_drop_locations`, used by main.py's own
-    matrix-coverage step) -- a missing pair here and an infeasible drive look identical, by
-    design (`drive_minutes` returns `None` either way), which is exactly the bug this split
-    was found fixing: never silently treat a missing pair as "too far"."""
+    flexible range even though the test's own start is fixed by the option. The caller is
+    responsible for making sure `travel_minutes` actually covers every (pickup/drop,
+    meeting_point) pair these options need (`internal_test_pickup_drop_locations`, used by
+    main.py's own matrix-coverage step) -- a missing pair here and an infeasible drive look
+    identical, by design (`drive_minutes` returns `None` either way), which is exactly the bug
+    this split was found fixing: never silently treat a missing pair as "too far"."""
     if not internal_tests or meeting_point is None:
         return []
     students_by_id = {s.id: s for s in parsed.students}
-    lesson_minutes = settings.internal_test_lesson_minutes
     candidates: list[Candidate] = []
     for test in internal_tests:
         student = students_by_id.get(test.student_id)
         if student is None:
             continue
         for option in test.options:
-            pickup_place = internal_test_pickup_place(student, option.day)
-            if pickup_place is None:
-                continue
-            drop_place = drop_place_for(LessonType.INTERNAL_TEST, pickup_place)
-            pickup_location = location_for(student, pickup_place)
-            drop_location = (
-                location_for(student, drop_place) if drop_place is not None else None
+            bounds = _internal_test_option_place_and_bounds(
+                option, student, settings, location_for, meeting_point, travel_minutes,
             )
-            if pickup_location is None or drop_location is None:
+            if bounds is None:
                 continue
-            if not pickup_location.verified or not drop_location.verified:
-                continue
-            pre_minimum = drive_minutes(pickup_location, meeting_point, travel_minutes, settings)
-            post_minimum = drive_minutes(meeting_point, drop_location, travel_minutes, settings)
-            if pre_minimum is None or post_minimum is None:
-                continue
-            if pre_minimum + post_minimum > lesson_minutes:
-                continue  # not enough time budget for both legs around the test
-            earliest_start = _grid_earliest(
-                option.test_start - (lesson_minutes - post_minimum), settings.time_step_minutes,
-            )
-            latest_start = option.test_start - pre_minimum
-            if earliest_start > latest_start:
-                continue
+            pickup_location, drop_location, earliest_start, latest_start = bounds
             candidates.append(Candidate(
                 student_id=student.id, lesson_type=LessonType.INTERNAL_TEST,
                 day=option.day, pickup=pickup_location, drop=drop_location,

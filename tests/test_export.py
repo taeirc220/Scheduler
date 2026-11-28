@@ -68,7 +68,7 @@ def _unscheduled_failure_rows(sheet):
 
 def _basic_export(
     lessons, students, unscheduled=(), places=None, home_resolutions=None, driving_tests=(),
-    settings=None, travel_minutes=None, internal_tests=(),
+    settings=None, travel_minutes=None, internal_tests=(), internal_test_meeting_point=None,
 ):
     parsed = ParseResult(students=students, issues=[])
     result = SolveResult(
@@ -79,7 +79,7 @@ def _basic_export(
     data = build_workbook(
         parsed, result, settings or _settings(), travel_minutes or _fixed_travel(5),
         date(2026, 11, 15), places or {}, home_resolutions or {}, 10.0, 20.0,
-        "2026-11-15T09:00:00", driving_tests, internal_tests,
+        "2026-11-15T09:00:00", driving_tests, internal_tests, internal_test_meeting_point,
     )
     return _workbook_sheets(data)
 
@@ -615,20 +615,27 @@ def test_messages_sheet_omits_the_weekly_lessons_line_for_a_test_only_student():
 
 def test_messages_sheet_shows_the_fixed_test_time_for_an_internal_test_lesson():
     student = _student("S1", "דנה", [])
+    # 14:30-16:10 (100 min), test at 15:30 -- falls inside the session (pre=60, post=40, both
+    # above the _fixed_travel(5) minimum), the real case this was fixed for (SPEC §6.7/§8).
     lesson = Lesson(
-        student_id="S1", day=2, start=1420, end=1520, lesson_type=LessonType.INTERNAL_TEST,
+        student_id="S1", day=2, start=870, end=970, lesson_type=LessonType.INTERNAL_TEST,
         pickup=_home("S1"), drop=Location(Place.MALL, "place:mall1"),
     )
+    meeting_point = Location(Place.MALL, "place:meeting")
     internal_test = InternalTest(
         "S1", (InternalTestOption(day=2, test_start=930),),
     )
 
-    sheets = _basic_export([lesson], [student], internal_tests=(internal_test,))
+    sheets = _basic_export(
+        [lesson], [student], internal_tests=(internal_test,),
+        internal_test_meeting_point=meeting_point,
+    )
 
     message = _rows(sheets["הודעות"])[0][1]
     assert "טסט פנימי ביום שלישי" in message
-    assert "15:30" in message  # the test's own fixed start, not the session's 23:40
-    assert "23:40" not in message
+    assert "15:30" in message  # the test's own fixed start, not the session's 14:30/16:10
+    assert "14:30" not in message
+    assert "16:10" not in message
     assert "נקודת מפגש" in message
 
 
