@@ -601,6 +601,17 @@ export interface WeekMetrics {
   total_solo_drive_minutes: number
 }
 
+// A day whose one long break is cleanly attributable to a single lesson (SPEC §8, added
+// 2026-11-30): removing `student_name`'s lesson at `lesson_start` closes it entirely.
+export interface BreakSuggestion {
+  day: number
+  lesson_index: number
+  student_id: string
+  student_name: string
+  lesson_start: number
+  gap_minutes: number
+}
+
 export interface ReviewData extends SolveResultSummary {
   partial: boolean
   lessons: ReviewLesson[]
@@ -610,6 +621,8 @@ export interface ReviewData extends SolveResultSummary {
   outdated: boolean
   auto_unlocked_students: string[]
   week_metrics: WeekMetrics
+  break_suggestions: BreakSuggestion[]
+  break_suggestion_undo_available: boolean
 }
 
 // Plain-string error codes the edit endpoints raise directly (main.py), outside rules.validate()
@@ -624,6 +637,8 @@ const EDIT_ERROR_LABELS: Record<string, string> = {
   LESSON_NOT_FOUND: 'השיעור הזה לא קיים יותר (ייתכן שהשיבוץ השתנה) -- רענן את המסך',
   NO_SOLVE_RESULT: 'אין עדיין שיבוץ -- יש להריץ שיבוץ קודם',
   NO_WEEK_ROUTING: 'זמני הנסיעה לשבוע הזה עדיין לא חושבו',
+  NO_BREAK_SUGGESTION_FOR_DAY: 'ההצעה הזו כבר לא רלוונטית -- ייתכן שהשיבוץ השתנה',
+  NO_BREAK_SUGGESTION_TO_UNDO: 'אין פעולת הסרה אחרונה לבטל',
 }
 
 // A review edit's 422 body carries `detail` as a list of Issues (rules.validate()'s own
@@ -682,6 +697,18 @@ export function deleteLesson(index: number): Promise<ApiResult<ReviewData>> {
 
 export function resolvePartial(): Promise<ApiResult<SolveStatus>> {
   return fetch('/api/review/resolve', { method: 'POST' }).then(asJsonOrError<SolveStatus>)
+}
+
+export function acceptBreakSuggestion(day: number): Promise<ApiResult<ReviewData>> {
+  return fetch(`/api/review/break-suggestions/${day}/accept`, { method: 'POST' }).then(
+    asEditResult<ReviewData>,
+  )
+}
+
+export function undoBreakSuggestion(): Promise<ApiResult<ReviewData>> {
+  return fetch('/api/review/break-suggestions/undo', { method: 'POST' }).then(
+    asEditResult<ReviewData>,
+  )
 }
 
 

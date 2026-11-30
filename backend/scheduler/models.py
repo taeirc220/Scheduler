@@ -424,6 +424,11 @@ UNSCHEDULED_REASONS = (
 # scheduling failure at all -- the caller renders it as "טסט השבוע", not a failure message.
 HAS_TEST_REASON = "HAS_TEST"
 
+# Also not part of the cascade: set only by the instructor accepting a Review-screen long-break
+# suggestion (SPEC §8, added 2026-11-30) -- a manual removal, never something the solver itself
+# decides, so it's deliberately excluded from UNSCHEDULED_REASONS above.
+REMOVED_TO_COMPACT_DAY_REASON = "REMOVED_TO_COMPACT_DAY"
+
 
 @dataclass(frozen=True)
 class Unscheduled:

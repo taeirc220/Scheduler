@@ -11,13 +11,20 @@ from fastapi import FastAPI, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, model_validator
 
 from scheduler import export
-from scheduler.day_metrics import DayMetrics, WeekMetrics, compute_week_metrics
+from scheduler.day_metrics import (
+    BreakSuggestion,
+    DayMetrics,
+    WeekMetrics,
+    break_suggestions,
+    compute_week_metrics,
+)
 from scheduler.fairness_state import boost_for, save_fairness_state, update_after_export
 from scheduler.geo import GeoError
 from scheduler.geo_quality import is_pickable_result, normalize, precision_label
 from scheduler.lesson_type_prefs import save_lesson_type_modes
 from scheduler.models import (
     DAY_HEADERS,
+    REMOVED_TO_COMPACT_DAY_REASON,
     DayHours,
     DrivingTest,
     InternalTest,
@@ -90,6 +97,12 @@ from scheduler.solver import solve as solve_schedule
 # A path relative to this file, not the process's cwd, so it works regardless of where the
 # server was started from. No-ops quietly if .env doesn't exist (e.g. real env vars already set).
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+
+# Raises the root logger to INFO so the solver's own per-tier diagnostics (budget, variable
+# counts, status, timing -- solver.py's _run_tiers) actually reach the server's console/log, not
+# just whatever uvicorn's own access/error loggers already print. uvicorn configures only its
+# own "uvicorn.*" loggers by default, leaving the root logger at its default WARNING.
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 # Layer 3 of the solver's time budget (SPEC §11/§12 M4 scope note): an absolute wall-clock
 # ceiling, reported to the caller once passed. For v1 (in-process, one local user, §11's hosting
@@ -1251,6 +1264,18 @@ def _unscheduled_dict(item: Unscheduled) -> dict:
     }
 
 
+def _break_suggestion_dict(suggestion: BreakSuggestion) -> dict:
+    student = next(
+        (s for s in session.parsed.students if s.id == suggestion.student_id), None,
+    ) if session.parsed else None
+    return {
+        "day": suggestion.day, "lesson_index": suggestion.lesson_index,
+        "student_id": suggestion.student_id,
+        "student_name": student.name if student else suggestion.student_id,
+        "lesson_start": suggestion.lesson_start, "gap_minutes": suggestion.gap_minutes,
+    }
+
+
 def _day_metrics_dict(day: DayMetrics) -> dict:
     return {
         "day": day.day, "first_start": day.first_start, "last_end": day.last_end,
@@ -1419,6 +1444,10 @@ def review() -> dict:
         "week_metrics": _week_metrics_dict(
             compute_week_metrics(result.schedule, settings, travel_minutes),
         ),
+        "break_suggestions": [
+            _break_suggestion_dict(s) for s in break_suggestions(result.schedule, settings)
+        ],
+        "break_suggestion_undo_available": session.pre_break_suggestion_schedule is not None,
     }
 
 
@@ -1795,7 +1824,12 @@ def _apply_edit(lessons: tuple[Lesson, ...]) -> list[Issue]:
     """Validates the proposed schedule and only applies it if every hard rule still passes;
     the session (and so GET /api/review) is left exactly as it was otherwise. A warning (e.g.
     H2_CHAIN_LEG_OVER_TARGET -- legal, just over the soft target) never blocks an edit, same as
-    it never blocks a solve; only an error does."""
+    it never blocks a solve; only an error does.
+
+    Clears any pending break-suggestion undo (SPEC §8): that one-click undo only ever reaches
+    back to the single edit that accepted the suggestion, never past whatever the instructor
+    does next -- the accept endpoint itself re-sets it right after this call succeeds."""
+    session.pre_break_suggestion_schedule = None
     settings = Settings(working_hours=_effective_working_hours())
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
     lessons = _resolve_chain_flags(lessons, travel_minutes, settings)
@@ -1822,6 +1856,70 @@ def lock_lesson(index: int, body: SetLocked) -> dict:
     lessons = list(schedule.lessons)
     lessons[index] = replace(lesson, locked=body.locked)
     _reject_if_invalid(_apply_edit(tuple(lessons)))
+    return review()
+
+
+@app.post("/api/review/break-suggestions/{day}/accept")
+def accept_break_suggestion(day: int) -> dict:
+    """SPEC §8 (added 2026-11-30): accepts the one break suggestion for `day`, if there still
+    is one -- removing its lesson the same way `delete_lesson` does, except the student lands
+    in the unscheduled list (`REMOVED_TO_COMPACT_DAY_REASON`) rather than just vanishing, since
+    this removal has a specific, instructor-facing reason `delete_lesson`'s own free-form edit
+    never has. The pre-removal schedule is snapshotted for the matching one-click undo below."""
+    schedule = _get_schedule()
+    settings = Settings(working_hours=_effective_working_hours())
+    suggestion = next(
+        (s for s in break_suggestions(schedule, settings) if s.day == day), None,
+    )
+    if suggestion is None:
+        raise HTTPException(status_code=404, detail="NO_BREAK_SUGGESTION_FOR_DAY")
+
+    lessons = list(schedule.lessons)
+    del lessons[suggestion.lesson_index]
+    _reject_if_invalid(_apply_edit(tuple(lessons)))
+    # `Unscheduled` means zero lessons this week (SPEC §7) -- only true here if this was this
+    # student's only lesson; with everyone else's max_sessions_per_week at 1 (the common case),
+    # it almost always is, but a student allowed more than one still has another.
+    still_has_a_lesson = any(
+        lesson.student_id == suggestion.student_id for lesson in lessons
+    )
+    if not still_has_a_lesson:
+        session.solve_result = replace(
+            session.solve_result,
+            unscheduled=(
+                *session.solve_result.unscheduled,
+                Unscheduled(
+                    student_id=suggestion.student_id, reason=REMOVED_TO_COMPACT_DAY_REASON,
+                ),
+            ),
+        )
+    session.pre_break_suggestion_schedule = schedule  # the pre-removal schedule, for undo
+    return review()
+
+
+@app.post("/api/review/break-suggestions/undo")
+def undo_break_suggestion() -> dict:
+    """One-click undo for the accept above -- single-level, like every other manual edit here
+    (SPEC §8): restores the exact pre-removal schedule and drops the unscheduled entry it
+    added, rather than re-deriving anything."""
+    if session.pre_break_suggestion_schedule is None:
+        raise HTTPException(status_code=400, detail="NO_BREAK_SUGGESTION_TO_UNDO")
+    restored_schedule = session.pre_break_suggestion_schedule
+    removed_student_ids = {
+        lesson.student_id for lesson in restored_schedule.lessons
+    } - {lesson.student_id for lesson in session.solve_result.schedule.lessons}
+    session.solve_result = replace(
+        session.solve_result,
+        schedule=restored_schedule,
+        unscheduled=tuple(
+            item for item in session.solve_result.unscheduled
+            if not (
+                item.reason == REMOVED_TO_COMPACT_DAY_REASON
+                and item.student_id in removed_student_ids
+            )
+        ),
+    )
+    session.pre_break_suggestion_schedule = None
     return review()
 
 

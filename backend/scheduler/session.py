@@ -16,6 +16,7 @@ from scheduler.models import (
     InternalTest,
     LessonTypeMode,
     ParseResult,
+    Schedule,
     SolveResult,
     Student,
     WorkingRange,
@@ -205,6 +206,11 @@ class Session:
     # Set only if creating the provider itself failed (e.g. no API key) -- distinct from any
     # individual student's own failed/flagged resolution.
     geocoding_error: str | None = None
+    # SPEC §8 (added 2026-11-30): the schedule right before the most recently accepted
+    # Review-screen break suggestion, for its one-click undo -- single-level, like every other
+    # manual edit here (no broader undo stack). Cleared by any other edit, so "undo" never
+    # reaches back past whatever the instructor did since.
+    pre_break_suggestion_schedule: Schedule | None = None
 
     def reset(self) -> None:
         self.parsed = None
@@ -226,6 +232,7 @@ class Session:
         self.solve_wall_seconds = None
         self.solve_thread = None
         self.auto_unlocked_students = ()
+        self.pre_break_suggestion_schedule = None
         self.schedule_outdated = False
         self.week_routing = None
         self.home_resolutions = {}

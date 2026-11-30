@@ -14,6 +14,9 @@ const LABELS: Record<string, string> = {
   // SPEC §6.x: not a scheduling failure -- the Review screen filters this out of the "no
   // lesson" list entirely rather than showing it here, but kept for any other caller.
   HAS_TEST: 'טסט השבוע',
+  // SPEC §8 (added 2026-11-30): set only by accepting a long-break suggestion -- a manual
+  // removal, never a solver decision.
+  REMOVED_TO_COMPACT_DAY: 'הוסר כדי לקבץ את היום',
 }
 
 export function reasonLabel(code: string): string {

@@ -77,6 +77,9 @@ _REASON_LABELS = {
     # SPEC §6.2 (2026-11-16): the cost-aware objective's own version of NO_FREE_SLOT -- a legal
     # slot existed, but its driving/waiting/lateness cost outweighed the lesson's own value.
     "NOT_WORTH_THE_COST": "נמצאה אפשרות, אבל הנסיעה וההמתנה שהיא גוררת לא הצדיקו את השיעור הזה",
+    # SPEC §8 (added 2026-11-30): set only by accepting a long-break suggestion on the Review
+    # screen -- a manual removal, never a solver decision.
+    "REMOVED_TO_COMPACT_DAY": "הוסר כדי לקבץ את היום",
 }
 _DETAIL_LABELS = {"mall": "קניון", "school": "בית ספר"}
 

@@ -1567,6 +1567,83 @@ def test_resolve_without_an_upload_reports_no_upload():
     assert client.post("/api/review/resolve").json() == {"error": "NO_UPLOAD"}
 
 
+def _set_single_long_break_session():
+    """Two students, one 60-minute gap -- B is the only lesson removing which closes it
+    entirely (SPEC §8's break-suggestion feature, added 2026-11-30)."""
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(
+                id="A", name="שם א", row=2,
+                windows=(Window(day=0, start=0, end=24 * 60, places=(Place.HOME,)),),
+                home_address="address A",
+            ),
+            Student(
+                id="B", name="שם ב", row=3,
+                windows=(Window(day=0, start=0, end=24 * 60, places=(Place.HOME,)),),
+                home_address="address B",
+            ),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+    session.solve_result = SolveResult(
+        schedule=Schedule((
+            Lesson(
+                student_id="A", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+                pickup=Location(Place.HOME, key="home:A"), drop=Location(Place.HOME, key="home:A"),
+            ),
+            Lesson(
+                student_id="B", day=0, start=600, end=660, lesson_type=LessonType.STANDARD,
+                pickup=Location(Place.HOME, key="home:B"), drop=Location(Place.HOME, key="home:B"),
+            ),
+        )),
+        status="FEASIBLE", objective_gap=0.0, unscheduled=(), tiers_completed=1,
+        deterministic_time_used=0.1,
+    )
+
+
+def test_review_lists_the_break_suggestion():
+    _set_single_long_break_session()
+    body = client.get("/api/review").json()
+    assert body["break_suggestions"] == [{
+        "day": 0, "lesson_index": 1, "student_id": "B", "student_name": "שם ב",
+        "lesson_start": 600, "gap_minutes": 60,
+    }]
+    assert body["break_suggestion_undo_available"] is False
+
+
+def test_accepting_a_break_suggestion_unschedules_the_student_and_allows_undo():
+    _set_single_long_break_session()
+
+    accepted = client.post("/api/review/break-suggestions/0/accept").json()
+    assert len(accepted["lessons"]) == 1
+    assert accepted["lessons"][0]["student_id"] == "A"
+    assert accepted["unscheduled"] == [{
+        "student_id": "B", "reason": "REMOVED_TO_COMPACT_DAY", "detail": "", "must_schedule": False,
+    }]
+    assert accepted["break_suggestion_undo_available"] is True
+
+    undone = client.post("/api/review/break-suggestions/undo").json()
+    assert len(undone["lessons"]) == 2
+    assert undone["unscheduled"] == []
+    assert undone["break_suggestion_undo_available"] is False
+
+
+def test_accepting_a_break_suggestion_for_a_day_with_none_is_404():
+    _set_single_long_break_session()  # the only suggestion is for day 0, not day 1
+    assert client.post("/api/review/break-suggestions/1/accept").status_code == 404
+
+
+def test_undo_without_a_pending_break_suggestion_is_400():
+    _set_single_long_break_session()
+    assert client.post("/api/review/break-suggestions/undo").status_code == 400
+
+
 def test_resolve_without_a_solve_result_reports_no_result(monkeypatch):
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))

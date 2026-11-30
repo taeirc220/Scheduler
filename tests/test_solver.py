@@ -35,7 +35,10 @@ from scheduler.models import (
 from scheduler.parser import parse_workbook
 from scheduler.rules import internal_test_option_for_lesson, validate
 from scheduler.solver import (
+    Candidate,
     _hit_wall_clock_cap,
+    _Node,
+    _solve_stage2,
     build_candidates,
     build_internal_test_candidates,
     solve,
@@ -1915,6 +1918,80 @@ def test_solver_closes_one_of_two_forced_long_gaps_with_a_flexible_student():
     assert long_break_days == 1  # rule A tolerates exactly 1, but no more, given the choice
     s3_lesson = next(lesson for lesson in result.schedule.lessons if lesson.student_id == "S3")
     assert s3_lesson.day in (0, 1)  # must close one of the two gaps, not sit it out on day 2
+
+
+# --- Stage 2 option re-pick (SPEC §6.1, added 2026-11-30) --------------------------------------
+
+
+def test_stage2_repicks_an_earlier_same_day_window_to_close_a_long_break():
+    """Mirrors the real-week bug (instructor report, 2026-11-30): stage 1 fixes the day and the
+    lesson count per student, but may still leave a student in a *window* that creates an
+    avoidable long break, when another same-day window of theirs would close it -- stage 1's
+    own tier_A should already prefer this, but on a big real model it can run out of budget
+    before finding it (SPEC §6.2's own diagnosis). Stage 2 gets a second, much cheaper chance:
+    with the day's order and chain/unchain nature already fixed, re-picking B's window is a
+    plain substitution, no circuit needed."""
+    home_p = _verified(HOME, ":P")
+    home_b = _verified(HOME, ":B")
+    p_cand = Candidate(
+        student_id="P", lesson_type=LessonType.STANDARD, day=0, pickup=home_p, drop=home_p,
+        duration=60, earliest_start=480, latest_start=480,
+    )
+    # What "stage 1" chose: B's late window, 210 minutes after P ends -- a long break.
+    b_late = Candidate(
+        student_id="B", lesson_type=LessonType.STANDARD, day=0, pickup=home_b, drop=home_b,
+        duration=60, earliest_start=750, latest_start=750,
+    )
+    # A same-day sibling stage 1 could have used instead: starts exactly when P ends, 0 gap.
+    b_early = Candidate(
+        student_id="B", lesson_type=LessonType.STANDARD, day=0, pickup=home_b, drop=home_b,
+        duration=60, earliest_start=540, latest_start=540,
+    )
+
+    winning = [(0, p_cand, 480), (1, b_late, 750)]
+    chain_resolved = {(0, 1): False}
+    stage1_nodes = [
+        _Node(candidate=p_cand, scheduled=None, start=None),
+        _Node(candidate=b_late, scheduled=None, start=None),
+        _Node(candidate=b_early, scheduled=None, start=None),  # idx 2: not in `winning`
+    ]
+    students_by_id = {
+        "P": _student("P", [Window(0, 480, 540, (HOME,))]),
+        "B": _student("B", [Window(0, 750, 810, (HOME,)), Window(0, 540, 600, (HOME,))]),
+    }
+
+    lessons, nonreproducible = _solve_stage2(
+        winning, chain_resolved, stage1_nodes, _settings(), _fixed_travel(0),
+        _locations({}), students_by_id,
+    )
+
+    assert not nonreproducible
+    by_student = {lesson.student_id: lesson for lesson in lessons}
+    assert by_student["B"].start == 540  # re-picked the early window, right after P
+    assert by_student["B"].end == 600
+    assert by_student["P"].end == by_student["B"].start  # the long break is gone entirely
+
+
+def test_stage2_leaves_a_single_option_lesson_exactly_as_stage1_placed_it():
+    """No sibling to re-pick (the common case): behaves exactly as before this feature --
+    same single candidate, re-timed only within its own one window."""
+    home_p = _verified(HOME, ":P")
+    p_cand = Candidate(
+        student_id="P", lesson_type=LessonType.STANDARD, day=0, pickup=home_p, drop=home_p,
+        duration=60, earliest_start=480, latest_start=540,
+    )
+    winning = [(0, p_cand, 480)]
+    stage1_nodes = [_Node(candidate=p_cand, scheduled=None, start=None)]
+    students_by_id = {"P": _student("P", [Window(0, 480, 600, (HOME,))])}
+
+    lessons, _ = _solve_stage2(
+        winning, {}, stage1_nodes, _settings(), _fixed_travel(0), _locations({}), students_by_id,
+    )
+
+    assert len(lessons) == 1
+    assert lessons[0].student_id == "P"
+    assert lessons[0].pickup.key == home_p.key
+    assert lessons[0].drop.key == home_p.key
 
 
 # --- H10: an internal test's own session must contain its fixed test time (added 2026-11-29,

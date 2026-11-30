@@ -1364,6 +1364,34 @@ _FAIRNESS_VARIANT_BUDGET_SHARE = 0.6  # each stage-1 variant's fairness-only run
                               # still floors whatever is left for them even if both variants use
                               # their full share.
 
+_MIN_PER_TIER_RESERVE_SECONDS = 4.0  # fixed bug, 2026-11-30: `_MIN_REMAINING_TIERS_BUDGET_SHARE`
+    # below floors the *total* pool for every tier after fairness, but nothing stopped the
+    # first one in line (tier_A) from spending that whole pool itself and still only reaching
+    # FEASIBLE on a big real model -- starving every tier after it down to `_MIN_TIER_BUDGET`
+    # (1 second, not even enough to re-validate an already-feasible hint, SPEC §6.2's own
+    # diagnosis). `_reserve_caps` below gives each tier its own floor instead, by capping every
+    # earlier tier so it can never eat into what the tiers still to come are guaranteed.
+
+
+def _reserve_caps(
+    pool: float, fixed_caps: tuple[float | None, ...], reserve: float,
+) -> tuple[float, ...]:
+    """One cap per tier sharing `pool` sequentially (`_run_tiers`' own `remaining = total_budget
+    - deterministic_time_used` already recomputes what's actually left before each tier; this
+    only bounds how much of that any one tier may claim), so no earlier tier can starve a later
+    one: each cap reserves at least `reserve` minutes -- or that tier's own fixed cap, if
+    smaller, e.g. the tie-break tier's `_TIEBREAK_MAX_BUDGET` -- for every tier still to come.
+    An earlier tier that ends up using less than its cap only grows the room left for the rest,
+    recomputed the same way `_run_tiers` already does it; this never shrinks a later tier's own
+    floor, only stops an earlier one from claiming more than its share up front."""
+    caps = []
+    for i, fixed in enumerate(fixed_caps):
+        tail_reserve = sum(fc if fc is not None else reserve for fc in fixed_caps[i + 1:])
+        cap = max(_MIN_TIER_BUDGET, pool - tail_reserve)
+        caps.append(cap if fixed is None else min(cap, fixed))
+    return tuple(caps)
+
+
 _MIN_REMAINING_TIERS_BUDGET_SHARE = 0.4  # fixed bug, 2026-11-30: the tiers after fairness
     # (tier_A, sessions, alone-driving/chain-overage/idle or cost-aware's combined objective,
     # tie-break) used to be floored only by the flat `_MIN_TIER_BUDGET` (1 second, shared across
@@ -1757,7 +1785,17 @@ def _solve_stage1(
     if fast_single_variant:
         chosen = run_fairness_tier(single_variant_hint, cost_floor_value=single_variant_floor)
     else:
-        chosen = hinted if score(hinted) > score(unhinted) else unhinted
+        unhinted_score, hinted_score = score(unhinted), score(hinted)
+        # Logged so a real run can show whether the hinted variant (greedy's own schedule as a
+        # warm start) is actually earning its own ~0.6x budget share, or just duplicating the
+        # unhinted one -- SPEC §6.2's open question on whether both variants still pay for
+        # themselves now that most students are capped at one lesson a week.
+        logging.info(
+            "stage 1 fairness tier scores: unhinted=%s hinted=%s -> %s wins",
+            unhinted_score, hinted_score,
+            "hinted" if hinted_score > unhinted_score else "unhinted",
+        )
+        chosen = hinted if hinted_score > unhinted_score else unhinted
 
     _t6 = time.monotonic()
     if chosen.used_greedy_floor or chosen.result.tiers_completed == 0:
@@ -1789,20 +1827,27 @@ def _solve_stage1(
         # H7's soft tier (SPEC §6.1, added 2026-11-25): sessions beyond the daily ideal, ranked
         # right after fairness/must-schedule -- before alone-driving/chain-overage/idle, which
         # stay legacy-only (cost_aware already folds those into its own combined objective).
-        remaining_tiers = (
-            (
-                (chosen.tier_A, True, None),
-                (chosen.tier_sessions, True, None),
-                (chosen.tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
-            )
+        #
+        # Fixed bug, 2026-11-30: each tier below gets its own reserved floor out of
+        # `remaining_budget` (`_reserve_caps`), so tier_A can no longer spend the whole pool and
+        # starve tier_sessions onward down to `_MIN_TIER_BUDGET` -- the tie-break tier keeps its
+        # own existing fixed cap as its reservation, since it already never needs more.
+        remaining_objectives = (
+            (chosen.tier_A, chosen.tier_sessions, chosen.tier_tiebreak)
             if settings.objective_mode == "cost_aware"
             else (
-                (chosen.tier_A, True, None),
-                (chosen.tier_sessions, True, None),
-                (chosen.tier2, True, None), (chosen.tier3, True, None),
-                (chosen.tier4, True, None),
-                (chosen.tier_tiebreak, True, _TIEBREAK_MAX_BUDGET),
+                chosen.tier_A, chosen.tier_sessions, chosen.tier2, chosen.tier3, chosen.tier4,
+                chosen.tier_tiebreak,
             )
+        )
+        # The tie-break tier is always last in `remaining_objectives` above -- identified by
+        # position, not identity, since a degenerate (empty-sum) tier's value can just as well
+        # be the plain int 0 as the real tie-break objective's own value could.
+        fixed_caps = (None,) * (len(remaining_objectives) - 1) + (_TIEBREAK_MAX_BUDGET,)
+        caps = _reserve_caps(remaining_budget, fixed_caps, _MIN_PER_TIER_RESERVE_SECONDS)
+        remaining_tiers = tuple(
+            (objective, True, cap)
+            for objective, cap in zip(remaining_objectives, caps, strict=True)
         )
         rest = _run_tiers(
             chosen.model, remaining_tiers, remaining_budget, wrapped,
@@ -1899,10 +1944,33 @@ def _solve_stage2(
     A lesson's own window bound and a chained pair's leg time are both linear in its own upgrade
     bool (an upgrade only changes its duration and drop location), so no per-pair boolean-driven
     branching is needed for the timing -- only the objective's alone-driving/chain-overage terms
-    use that linear leg expression. A locked lesson (SPEC H4) never upgrades or re-times."""
+    use that linear leg expression. A locked lesson (SPEC H4) never upgrades or re-times.
+
+    Option re-pick (SPEC §6.1, added 2026-11-30): stage 1 only fixed which day a student lands
+    on and how many lessons they get -- the specific window/pickup-place within that day is a
+    retiming decision just as much as the start time is, so stage 2 may substitute any other
+    same-day, same-type candidate this student offered (another window, or another place in the
+    same window) for the one stage 1 happened to pick, with travel to/from neighbours
+    recomputed for whichever is chosen. Day order and each pair's chained/unchained nature stay
+    fixed either way -- only *which* option fills this slot changes."""
     cost_aware = settings.objective_mode == "cost_aware"
     boost_by_student = fairness_boost_by_student or {}
     locked_indices = {idx for idx, node in enumerate(stage1_nodes) if node.locked}
+
+    # Every other same-day, same-type candidate this student offered -- the pool `option_vars`
+    # below picks from. Keyed by the winning idx itself (not just student/day) so a locked or
+    # TEST/INTERNAL_TEST slot, which is never in this map, falls straight through to the
+    # single-option fast path below.
+    siblings_by_day_student: dict[tuple[str, int, LessonType], list[tuple[int, Candidate]]] = (
+        defaultdict(list)
+    )
+    for i, node in enumerate(stage1_nodes):
+        if node.locked or node.candidate.lesson_type in (
+            LessonType.TEST, LessonType.INTERNAL_TEST,
+        ):
+            continue
+        key = (node.candidate.student_id, node.candidate.day, node.candidate.lesson_type)
+        siblings_by_day_student[key].append((i, node.candidate))
 
     # Cost-aware mode (SPEC §6.2): each lesson's within-week rank among that student's own
     # lessons this week (1st, 2nd, ...), fixed by stage 1's schedule -- a label for the
@@ -1931,6 +1999,10 @@ def _solve_stage2(
     upgrade_vars: dict[int, object] = {}  # idx -> BoolVar, or python 0 if upgrade is impossible
     start_vars: dict[int, object] = {}
     dbl_drop: dict[int, Location | None] = {}
+    # idx -> [(option Candidate, BoolVar-or-literal-1), ...], exactly one "active" per idx --
+    # trivially a single (cand, 1) entry when there's nothing to re-pick (locked, a test, or no
+    # same-day sibling), so every lookup below works the same way regardless.
+    option_vars: dict[int, list[tuple[Candidate, object]]] = {}
 
     for day, items in by_day.items():
         hours = settings.hours_for(day)
@@ -1940,6 +2012,7 @@ def _solve_stage2(
                 start_var = model.NewIntVar(cand.earliest_start, cand.earliest_start, f"s_{idx}")
                 start_vars[idx] = start_var
                 dbl_drop[idx] = None
+                option_vars[idx] = [(cand, 1)]
                 continue
 
             student = students_by_id[cand.student_id]
@@ -1964,8 +2037,33 @@ def _solve_stage2(
             # at or before `latest_end - cand.duration`; an upgrade's extra `delta` minutes
             # tighten that further by `delta` (handled below via `latest_base - delta*upgrade`),
             # since the upgraded lesson's own END must still respect the same `latest_end`.
-            earliest = max(cand.earliest_start, hours.earliest_start)
-            latest_base = min(cand.latest_start, hours.latest_end - cand.duration)
+            #
+            # Option re-pick: every usable same-day sibling (its own H1 window intersected with
+            # today's H6 hours is non-empty -- `cand`'s own always is, since stage 1 already
+            # scheduled it there) gets one boolean, exactly one active; `earliest`/`latest_base`
+            # below become that pick's own bound, weighted by its (0/1) variable -- a plain
+            # number again, unchanged, whenever there's nothing to pick from but `cand` itself.
+            siblings = siblings_by_day_student.get(
+                (cand.student_id, day, cand.lesson_type), [(idx, cand)],
+            )
+            usable = [
+                (sib_i, sib_cand, max(sib_cand.earliest_start, hours.earliest_start),
+                 min(sib_cand.latest_start, hours.latest_end - sib_cand.duration))
+                for sib_i, sib_cand in siblings
+            ]
+            usable = [u for u in usable if u[2] <= u[3]]
+            if len(usable) > 1:
+                opt_vars = [model.NewBoolVar(f"opt_{idx}_{k}") for k in range(len(usable))]
+                model.AddExactlyOne(opt_vars)
+                for k, (sib_i, _sib_cand, _lo, _hi) in enumerate(usable):
+                    model.AddHint(opt_vars[k], 1 if sib_i == idx else 0)
+                option_vars[idx] = [(u[1], v) for u, v in zip(usable, opt_vars, strict=True)]
+                earliest = sum(v * u[2] for u, v in zip(usable, opt_vars, strict=True))
+                latest_base = sum(v * u[3] for u, v in zip(usable, opt_vars, strict=True))
+            else:
+                option_vars[idx] = [(cand, 1)]
+                earliest = max(cand.earliest_start, hours.earliest_start)
+                latest_base = min(cand.latest_start, hours.latest_end - cand.duration)
 
             start_var = model.NewIntVar(0, 24 * 60, f"start_{idx}")
             model.AddModuloEquality(0, start_var, settings.time_step_minutes)
@@ -1990,15 +2088,35 @@ def _solve_stage2(
                 model.Add(start_var >= block.end).OnlyEnforceIf(avoids_block.Not())
 
     value_terms, tier2_terms, tier3_terms, idle_terms = [], [], [], []
+    day_long_break_terms: dict[int, list[object]] = defaultdict(list)
 
-    for items in by_day.values():
+    def _combo(p_var: object, c_var: object, prev_idx: int, idx: int, k: int, m: int) -> object:
+        """AND of two option-selection literals, linearized (propagates better than
+        AddMultiplicationEquality for a 0/1-by-0/1 product, same pattern stage 1 uses for its
+        own `both = adjacent AND chained`). Either side may be the trivial literal `1` (nothing
+        to pick from), in which case the AND collapses to just the other side -- no new
+        variable, same as before this feature existed."""
+        if isinstance(p_var, int) and isinstance(c_var, int):
+            return p_var * c_var
+        if isinstance(p_var, int):
+            return c_var if p_var else 0
+        if isinstance(c_var, int):
+            return p_var if c_var else 0
+        combo = model.NewBoolVar(f"combo_{prev_idx}_{idx}_{k}_{m}")
+        model.Add(combo <= p_var)
+        model.Add(combo <= c_var)
+        model.Add(combo >= p_var + c_var - 1)
+        return combo
+
+    for day, items in by_day.items():
         # H9 (added 2026-11-28): tight_by_pos[pos] is the arc *into* items[pos] (from
         # items[pos-1]) -- 1/0/a bool for whether its realized gap is itself under the break
         # threshold. Order and chain/unchain nature are fixed here (stage 1 already decided
         # them), so this is simpler than stage 1's own circuit version: a chained pair is
-        # always tight (gap 0 by construction); an unchained one is never tight once its own
-        # minimum gap alone already clears the threshold (idle can only ever add time, same
-        # reasoning as stage 1), and otherwise depends on how much idle stage 2 actually adds.
+        # always tight (gap 0 by construction); an unchained one's realized gap is now always
+        # reified (option re-pick means even its *minimum* gap can be a decision, not just how
+        # much idle padding sits on top of it, so the old "gap_base is a plain number" shortcut
+        # no longer applies uniformly).
         tight_by_pos: dict[int, object] = {}
         for pos, (idx, cand, _) in enumerate(items):
             upgrade = upgrade_vars[idx]
@@ -2023,38 +2141,27 @@ def _solve_stage2(
                 continue
             prev_idx, prev_cand, _ = items[pos - 1]
             prev_upgrade = upgrade_vars[prev_idx]
-
-            leg_base = _chain_leg(prev_cand, cand, settings, travel_minutes)
-            gap_base = _unchained_gap(prev_cand, cand, settings, travel_minutes)
-            # SPEC §6.1 (added 2026-11-25): whether this pair's gap is a same-place handover
-            # (its floor is handover_break_minutes, not driving) -- excluded from tier2's "total
-            # minutes driving alone" below, mirroring stage 1's own split.
-            handover_base = prev_cand.drop.key == cand.pickup.key
             chained = chain_resolved[(prev_idx, idx)]
-
-            leg_dbl, gap_dbl, handover_dbl = leg_base, gap_base, handover_base
-            if dbl_drop[prev_idx] is not None:
-                dbl_variant = Candidate(
-                    student_id=prev_cand.student_id, lesson_type=LessonType.DOUBLE,
-                    day=prev_cand.day, pickup=prev_cand.pickup, drop=dbl_drop[prev_idx],
-                    duration=settings.double_minutes, earliest_start=prev_cand.earliest_start,
-                    latest_start=prev_cand.latest_start - delta,
-                )
-                if chained:
-                    leg_dbl = _chain_leg(dbl_variant, cand, settings, travel_minutes)
-                    if leg_dbl is None:
-                        leg_dbl = settings.transfer_max_minutes + 1  # forces upgrade off below
-                else:
-                    gap_dbl = _unchained_gap(dbl_variant, cand, settings, travel_minutes)
-                    handover_dbl = dbl_variant.drop.key == cand.pickup.key
-                    if gap_dbl is None:
-                        gap_dbl = gap_base
-                        handover_dbl = handover_base
-
             duration_expr = prev_cand.duration + delta * prev_upgrade
 
+            # Option re-pick: every (prev option, curr option) combination gets its own
+            # chain-leg/gap value -- small in practice (each side offers at most a handful of
+            # windows/places), and collapses to the single `(prev_cand, cand)` pair exactly as
+            # before whenever neither side has anything to re-pick.
+            combos = [
+                (_combo(p_var, c_var, prev_idx, idx, k, m), p_option, c_option)
+                for k, (p_option, p_var) in enumerate(option_vars[prev_idx])
+                for m, (c_option, c_var) in enumerate(option_vars[idx])
+            ]
+
             if chained:
-                leg_expr = leg_base + (leg_dbl - leg_base) * prev_upgrade
+                leg_terms = []
+                for combo, p_option, c_option in combos:
+                    leg = _chain_leg(p_option, c_option, settings, travel_minutes)
+                    if leg is None:
+                        leg = settings.transfer_max_minutes + 1  # forces this combo off below
+                    leg_terms.append(combo * leg)
+                leg_expr = sum(leg_terms)
                 # Chained: next starts exactly when prev ends, no gap (production semantics --
                 # the leg happens inside next's own nominal time, not added to the timing); the
                 # leg only gates feasibility via the hard cap below and the overage objective.
@@ -2065,37 +2172,72 @@ def _solve_stage2(
                 tier3_terms.append(overage)
                 tight_by_pos[pos] = 1  # H9: chained always means gap 0
             else:
-                gap_expr = gap_base + (gap_dbl - gap_base) * prev_upgrade
+                gap_terms, drive_terms = [], []
+                for combo, p_option, c_option in combos:
+                    gap = _unchained_gap(p_option, c_option, settings, travel_minutes)
+                    if gap is None:
+                        # No travel data for this specific combo -- forbid it outright (there's
+                        # no hard cap on an unchained gap to violate instead, unlike the chained
+                        # sentinel above).
+                        if not isinstance(combo, int):
+                            model.Add(combo == 0)
+                        continue
+                    # SPEC §6.1 (added 2026-11-25): whether this pair's gap is a same-place
+                    # handover (its floor is handover_break_minutes, not driving) -- excluded
+                    # from tier2's "total minutes driving alone" below, mirroring stage 1.
+                    handover = p_option.drop.key == c_option.pickup.key
+                    gap_terms.append(combo * gap)
+                    drive_terms.append(combo * (0 if handover else gap))
+                gap_expr = sum(gap_terms) if gap_terms else 0
+                drive_expr = sum(drive_terms) if drive_terms else 0
                 model.Add(start_vars[idx] >= start_vars[prev_idx] + duration_expr + gap_expr)
-                drive_base = 0 if handover_base else gap_base
-                drive_dbl = 0 if handover_dbl else gap_dbl
-                drive_expr = drive_base + (drive_dbl - drive_base) * prev_upgrade
                 tier2_terms.append(drive_expr)
-                if cost_aware:
-                    # Extra waiting beyond the minimum required gap -- the ">=" above only
-                    # floors the gap, so without this cost term stage 2 would have no reason
-                    # to keep it tight (SPEC §6.2: idle time is costed here too, not just
-                    # stage 1's own circuit).
-                    idle_terms.append(
-                        start_vars[idx] - start_vars[prev_idx] - duration_expr - gap_expr,
-                    )
-                # H9: with no upgrade possible any more, gap_base is a plain number here (not a
-                # genuine decision) -- a minimum that alone already clears the break threshold
-                # can never be tight, no matter how stage 2 times it.
-                if gap_base >= settings.handover_break_minutes:
-                    tight_by_pos[pos] = 0
-                else:
-                    tight = model.NewBoolVar(f"tight2_{prev_idx}_{idx}")
-                    threshold = settings.handover_break_minutes
-                    model.Add(
-                        start_vars[idx] <= start_vars[prev_idx] + duration_expr + threshold - 1,
-                    ).OnlyEnforceIf(tight)
-                    model.Add(
-                        start_vars[idx] >= start_vars[prev_idx] + duration_expr + threshold,
-                    ).OnlyEnforceIf(tight.Not())
-                    tight_by_pos[pos] = tight
+                # Extra waiting beyond the minimum required gap -- the ">=" above only floors
+                # the gap, so without this term stage 2 would have no reason to keep it tight.
+                realized_gap_expr = start_vars[idx] - start_vars[prev_idx] - duration_expr
+                idle_terms.append(realized_gap_expr - gap_expr)
+
+                tight = model.NewBoolVar(f"tight2_{prev_idx}_{idx}")
+                threshold = settings.handover_break_minutes
+                model.Add(realized_gap_expr <= threshold - 1).OnlyEnforceIf(tight)
+                model.Add(realized_gap_expr >= threshold).OnlyEnforceIf(tight.Not())
+                tight_by_pos[pos] = tight
+
+                # Rule A (SPEC §6.1, added 2026-11-28; extended to stage 2 2026-11-30): same
+                # long_break_minutes reification as stage 1's own per-arc "is_long" boolean, now
+                # against the realized gap directly (always well-defined whether or not this
+                # pair's minimum gap is itself a re-pick decision).
+                is_long = model.NewBoolVar(f"longbreak2_{prev_idx}_{idx}")
+                model.Add(
+                    realized_gap_expr <= settings.long_break_minutes,
+                ).OnlyEnforceIf(is_long.Not())
+                model.Add(
+                    realized_gap_expr >= settings.long_break_minutes + 1,
+                ).OnlyEnforceIf(is_long)
+                day_long_break_terms[day].append(is_long)
         for pos in range(1, len(items) - 1):
             model.Add(tight_by_pos[pos] + tight_by_pos[pos + 1] <= 1)
+
+    # Rule A (SPEC §6.1): minimise days-with-a-long-break beyond max_days_with_long_break,
+    # mirroring stage 1's own tier_A exactly (one day-level bool, OR'd from that day's own
+    # per-pair "is_long" terms, then the excess over the week's one free day).
+    long_break_day_vars = []
+    for day in by_day:
+        terms = day_long_break_terms.get(day, [])
+        day_has_long_break = model.NewBoolVar(f"long_break_day2_{day}")
+        if terms:
+            model.AddMaxEquality(day_has_long_break, terms)
+        else:
+            model.Add(day_has_long_break == 0)
+        long_break_day_vars.append(day_has_long_break)
+    tier_A = 0
+    if long_break_day_vars:
+        long_break_day_count = sum(long_break_day_vars)
+        long_break_excess = model.NewIntVar(0, len(long_break_day_vars), "long_break_excess2")
+        model.AddMaxEquality(
+            long_break_excess, [long_break_day_count - settings.max_days_with_long_break, 0],
+        )
+        tier_A = long_break_excess
 
     day_span_terms = []
     if cost_aware:
@@ -2113,6 +2255,7 @@ def _solve_stage2(
     tier_value = sum(value_terms)
     tier2 = sum(tier2_terms) if tier2_terms else 0
     tier3 = sum(tier3_terms) if tier3_terms else 0
+    idle_total = sum(idle_terms) if idle_terms else 0
     if cost_aware:
         cost_terms = (
             [_scaled(settings.solo_drive_cost_per_minute) * term for term in tier2_terms]
@@ -2123,7 +2266,14 @@ def _solve_stage2(
         net_value = tier_value - (sum(cost_terms) if cost_terms else 0)
         tiers = ((net_value, False, None),)
     else:
-        tiers = ((tier_value, False, None), (tier2, True, None), (tier3, True, None))
+        # SPEC §6.1/§6.2 (extended 2026-11-30): after teaching value, rule A (no long break
+        # beyond one day a week) outranks alone-driving and chain-overage exactly as it does in
+        # stage 1, with idle time minimised last -- the tie-break among schedules that are
+        # already equally good on every rule above it.
+        tiers = (
+            (tier_value, False, None), (tier_A, True, None), (tier2, True, None),
+            (tier3, True, None), (idle_total, True, None),
+        )
 
     # Stage 2 is cheap by construction (no circuit); giving it the same total budget as stage 1
     # is a generous ceiling, not an expectation it'll ever be needed. "Never upgrade anything"
@@ -2141,14 +2291,21 @@ def _solve_stage2(
         for pos, (idx, cand, _) in enumerate(items):
             var = upgrade_vars[idx]
             upgraded = False if isinstance(var, int) else bool(solver.Value(var))
-            lesson_type = LessonType.DOUBLE if upgraded else cand.lesson_type
+            # Option re-pick: whichever sibling actually won (trivially `cand` itself when
+            # there was nothing else to pick from).
+            chosen = cand
+            for option, ovar in option_vars[idx]:
+                if isinstance(ovar, int) or solver.Value(ovar):
+                    chosen = option
+                    break
+            lesson_type = LessonType.DOUBLE if upgraded else chosen.lesson_type
             start = solver.Value(start_vars[idx])
-            duration = settings.minutes_for(lesson_type) if upgraded else cand.duration
-            drop = dbl_drop[idx] if upgraded else cand.drop
+            duration = settings.minutes_for(lesson_type) if upgraded else chosen.duration
+            drop = dbl_drop[idx] if upgraded else chosen.drop
             chained = pos > 0 and chain_resolved[(items[pos - 1][0], idx)]
             lessons.append(Lesson(
                 student_id=cand.student_id, day=day, start=start, end=start + duration,
-                lesson_type=lesson_type, pickup=cand.pickup, drop=drop, chained=chained,
+                lesson_type=lesson_type, pickup=chosen.pickup, drop=drop, chained=chained,
                 locked=idx in locked_indices,
             ))
     return lessons, result.possibly_nonreproducible

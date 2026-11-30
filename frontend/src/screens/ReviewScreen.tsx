@@ -1,6 +1,7 @@
 import { Fragment, useState } from 'react'
 import { useEffect } from 'react'
 import {
+  acceptBreakSuggestion,
   addLesson,
   changeLessonType,
   deleteLesson,
@@ -13,6 +14,8 @@ import {
   moveLesson,
   resolvePartial,
   swapLessons,
+  undoBreakSuggestion,
+  type BreakSuggestion,
   type DrivingTest,
   type ReviewData,
   type ReviewLesson,
@@ -160,6 +163,53 @@ function TestBlockRow({ test }: { test: DrivingTest }) {
         </div>
       </td>
     </tr>
+  )
+}
+
+function BreakSuggestionBanner({
+  suggestion, disabled, onChanged, onError,
+}: {
+  suggestion: BreakSuggestion
+  disabled: boolean
+  onChanged: (review: ReviewData) => void
+  onError: (message: string) => void
+}) {
+  const [busy, setBusy] = useState(false)
+
+  async function run(action: () => ReturnType<typeof acceptBreakSuggestion>) {
+    setBusy(true)
+    onError('')
+    const result = await action()
+    if (isError(result)) {
+      onError(result.error)
+    } else {
+      onChanged(result)
+    }
+    setBusy(false)
+  }
+
+  return (
+    <div
+      role="status"
+      style={{
+        margin: '10px 10px 0', padding: '10px 14px', borderRadius: 'var(--radius-md)',
+        border: '1.5px solid var(--color-warning)', background: 'var(--color-warning-tint)',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12,
+        flexWrap: 'wrap',
+      }}
+    >
+      <span>
+        ההפסקה הארוכה ביום {DAY_LABELS[suggestion.day]} ({suggestion.gap_minutes} דק&apos;) נוצרת
+        בגלל השיעור של {studentLabel(suggestion.student_id, suggestion.student_name)} ב-
+        {minutesToTimeInput(suggestion.lesson_start)}. להסיר אותו?
+      </span>
+      <button
+        type="button" className="btn btn-secondary btn-sm" disabled={disabled || busy}
+        onClick={() => void run(() => acceptBreakSuggestion(suggestion.day))}
+      >
+        הסר
+      </button>
+    </div>
   )
 }
 
@@ -597,6 +647,26 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
       {actionError && <p role="alert" className="banner banner-danger">{actionError}</p>}
       {exportError && <p role="alert" className="banner banner-danger">לא ניתן לייצא: {exportError}</p>}
 
+      {review.break_suggestion_undo_available && (
+        <div
+          role="status" className="banner banner-info"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}
+        >
+          <span>השיעור שהוסר כדי לקבץ את היום נשמר -- אפשר להחזיר אותו.</span>
+          <button
+            type="button" className="btn btn-secondary btn-sm" disabled={anyActionRunning}
+            onClick={() => void (async () => {
+              setActionError('')
+              const result = await undoBreakSuggestion()
+              if (isError(result)) setActionError(result.error)
+              else setReview(result)
+            })()}
+          >
+            בטל הסרה
+          </button>
+        </div>
+      )}
+
       {review.auto_unlocked_students.length > 0 && (
         <p role="alert" className="banner banner-warning">
           <WarningIcon />
@@ -692,6 +762,14 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
                 </span>
               )}
             </div>
+            {review.break_suggestions
+              .filter((suggestion) => suggestion.day === day)
+              .map((suggestion) => (
+                <BreakSuggestionBanner
+                  key={suggestion.lesson_index} suggestion={suggestion}
+                  disabled={anyActionRunning} onChanged={setReview} onError={setActionError}
+                />
+              ))}
             <table
               className="app-table"
               style={{

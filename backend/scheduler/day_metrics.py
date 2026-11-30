@@ -80,3 +80,61 @@ def compute_week_metrics(
             solo_drive_minutes=solo_drive_minutes,
         ))
     return WeekMetrics(days=tuple(days))
+
+
+@dataclass(frozen=True)
+class BreakSuggestion:
+    """A day whose one long break (SPEC §6.1's Rule A threshold, `long_break_minutes`) is
+    cleanly attributable to a single lesson -- removing it (and no other) closes every long
+    break that day, a plain, display-only analysis (not a rule, nothing `validate()` enforces),
+    offered on the Review screen as a one-click suggestion (SPEC §8, added 2026-11-30)."""
+
+    day: int
+    lesson_index: int  # into Schedule.lessons, for the accept action
+    student_id: str
+    lesson_start: int
+    gap_minutes: int
+
+
+def break_suggestions(schedule: Schedule, settings: Settings) -> tuple[BreakSuggestion, ...]:
+    """Only a day with *exactly one* long-break gap is considered: with two or more, no single
+    removal can be credited with "the" long break, so nothing is suggested for that day. A
+    driving-test block is never the suggested lesson -- it isn't a regular lesson the
+    instructor can pull from the schedule this way."""
+    by_day: dict[int, list[tuple[int, Lesson]]] = defaultdict(list)
+    for index, lesson in enumerate(schedule.lessons):
+        by_day[lesson.day].append((index, lesson))
+
+    suggestions: list[BreakSuggestion] = []
+    for day, indexed in sorted(by_day.items()):
+        items = sorted(indexed, key=lambda item: item[1].start)
+        long_gap_positions = [
+            pos for pos in range(1, len(items))
+            if items[pos][1].start - items[pos - 1][1].end > settings.long_break_minutes
+        ]
+        if len(long_gap_positions) != 1:
+            continue
+        pos = long_gap_positions[0]
+        gap_minutes = items[pos][1].start - items[pos - 1][1].end
+
+        def closes_every_long_break(removed_pos: int, items=items) -> bool:
+            remaining = [item for p, item in enumerate(items) if p != removed_pos]
+            return all(
+                b[1].start - a[1].end <= settings.long_break_minutes
+                for a, b in zip(remaining, remaining[1:], strict=False)
+            )
+
+        # Prefer the later side of the gap (matches how the instructor themselves would frame
+        # it -- "this lesson shows up after a gap" -- falling back to the earlier side only
+        # when that's the one that actually closes it).
+        for candidate_pos in (pos, pos - 1):
+            index, lesson = items[candidate_pos]
+            if lesson.lesson_type == LessonType.TEST or lesson.locked:
+                continue
+            if closes_every_long_break(candidate_pos):
+                suggestions.append(BreakSuggestion(
+                    day=day, lesson_index=index, student_id=lesson.student_id,
+                    lesson_start=lesson.start, gap_minutes=gap_minutes,
+                ))
+                break
+    return tuple(suggestions)
