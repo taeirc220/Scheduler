@@ -525,6 +525,27 @@ def test_must_schedule_is_soft_never_blocks_the_solve():
     assert [u.student_id for u in result.unscheduled] == ["S1"]
 
 
+def test_tiers_total_reflects_the_extra_must_schedule_tier_not_a_hardcoded_count():
+    """Bug fixed 2026-11-30: after stage 1's fairness phase hands off to its "remaining tiers"
+    continuation, the combined `tiers_total`/`tiers_completed` used to hardcode the fairness
+    phase as exactly 1 tier -- wrong whenever a must_schedule/internal-test student gives it its
+    own extra tier ahead of fairness (2 tiers, not 1). This is the "6 of 5"/"1 of 5" the
+    instructor saw on the exported run details. Flipping one student to must_schedule=True,
+    with everything else identical, must raise `tiers_total` by exactly 1."""
+    student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    student2 = _student("S2", [Window(0, 605, 665, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+
+    plain = solve(_parsed(student1, student2), _settings(), _fixed_travel(0), locations)
+
+    forced1 = _student("S1", [Window(0, 480, 540, (HOME,))], must_schedule=True)
+    with_forced = solve(_parsed(forced1, student2), _settings(), _fixed_travel(0), locations)
+
+    assert with_forced.tiers_total == plain.tiers_total + 1
+
+
 def test_h6_candidate_outside_working_hours_is_never_scheduled():
     student = _student("S1", [Window(0, 480, 600, (HOME,))])
     locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
@@ -1887,12 +1908,12 @@ def test_solver_closes_one_of_two_forced_long_gaps_with_a_flexible_student():
     long_break_days = 0
     for lessons in by_day.values():
         lessons.sort(key=lambda lesson: lesson.start)
-        for prev, nxt in zip(lessons, lessons[1:]):
+        for prev, nxt in zip(lessons, lessons[1:], strict=False):
             if nxt.start - prev.end > 30:
                 long_break_days += 1
                 break
     assert long_break_days == 1  # rule A tolerates exactly 1, but no more, given the choice
-    s3_lesson = next(l for l in result.schedule.lessons if l.student_id == "S3")
+    s3_lesson = next(lesson for lesson in result.schedule.lessons if lesson.student_id == "S3")
     assert s3_lesson.day in (0, 1)  # must close one of the two gaps, not sit it out on day 2
 
 

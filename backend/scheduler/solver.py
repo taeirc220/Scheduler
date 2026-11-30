@@ -1351,8 +1351,23 @@ _FAIRNESS_VARIANT_BUDGET_SHARE = 0.6  # each stage-1 variant's fairness-only run
                               # matters more than wall time. The two variants combined can
                               # therefore use up to 2 * 0.6 = 1.2x the total budget just on
                               # fairness before the winner's own remaining tiers run at all --
-                              # accepted deliberately; `_MIN_TIER_BUDGET` still floors whatever
-                              # is left for them even if both variants use their full share.
+                              # accepted deliberately; `_MIN_REMAINING_TIERS_BUDGET_SHARE` below
+                              # still floors whatever is left for them even if both variants use
+                              # their full share.
+
+_MIN_REMAINING_TIERS_BUDGET_SHARE = 0.4  # fixed bug, 2026-11-30: the tiers after fairness
+    # (tier_A, sessions, alone-driving/chain-overage/idle or cost-aware's combined objective,
+    # tie-break) used to be floored only by the flat `_MIN_TIER_BUDGET` (1 second, shared across
+    # ALL of them) whenever both fairness variants spent their full
+    # `_FAIRNESS_VARIANT_BUDGET_SHARE`. Measured on the real week: once rule A's and H9's extra
+    # per-arc booleans made the fairness search slower, both variants started hitting that cap
+    # on every run (72s combined against a 60s total budget), and 1 second was not enough for
+    # even the first remaining tier to reach FEASIBLE -- `tiers_completed` stuck at 1 of 5 no
+    # matter the input. This floor is a share of the *whole* stage-1 budget rather than a fixed
+    # second count, so it scales with `solver_time_limit_seconds` instead of shrinking
+    # proportionally as the instructor raises that setting, and it is independent of how much
+    # the fairness variants actually spent -- those can still run up to their own 1.2x combined
+    # ceiling, but the remaining tiers are never left with less than this share to work with.
 
 _WALL_CLOCK_SAFETY_MULTIPLIER = 10.0  # layer 2 of SPEC §11's time budget: a secondary,
                                       # wall-clock cap set alongside the deterministic one, at
@@ -1460,7 +1475,26 @@ def _run_tiers(
             model.Minimize(objective)
         else:
             model.Maximize(objective)
+        logging.info(
+            "tier %d: budget=%.2fs total_vars=%d hint_vars=%d",
+            tier_index, remaining, len(model.Proto().variables),
+            len(model.Proto().solution_hint.vars),
+        )
+        _tier_t0 = time.monotonic()
         status = solver.Solve(model)
+        # `solver.deterministic_time`/`wall_time` raise RuntimeError if Solve() never actually
+        # produced a response (e.g. a test double that returns a status directly, SPEC §11's
+        # own tests) -- same guard `_hit_wall_clock_cap` below already needs, for the same
+        # reason.
+        try:
+            det_time, wall_time = solver.deterministic_time, solver.wall_time
+        except RuntimeError:
+            det_time, wall_time = -1.0, -1.0
+        logging.info(
+            "tier %d done: status=%s det_time=%.2fs wall_time=%.2fs wall_clock=%.2fs",
+            tier_index, solver.StatusName(status), det_time, wall_time,
+            time.monotonic() - _tier_t0,
+        )
         if _hit_wall_clock_cap(solver, remaining, wall_clock_cap=wall_clock_cap):
             possibly_nonreproducible = True
 
@@ -1730,6 +1764,7 @@ def _solve_stage1(
         )
         remaining_budget = max(
             _MIN_TIER_BUDGET,
+            settings.solver_time_limit_seconds * _MIN_REMAINING_TIERS_BUDGET_SHARE,
             settings.solver_time_limit_seconds - greedy_variants_time,
         )
         # rest's own tier index is 0-based within its own tuple; the main tier already took
@@ -1774,8 +1809,12 @@ def _solve_stage1(
             winning, chain_resolved = chosen.winning, chosen.chain_resolved
         nodes = chosen.nodes
         final_result = _TierRunResult(
-            tiers_completed=1 + rest.tiers_completed,
-            tiers_total=1 + rest.tiers_total,
+            # Bug fixed 2026-11-30: this used to hardcode the fairness phase as exactly 1 tier,
+            # but it's `chosen.result.tiers_completed`/`tiers_total` (1 tier normally, 2 when
+            # "חובה לשבץ"/internal tests add their own tier ahead of fairness) -- the hardcoded
+            # "1" is why the instructor's own export once showed "6 of 5" and once "1 of 5".
+            tiers_completed=chosen.result.tiers_completed + rest.tiers_completed,
+            tiers_total=chosen.result.tiers_total + rest.tiers_total,
             deterministic_time_used=rest.deterministic_time_used,  # combined with both
                                                                     # variants' below
             possibly_nonreproducible=(
@@ -1788,7 +1827,8 @@ def _solve_stage1(
     _t7 = time.monotonic()
     logging.info(
         "stage 1 remaining tiers (winner only): %.1fs, %d tiers",
-        _t7 - _t6, max(0, final_result.tiers_completed - 1),
+        _t7 - _t6, 0 if chosen.used_greedy_floor or chosen.result.tiers_completed == 0
+        else rest.tiers_completed,
     )
 
     # Report the total work across both fairness runs plus the winner's continuation -- that's
@@ -2178,7 +2218,7 @@ def solve(
                 if solver.Value(n.scheduled) and n.candidate.lesson_type != LessonType.TEST
             ],
             parsed, settings, location_for, nodes,
-            tier_index + 1, 0.0, False, driving_tests=driving_tests,
+            tier_index + 1, tier_index + 1, 0.0, False, driving_tests=driving_tests,
             travel_minutes=travel_minutes, fairness_boost_by_student=fairness_boost_by_student,
         )
         on_checkpoint(provisional)
@@ -2211,7 +2251,8 @@ def solve(
         ]
         legacy_result = _build_result(
             legacy_lessons, parsed, legacy_settings, location_for, legacy_nodes,
-            legacy_stage1_result.tiers_completed, legacy_stage1_result.deterministic_time_used,
+            legacy_stage1_result.tiers_completed, legacy_stage1_result.tiers_total,
+            legacy_stage1_result.deterministic_time_used,
             legacy_stage1_result.possibly_nonreproducible or legacy_stage2_nonreproducible
             or legacy_used_floor,
             status="OPTIMAL" if legacy_stage1_result.all_optimal and not legacy_used_floor
@@ -2252,7 +2293,8 @@ def solve(
         lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
         cost_aware_result = _build_result(
             lessons, parsed, settings, location_for, stage1_nodes,
-            stage1_result.tiers_completed, stage1_result.deterministic_time_used,
+            stage1_result.tiers_completed, stage1_result.tiers_total,
+            stage1_result.deterministic_time_used,
             stage1_result.possibly_nonreproducible or stage2_nonreproducible
             or used_greedy_floor,
             status="OPTIMAL" if stage1_result.all_optimal and not used_greedy_floor
@@ -2308,7 +2350,8 @@ def solve(
 
         result = _build_result(
             lessons, parsed, settings, location_for, stage1_nodes,
-            stage1_result.tiers_completed, stage1_result.deterministic_time_used,
+            stage1_result.tiers_completed, stage1_result.tiers_total,
+            stage1_result.deterministic_time_used,
             stage1_result.possibly_nonreproducible or stage2_nonreproducible or used_greedy_floor,
             status="OPTIMAL" if stage1_result.all_optimal and not used_greedy_floor else "FEASIBLE",
             objective_gap=stage1_result.worst_gap, driving_tests=driving_tests,
@@ -2417,6 +2460,7 @@ def _build_result(
     location_for: LocationFor,
     stage1_nodes: list[_Node],
     tiers_completed: int,
+    tiers_total: int,
     deterministic_time_used: float,
     possibly_nonreproducible: bool,
     status: str = "FEASIBLE",
@@ -2456,6 +2500,7 @@ def _build_result(
         objective_gap=objective_gap,
         unscheduled=tuple(unscheduled),
         tiers_completed=tiers_completed,
+        tiers_total=tiers_total,
         deterministic_time_used=deterministic_time_used,
         possibly_nonreproducible=possibly_nonreproducible,
     )

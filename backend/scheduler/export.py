@@ -8,7 +8,7 @@ import io
 from datetime import date, timedelta
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.worksheet.page import PageMargins
 from openpyxl.worksheet.pagebreak import Break
 from openpyxl.worksheet.worksheet import Worksheet
@@ -36,6 +36,29 @@ from scheduler.rules import TravelMinutes, internal_test_option_for_lesson, tran
 # own order (SPEC §4).
 _DAY_NAMES = ("ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי")
 
+# Added 2026-11-30: light, readable row fills marking driving-test and internal-test rows,
+# consistent across every sheet that lists lessons by row (weekly, by-student, print view).
+_DRIVING_TEST_FILL = PatternFill(start_color="FFFFF2CC", end_color="FFFFF2CC", fill_type="solid")
+_INTERNAL_TEST_FILL = PatternFill(start_color="FFE6D9F2", end_color="FFE6D9F2", fill_type="solid")
+
+
+def _apply_row_fill(
+    sheet: Worksheet, row: int, min_col: int, max_col: int, fill: PatternFill,
+) -> None:
+    for col in range(min_col, max_col + 1):
+        sheet.cell(row=row, column=col).fill = fill
+
+
+def _write_test_legend(sheet: Worksheet, start_column: int) -> None:
+    """A small legend (SPEC §10, added 2026-11-30) naming what the two row colors mean --
+    both swatches in the header row itself (never a row of their own), a couple of columns past
+    the real table, so they can't shift the data rows' own row numbers or be mistaken for one."""
+    driving_cell = sheet.cell(row=1, column=start_column, value="טסט נהיגה")
+    driving_cell.fill = _DRIVING_TEST_FILL
+    internal_cell = sheet.cell(row=1, column=start_column + 2, value="טסט פנימי")
+    internal_cell.fill = _INTERNAL_TEST_FILL
+
+
 _PLACE_FALLBACK = {Place.HOME: "בית", Place.MALL: "קניון איילון", Place.SCHOOL: "בית הספר"}
 _LESSON_TYPE_LABELS = {
     "STANDARD": "שיעור וחצי", "DOUBLE": "שיעור כפול", "INTERNAL_TEST": "טסט פנימי",
@@ -50,7 +73,7 @@ _REASON_LABELS = {
     "PLACE_UNRESOLVED": "מקום (קניון או בית ספר) לא זוהה ברשימת המקומות",
     "LOCATION_UNVERIFIED": "מיקום לא אומת",
     "OUTSIDE_WORKING_HOURS": "כל האפשרויות יוצאות משעות העבודה",
-    "NO_FREE_SLOT": "לא נמצא מקום פנוי -- האפשרויות הפנויות הלכו לשיעורים בעלי ערך גבוה יותר",
+    "NO_FREE_SLOT": "לא נשאר מקום פנוי בשעות שהגיש/ה",
     # SPEC §6.2 (2026-11-16): the cost-aware objective's own version of NO_FREE_SLOT -- a legal
     # slot existed, but its driving/waiting/lateness cost outweighed the lesson's own value.
     "NOT_WORTH_THE_COST": "נמצאה אפשרות, אבל הנסיעה וההמתנה שהיא גוררת לא הצדיקו את השיעור הזה",
@@ -126,16 +149,24 @@ def _by_day_sorted(schedule: Schedule) -> dict[int, list[Lesson]]:
 def _weekly_row(
     lesson: Lesson, transfer_columns: tuple[str, float | str, float | str], week_start: date,
     students_by_id: dict[str, Student], places_by_id: dict[str, PlaceEntry],
+    internal_tests_by_student: dict[str, InternalTest] | None = None,
+    settings: Settings | None = None, meeting_point: Location | None = None,
+    travel_minutes: TravelMinutes | None = None,
 ) -> tuple:
     student = students_by_id.get(lesson.student_id)
     name = student.name if student is not None else lesson.student_id
+    type_label = _LESSON_TYPE_LABELS[lesson.lesson_type.value]
+    if internal_tests_by_student is not None and settings is not None:
+        type_label += _internal_test_detail(
+            lesson, internal_tests_by_student, settings, meeting_point, travel_minutes,
+        )
     return (
         week_start + timedelta(days=lesson.day),
         DAY_HEADERS[lesson.day].removeprefix("יום "),
         _format_time(lesson.start),
         _format_time(lesson.end),
         name,
-        _LESSON_TYPE_LABELS[lesson.lesson_type.value],
+        type_label,
         _place_display(lesson.pickup, places_by_id),
         _place_display(lesson.drop, places_by_id),
         *transfer_columns,
@@ -143,6 +174,31 @@ def _weekly_row(
 
 
 _HAS_TEST_NOTE = "טסט השבוע"
+
+# The meeting point's short form for an inline detail (the full display name already carries
+# the city, too long to repeat on every session row) -- "טבנקין 37" out of "טבנקين 37, תל אביב".
+_MEETING_POINT_SHORT = INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME.split(",")[0]
+
+
+def _internal_test_detail(
+    lesson: Lesson, internal_tests_by_student: dict[str, InternalTest], settings: Settings,
+    meeting_point: Location | None, travel_minutes: TravelMinutes | None,
+) -> str:
+    """The internal test's own fixed time, e.g. "טסט ב-15:00, טבנקין 37" (SPEC §6.7, added
+    2026-11-30) -- the session row's own start/end is the whole block (pre-test lessons plus the
+    test plus the drive back), not the test's own moment, so without this the instructor would
+    have to re-derive the test time by hand on every sheet that lists it."""
+    if lesson.lesson_type != LessonType.INTERNAL_TEST:
+        return ""
+    internal_test = internal_tests_by_student.get(lesson.student_id)
+    if internal_test is None or travel_minutes is None:
+        return ""
+    option = internal_test_option_for_lesson(
+        internal_test, lesson, settings, meeting_point, travel_minutes,
+    )
+    if option is None:
+        return ""
+    return f" (טסט ב-{_format_time(option.test_start)}, {_MEETING_POINT_SHORT})"
 
 
 def _test_row(
@@ -185,29 +241,41 @@ def _weekly_sheet(
     workbook: Workbook, schedule: Schedule, settings: Settings, travel_minutes: TravelMinutes,
     week_start: date, students_by_id: dict[str, Student], places_by_id: dict[str, PlaceEntry],
     driving_tests: tuple[DrivingTest, ...] = (),
+    internal_tests: tuple[InternalTest, ...] = (),
+    internal_test_meeting_point: Location | None = None,
 ) -> None:
     sheet = workbook.active
     sheet.title = "לו\"ז שבועי"
     _write_header(sheet, _WEEKLY_HEADER)
+    _write_test_legend(sheet, start_column=len(_WEEKLY_HEADER) + 2)
+    internal_tests_by_student = {test.student_id: test for test in internal_tests}
     # Each driving test's leg calculation stays within its own day's *lessons* only (unaffected
     # by a test landing in between) -- the test row itself is merged in afterward, purely by
     # chronological position, not treated as a neighbour for any lesson's own leg.
-    rows: list[tuple[int, int, tuple]] = []
+    rows: list[tuple[int, int, tuple, str]] = []
     for lessons in _by_day_sorted(schedule).values():
         for index, lesson in enumerate(lessons):
             prev = lessons[index - 1] if index > 0 else None
             transfer_columns = _transfer_columns(prev, lesson, settings, travel_minutes)
-            row = _weekly_row(lesson, transfer_columns, week_start, students_by_id, places_by_id)
-            rows.append((lesson.day, lesson.start, row))
+            row = _weekly_row(
+                lesson, transfer_columns, week_start, students_by_id, places_by_id,
+                internal_tests_by_student, settings, internal_test_meeting_point, travel_minutes,
+            )
+            kind = "internal" if lesson.lesson_type == LessonType.INTERNAL_TEST else ""
+            rows.append((lesson.day, lesson.start, row, kind))
     for test in driving_tests:
         rows.append((
             test.day, test.block_start(settings),
-            _test_row(test, settings, week_start, students_by_id),
+            _test_row(test, settings, week_start, students_by_id), "driving",
         ))
     rows.sort(key=lambda entry: (entry[0], entry[1]))
-    for _day, _start, row in rows:
+    for _day, _start, row, kind in rows:
         sheet.append(row)
         _highlight_long_solo_drive(sheet.cell(row=sheet.max_row, column=11), row[-1], settings)
+        if kind == "driving":
+            _apply_row_fill(sheet, sheet.max_row, 1, len(_WEEKLY_HEADER), _DRIVING_TEST_FILL)
+        elif kind == "internal":
+            _apply_row_fill(sheet, sheet.max_row, 1, len(_WEEKLY_HEADER), _INTERNAL_TEST_FILL)
     for row in sheet.iter_rows(min_row=2, min_col=1, max_col=1):
         row[0].number_format = "DD/MM/YYYY"
 
@@ -216,9 +284,12 @@ def _by_student_sheet(
     workbook: Workbook, schedule: Schedule, settings: Settings, travel_minutes: TravelMinutes,
     unscheduled_by_student: dict[str, str], week_start: date, students: list[Student],
     places_by_id: dict[str, PlaceEntry], test_student_ids: frozenset[str] = frozenset(),
+    internal_tests: tuple[InternalTest, ...] = (),
+    internal_test_meeting_point: Location | None = None,
 ) -> None:
     sheet = workbook.create_sheet("לפי תלמיד")
     _write_header(sheet, (*_WEEKLY_HEADER, "הערה"))
+    internal_tests_by_student = {test.student_id: test for test in internal_tests}
 
     by_day = _by_day_sorted(schedule)
     transfer_by_lesson: dict[int, tuple[str, float | str, float | str]] = {}
@@ -243,16 +314,22 @@ def _by_student_sheet(
                 _HAS_TEST_NOTE if student.id in test_student_ids
                 else f"לא שובץ: {unscheduled_by_student.get(student.id, '')}"
             )
-            rows.append((None, "", "", "", student.name, "", "", "", "", "", "", note))
+            rows.append((None, "", "", "", student.name, "", "", "", "", "", "", note, False))
             continue
         for lesson in lessons:
             row = _weekly_row(
                 lesson, transfer_by_lesson[id(lesson)], week_start, students_by_id, places_by_id,
+                internal_tests_by_student, settings, internal_test_meeting_point, travel_minutes,
             )
-            rows.append((*row, ""))
+            rows.append((
+                *row, "", lesson.lesson_type == LessonType.INTERNAL_TEST,
+            ))
     for row in rows:
-        sheet.append(row)
+        *row, is_internal_test = row
+        sheet.append(tuple(row))
         _highlight_long_solo_drive(sheet.cell(row=sheet.max_row, column=11), row[10], settings)
+        if is_internal_test:
+            _apply_row_fill(sheet, sheet.max_row, 1, len(_WEEKLY_HEADER) + 1, _INTERNAL_TEST_FILL)
     for row in sheet.iter_rows(min_row=2, min_col=1, max_col=1):
         if row[0].value is not None:
             row[0].number_format = "DD/MM/YYYY"
@@ -377,42 +454,81 @@ _PRINT_HEADER = (
 def _print_view_sheet(
     workbook: Workbook, schedule: Schedule, settings: Settings, travel_minutes: TravelMinutes,
     week_start: date, students_by_id: dict[str, Student], places_by_id: dict[str, PlaceEntry],
+    driving_tests: tuple[DrivingTest, ...] = (),
+    internal_tests: tuple[InternalTest, ...] = (),
+    internal_test_meeting_point: Location | None = None,
 ) -> None:
     """A print-friendly daily view (SPEC §10): one page per day, landscape, the header row
-    repeated on every printed page -- for the instructor to print and carry, not to scroll."""
+    repeated on every printed page -- for the instructor to print and carry, not to scroll.
+    Driving-test blocks are merged into each day's own rows in chronological order (added
+    2026-11-30), same as the weekly sheet, so the printed page matches what's on screen."""
     sheet = workbook.create_sheet("תצוגה להדפסה")
     sheet.sheet_view.rightToLeft = True
     sheet.page_setup.orientation = "landscape"
     sheet.page_margins = PageMargins(left=0.5, right=0.5, top=0.5, bottom=0.5)
     sheet.print_title_rows = "1:1"
 
+    internal_tests_by_student = {test.student_id: test for test in internal_tests}
     by_day = _by_day_sorted(schedule)
-    days = sorted(by_day)
+    tests_by_day: dict[int, list[DrivingTest]] = {}
+    for test in driving_tests:
+        tests_by_day.setdefault(test.day, []).append(test)
+    days = sorted(set(by_day) | set(tests_by_day))
     sheet.append(("יום", *_PRINT_HEADER))
     for cell in sheet[1]:
         cell.font = Font(bold=True)
     sheet.freeze_panes = "A2"
+    _write_test_legend(sheet, start_column=len(_PRINT_HEADER) + 3)
 
     for day in days:
-        lessons = by_day[day]
-        day_date = (week_start + timedelta(days=day)).strftime("%d/%m/%Y")
-        day_label = f"יום {_DAY_NAMES[day]} ({day_date})"
+        lessons = by_day.get(day, [])
+        entries: list[tuple[int, tuple, str, float | str]] = []
         for index, lesson in enumerate(lessons):
             prev = lessons[index - 1] if index > 0 else None
             transfer_columns = _transfer_columns(prev, lesson, settings, travel_minutes)
             student = students_by_id.get(lesson.student_id)
             name = student.name if student is not None else lesson.student_id
-            sheet.append((
-                day_label if index == 0 else "",
-                _format_time(lesson.start), _format_time(lesson.end), name,
-                _LESSON_TYPE_LABELS[lesson.lesson_type.value],
+            type_label = _LESSON_TYPE_LABELS[lesson.lesson_type.value] + _internal_test_detail(
+                lesson, internal_tests_by_student, settings, internal_test_meeting_point,
+                travel_minutes,
+            )
+            row = (
+                _format_time(lesson.start), _format_time(lesson.end), name, type_label,
                 _place_display(lesson.pickup, places_by_id),
                 _place_display(lesson.drop, places_by_id),
                 *transfer_columns,
-            ))
-            _highlight_long_solo_drive(
-                sheet.cell(row=sheet.max_row, column=10), transfer_columns[-1], settings,
             )
+            kind = "internal" if lesson.lesson_type == LessonType.INTERNAL_TEST else ""
+            entries.append((lesson.start, row, kind, transfer_columns[-1]))
+        for test in tests_by_day.get(day, []):
+            names = ", ".join(
+                students_by_id[sid].name if sid in students_by_id else sid
+                for sid in test.student_ids
+            )
+            mall = _PLACE_FALLBACK[Place.MALL]
+            row = (
+                _format_time(test.block_start(settings)), _format_time(test.block_end(settings)),
+                names, "טסט", mall, mall, "נפרד", "", "",
+            )
+            entries.append((test.block_start(settings), row, "driving", ""))
+        entries.sort(key=lambda entry: entry[0])
+
+        day_date = (week_start + timedelta(days=day)).strftime("%d/%m/%Y")
+        day_label = f"יום {_DAY_NAMES[day]} ({day_date})"
+        for index, (_start, row, kind, solo_minutes) in enumerate(entries):
+            sheet.append((day_label if index == 0 else "", *row))
+            if kind != "driving":
+                _highlight_long_solo_drive(
+                    sheet.cell(row=sheet.max_row, column=10), solo_minutes, settings,
+                )
+            if kind == "driving":
+                _apply_row_fill(
+                    sheet, sheet.max_row, 1, len(_PRINT_HEADER) + 1, _DRIVING_TEST_FILL,
+                )
+            elif kind == "internal":
+                _apply_row_fill(
+                    sheet, sheet.max_row, 1, len(_PRINT_HEADER) + 1, _INTERNAL_TEST_FILL,
+                )
         if day != days[-1]:
             sheet.row_breaks.append(Break(id=sheet.max_row))
 
@@ -465,7 +581,7 @@ def _run_details_sheet(
     rows: list[tuple[str, object]] = [
         ("תאריך תחילת השבוע", week_start.strftime("%d/%m/%Y")),
         ("סטטוס פתרון", _STATUS_LABELS.get(result.status, result.status)),
-        ("שלבים שהושלמו", f"{result.tiers_completed} מתוך 5"),
+        ("שלבים שהושלמו", f"{result.tiers_completed} מתוך {result.tiers_total}"),
         ("זמן דטרמיניסטי (שניות)", round(deterministic_time_used, 2)),
         ("זמן שעון (שניות)", round(wall_seconds, 1) if wall_seconds is not None else "לא נמדד"),
         (
@@ -515,16 +631,17 @@ def build_workbook(
     workbook = Workbook()
     _weekly_sheet(
         workbook, result.schedule, settings, travel_minutes, week_start, students_by_id,
-        places_by_id, driving_tests,
+        places_by_id, driving_tests, internal_tests, internal_test_meeting_point,
     )
     _by_student_sheet(
         workbook, result.schedule, settings, travel_minutes, unscheduled_by_student, week_start,
-        parsed.students, places_by_id, test_student_ids,
+        parsed.students, places_by_id, test_student_ids, internal_tests,
+        internal_test_meeting_point,
     )
     _unscheduled_sheet(workbook, result, students_by_id)
     _print_view_sheet(
         workbook, result.schedule, settings, travel_minutes, week_start, students_by_id,
-        places_by_id,
+        places_by_id, driving_tests, internal_tests, internal_test_meeting_point,
     )
     _messages_sheet(
         workbook, result.schedule, settings, week_start, parsed.students, places_by_id,

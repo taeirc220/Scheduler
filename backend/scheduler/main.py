@@ -1130,6 +1130,7 @@ def _solve_result_dict() -> dict:
         "status": result.status,
         "objective_gap": result.objective_gap,
         "tiers_completed": result.tiers_completed,
+        "tiers_total": result.tiers_total,
         "deterministic_time_used": result.deterministic_time_used,
         "possibly_nonreproducible": result.possibly_nonreproducible,
         "scheduled_count": len(result.schedule.lessons),

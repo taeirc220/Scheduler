@@ -7,7 +7,7 @@ const LABELS: Record<string, string> = {
   PLACE_UNRESOLVED: 'מקום (קניון או בית ספר) לא זוהה ברשימת המקומות',
   LOCATION_UNVERIFIED: 'מיקום לא אומת',
   OUTSIDE_WORKING_HOURS: 'כל האפשרויות יוצאות משעות העבודה',
-  NO_FREE_SLOT: 'לא נמצא מקום פנוי -- האפשרויות הפנויות הלכו לשיעורים בעלי ערך גבוה יותר',
+  NO_FREE_SLOT: 'לא נשאר מקום פנוי בשעות שהגיש/ה',
   // SPEC §6.2 (2026-11-16): the cost-aware objective's own version of NO_FREE_SLOT -- a legal
   // slot existed, but its driving/waiting/lateness cost outweighed the lesson's own value.
   NOT_WORTH_THE_COST: 'נמצאה אפשרות, אבל הנסיעה וההמתנה שהיא גוררת לא הצדיקו את השיעור הזה',

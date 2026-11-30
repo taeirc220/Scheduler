@@ -439,11 +439,14 @@ class Unscheduled:
 class SolveResult:
     """The solver's output (SPEC §7): the schedule, its optimisation status and gap, and every
     unscheduled student (zero lessons) with a reason. `status` is "OPTIMAL" or "FEASIBLE".
-    `tiers_completed` is how many of stage 1's five §6.2 objective tiers were actually solved
-    and locked in (0-5); any tier beyond it was cut short by the time budget and never ran, so
-    the returned schedule reflects only the tiers that did (stage 2's DOUBLE-upgrade pass is not
-    counted here -- it's cheap enough to always complete). `deterministic_time_used` is the
-    summed deterministic
+    `tiers_completed` is how many of stage 1's objective tiers were actually solved and locked
+    in, out of `tiers_total`; any tier beyond it was cut short by the time budget and never ran,
+    so the returned schedule reflects only the tiers that did (stage 2's DOUBLE-upgrade pass is
+    not counted here -- it's cheap enough to always complete). `tiers_total` varies by settings
+    (legacy vs. cost_aware have different tier counts, and "חובה לשבץ"/internal tests add a tier
+    ahead of fairness only when at least one applies) -- fixed bug, 2026-11-30: the exported run
+    details used to hardcode "out of 5", which could read as more or fewer tiers than this run
+    actually had. `deterministic_time_used` is the summed deterministic
     time (CP-SAT's own stable unit, not wall-clock) across every tier that ran -- the reliable
     number for comparing solver changes; wall-clock varies with machine load and should only be
     recorded alongside it in the run log (§10), never compared across runs on its own.
@@ -456,5 +459,6 @@ class SolveResult:
     objective_gap: float
     unscheduled: tuple[Unscheduled, ...]
     tiers_completed: int = 6
+    tiers_total: int = 5
     deterministic_time_used: float = 0.0
     possibly_nonreproducible: bool = False

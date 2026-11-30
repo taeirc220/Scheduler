@@ -610,6 +610,47 @@ def test_messages_sheet_omits_the_weekly_lessons_line_for_a_test_only_student():
     assert "השיעורים שלך השבוע" not in message
 
 
+def test_weekly_sheet_colors_a_driving_test_row_yellow_and_shows_a_legend():
+    student = _student("S1", "דנה", [])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+
+    sheets = _basic_export([], [student], driving_tests=(test,))
+
+    sheet = sheets['לו"ז שבועי']
+    test_row_cell = sheet.cell(row=2, column=5)  # row 1 is the header; row 2 is the test row
+    assert test_row_cell.fill.fgColor.rgb == "FFFFF2CC"
+    legend_texts = {
+        cell.value for row in sheet.iter_rows(min_row=1, max_row=1) for cell in row
+        if cell.value
+    }
+    assert "טסט נהיגה" in legend_texts
+    assert "טסט פנימי" in legend_texts
+
+
+def test_weekly_sheet_colors_an_internal_test_lesson_row_purple():
+    student = _student("S1", "דנה", [])
+    lesson = Lesson(
+        student_id="S1", day=2, start=1420, end=1520, lesson_type=LessonType.INTERNAL_TEST,
+        pickup=_home("S1"), drop=Location(Place.MALL, "place:mall1"),
+    )
+    sheets = _basic_export([lesson], [student])
+    sheet = sheets['לו"ז שבועי']
+    assert sheet.cell(row=2, column=5).fill.fgColor.rgb == "FFE6D9F2"
+
+
+def test_print_view_includes_a_driving_test_row_colored_yellow():
+    student = _student("S1", "דנה", [])
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+
+    sheets = _basic_export([], [student], driving_tests=(test,))
+
+    sheet = sheets["תצוגה להדפסה"]
+    rows = _rows(sheet)
+    assert len(rows) == 1
+    assert rows[0][3] == "דנה"
+    assert sheet.cell(row=2, column=4).fill.fgColor.rgb == "FFFFF2CC"
+
+
 # --- Internal tests (SPEC §6.7, added 2026-11-27) --------------------------------------------
 
 
@@ -637,6 +678,27 @@ def test_messages_sheet_shows_the_fixed_test_time_for_an_internal_test_lesson():
     assert "14:30" not in message
     assert "16:10" not in message
     assert "נקודת מפגש" in message
+
+
+def test_internal_test_lesson_shows_the_fixed_test_time_on_the_weekly_and_print_rows():
+    student = _student("S1", "דנה", [])
+    lesson = Lesson(
+        student_id="S1", day=2, start=870, end=970, lesson_type=LessonType.INTERNAL_TEST,
+        pickup=_home("S1"), drop=Location(Place.MALL, "place:mall1"),
+    )
+    meeting_point = Location(Place.MALL, "place:meeting")
+    internal_test = InternalTest("S1", (InternalTestOption(day=2, test_start=930),))
+
+    sheets = _basic_export(
+        [lesson], [student], internal_tests=(internal_test,),
+        internal_test_meeting_point=meeting_point, travel_minutes=_fixed_travel(5),
+    )
+
+    weekly_type = _rows(sheets['לו"ז שבועי'])[0][5]
+    assert "15:30" in weekly_type
+    assert "טבנקין" in weekly_type
+    print_type = _rows(sheets["תצוגה להדפסה"])[0][4]
+    assert "15:30" in print_type
 
 
 def test_internal_test_lesson_gets_its_own_label_on_other_sheets():

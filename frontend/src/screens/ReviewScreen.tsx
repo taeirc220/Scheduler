@@ -13,6 +13,7 @@ import {
   moveLesson,
   resolvePartial,
   swapLessons,
+  type DrivingTest,
   type ReviewData,
   type ReviewLesson,
   type SolveStatus,
@@ -114,6 +115,49 @@ function IdleGapRow({ minutes }: { minutes: number }) {
           <ClockIcon size={13} />
           {minutes} דק&apos; הפסקה עד השיעור הבא
         </span>
+      </td>
+    </tr>
+  )
+}
+
+/** A driving-test block shown inline in its own day's table (moved out of a separate standalone
+ * section, 2026-11-30), in chronological order among that day's lessons -- same distinct style
+ * as before (double-lesson border/background), just placed where it actually falls in the
+ * day. */
+function TestBlockRow({ test }: { test: DrivingTest }) {
+  return (
+    <tr>
+      <td colSpan={8} style={{ padding: 0 }}>
+        <div
+          style={{
+            border: '1.5px solid var(--color-double)', borderRadius: 'var(--radius-md)',
+            margin: '6px 10px', padding: '10px 14px', display: 'flex', flexDirection: 'column',
+            gap: 6, background: 'var(--color-double-tint)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span className="badge badge-double">טסט</span>
+            <strong>
+              {test.student_ids.map((id) => studentLabel(id, test.student_names[id])).join(', ')}
+            </strong>
+            <span style={{ color: 'var(--color-text-muted)' }}>
+              <TimeRange start={test.block_start} end={test.block_end} />
+              {' · '}הטסט ב-{minutesToTimeInput(test.test_start)}
+            </span>
+          </div>
+          {test.warnings.length > 0 && (
+            <ul style={{ margin: 0, paddingInlineStart: 20 }}>
+              {test.warnings.map((warning, i) => (
+                <li key={i} style={{ fontSize: 13, color: 'var(--color-warning)' }}>
+                  {ruleIssueLabel(warning.code)}
+                  {warning.student_id && (
+                    <> ({studentLabel(warning.student_id, test.student_names[warning.student_id])})</>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </td>
     </tr>
   )
@@ -483,6 +527,27 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
     list.sort((a, b) => a.lesson.start - b.lesson.start)
   }
 
+  // Driving-test blocks merged into their own day's rows in chronological order (moved out of
+  // a separate section, 2026-11-30) -- `start`/`end` is the test's own block, not any one
+  // lesson's, so it sorts and gaps correctly alongside ordinary lessons.
+  type DayRow =
+    | { kind: 'lesson'; entry: IndexedLesson; start: number; end: number }
+    | { kind: 'test'; test: DrivingTest; start: number; end: number }
+  const dayRows = new Map<number, DayRow[]>()
+  for (const [day, entries] of byDay) {
+    dayRows.set(day, entries.map((entry) => (
+      { kind: 'lesson', entry, start: entry.lesson.start, end: entry.lesson.end } as DayRow
+    )))
+  }
+  for (const test of review.driving_tests) {
+    const list = dayRows.get(test.day) ?? []
+    list.push({ kind: 'test', test, start: test.block_start, end: test.block_end })
+    dayRows.set(test.day, list)
+  }
+  for (const list of dayRows.values()) {
+    list.sort((a, b) => a.start - b.start)
+  }
+
   // SPEC §6.x: a driving-test student with no regular lessons isn't a scheduling failure --
   // named in the tests section instead, never counted here (SPEC §6.6's banner included).
   // "חובה לשבץ" (SPEC §6.2) failures surface first -- the forced student the instructor most
@@ -607,48 +672,7 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
         </div>
       </section>
 
-      {review.driving_tests.length > 0 && (
-        <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <h3 style={{ fontSize: 16, fontWeight: 700 }}>טסטים השבוע</h3>
-          {review.driving_tests.map((test) => (
-            <div
-              key={test.index}
-              style={{
-                border: '1.5px solid var(--color-double)', borderRadius: 'var(--radius-md)',
-                padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 6,
-                background: 'var(--color-double-tint)',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <span className="badge badge-double">טסט</span>
-                <strong>
-                  {test.student_ids.map((id) => studentLabel(id, test.student_names[id])).join(', ')}
-                </strong>
-                <span style={{ color: 'var(--color-text-muted)' }}>
-                  יום {DAY_LABELS[test.day]}, הטסט ב-{minutesToTimeInput(test.test_start)}
-                </span>
-              </div>
-              <div style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
-                חסום <TimeRange start={test.block_start} end={test.block_end} /> -- איסוף והחזרה בקניון איילון
-              </div>
-              {test.warnings.length > 0 && (
-                <ul style={{ margin: 0, paddingInlineStart: 20 }}>
-                  {test.warnings.map((warning, i) => (
-                    <li key={i} style={{ fontSize: 13, color: 'var(--color-warning)' }}>
-                      {ruleIssueLabel(warning.code)}
-                      {warning.student_id && (
-                        <> ({studentLabel(warning.student_id, test.student_names[warning.student_id])})</>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          ))}
-        </section>
-      )}
-
-      {[...byDay.entries()]
+      {[...dayRows.entries()]
         .sort(([a], [b]) => a - b)
         .map(([day, entries]) => {
           const dayMetrics = review.week_metrics.days.find((d) => d.day === day)
@@ -689,27 +713,34 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
                 </tr>
               </thead>
               <tbody>
-                {entries.map((entry, position) => (
-                  <Fragment key={entry.index}>
-                    <LessonRow
-                      entry={entry}
-                      allLessons={indexed}
-                      studentNames={studentNames}
-                      studentsById={studentsById}
-                      selected={selectedIndex === entry.index}
-                      disabled={resolving}
-                      onSelect={() => setSelectedIndex((current) => (
-                        current === entry.index ? null : entry.index
-                      ))}
-                      onChanged={setReview}
-                      onError={setActionError}
-                    />
-                    {position < entries.length - 1 && (() => {
-                      const gap = entries[position + 1].lesson.start - entry.lesson.end
-                      return gap > 0 ? <IdleGapRow key={`gap-${entry.index}`} minutes={gap} /> : null
-                    })()}
-                  </Fragment>
-                ))}
+                {entries.map((row, position) => {
+                  const key = row.kind === 'lesson' ? row.entry.index : `test-${row.test.index}`
+                  const nextGap = position < entries.length - 1
+                    ? entries[position + 1].start - row.end
+                    : 0
+                  return (
+                    <Fragment key={key}>
+                      {row.kind === 'lesson' ? (
+                        <LessonRow
+                          entry={row.entry}
+                          allLessons={indexed}
+                          studentNames={studentNames}
+                          studentsById={studentsById}
+                          selected={selectedIndex === row.entry.index}
+                          disabled={resolving}
+                          onSelect={() => setSelectedIndex((current) => (
+                            current === row.entry.index ? null : row.entry.index
+                          ))}
+                          onChanged={setReview}
+                          onError={setActionError}
+                        />
+                      ) : (
+                        <TestBlockRow test={row.test} />
+                      )}
+                      {nextGap > 0 && <IdleGapRow key={`gap-${key}`} minutes={nextGap} />}
+                    </Fragment>
+                  )
+                })}
               </tbody>
             </table>
           </section>
