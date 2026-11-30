@@ -57,6 +57,7 @@ Local setup notes: Node 24 LTS and Python 3.12 are required. pytest's cache is d
 - **Cost:** free tiers only. Ask before adding any paid service or dependency with a recurring cost.
 - **Secrets** (routing/geocoding API keys) only in environment variables, server-side.
 - **Home addresses are never persisted.** Only non-personal places (the mall, schools) may be cached on disk.
+- **Never restart the backend while a session is loaded without asking first and waiting for an OK.** The in-memory session (upload, home-address fixes, routing, solve result) is wiped by any restart, with no hot-reload and no persistence (home addresses specifically must never be persisted, so there's nothing to restore from). Batch code changes so a restart happens at most once per round, and say so *before* restarting, not after.
 
 ## Domain cheat sheet
 
