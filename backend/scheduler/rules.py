@@ -244,10 +244,12 @@ def _check_transfers(
     return issues
 
 
-# Three handover states (SPEC §6.1/H2, added 2026-11-25): chained is checked first, so even if a
-# chained pair's places happened to match, it would still show as chained, never as a handover --
-# in practice this never actually happens (chaining always implies a real leg driven by the next
-# student).
+# Three handover states (SPEC §6.1/H2, added 2026-11-25): same place is checked first (fixed
+# bug, 2026-11-30 -- a chained pair whose places happen to match IS reachable: the solver used to
+# let `chain_ok` pass for a 0-minute "chain" at the same place, before `chain_ok` was forced off
+# for that case in `_build_stage1_model`; a pre-fix schedule, or a manually edited one, can still
+# carry `chained=True` with the same place, and must still display -- and be validated -- as the
+# handover it actually is, not as a free 0-minute chain).
 TRANSFER_CHAINED = "CHAINED"
 TRANSFER_HANDOVER = "HANDOVER"
 TRANSFER_SOLO = "SOLO"
@@ -263,11 +265,11 @@ def transfer_info(
     the two minute figures is set, matching the two display columns (SPEC §10) that replaced the
     old single, ambiguous "זמן מעבר" figure (which showed 0 for a handover exactly as it would
     for an actual zero-distance solo drive, hiding the difference from the instructor)."""
+    if _is_handover(prev, curr):
+        return TRANSFER_HANDOVER, None, None
     if curr.chained:
         leg = drive_minutes(curr.pickup, prev.drop, travel_minutes, settings)
         return TRANSFER_CHAINED, leg, None
-    if _is_handover(prev, curr):
-        return TRANSFER_HANDOVER, None, None
     solo = drive_minutes(prev.drop, curr.pickup, travel_minutes, settings)
     return TRANSFER_SOLO, None, solo
 
@@ -324,6 +326,18 @@ def _check_chain_legs(
             prev = lessons[index - 1]
             if prev.end != curr.start:
                 continue  # already reported by _check_chain_consistency
+            if _is_handover(prev, curr):
+                # Fixed bug, 2026-11-30: the previous drop and this pickup are the same place --
+                # a handover, not a chain (there's no one for curr's student to drive anywhere).
+                # A chained pair here always has gap 0, short of the handover_break_minutes a
+                # real handover needs, so this is never valid, not just mislabeled.
+                issues.append(Issue(
+                    Severity.ERROR, "H2_CHAIN_AT_SAME_PLACE", student_id=curr.student_id,
+                    detail=f"day {day}: pickup and the previous drop are the same place -- "
+                           f"that's a handover, needing a {settings.handover_break_minutes} "
+                           f"min break, not a 0-min chain",
+                ))
+                continue
             leg = drive_minutes(curr.pickup, prev.drop, travel_minutes, settings)
             if leg is None:
                 issues.append(Issue(

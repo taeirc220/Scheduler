@@ -495,6 +495,27 @@ def test_mall_handover_break_is_configurable():
     assert "H2_GAP_TOO_SHORT" not in _codes(issues)  # only 1 min needed now
 
 
+def test_chained_pair_at_the_same_place_is_rejected_as_an_invalid_chain():
+    """Fixed bug, 2026-11-30: a chained pair whose pickup and previous drop are the same place
+    (e.g. two mall lessons back to back) is a handover, not a chain -- there's no one for
+    curr's student to drive anywhere -- so it must be rejected even though the chain leg itself
+    (drive from the same place to itself) is a free, trivially-legal 0 minutes."""
+    mall = Location(MALL, "shared:mall")
+    student = _student("S1", [Window(0, 480, 800, (MALL,))])
+    other = _student("S2", [Window(0, 480, 800, (MALL,))])
+    lessons = (
+        _lesson("S1", 0, 480, 540, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall),
+        _lesson(
+            "S2", 0, 540, 600, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall,
+            chained=True,
+        ),
+    )
+    issues = validate(
+        Schedule(lessons), _parsed(student, other), _settings(), travel_minutes=_fixed_travel(0),
+    )
+    assert "H2_CHAIN_AT_SAME_PLACE" in _codes(issues)
+
+
 def test_different_places_are_not_treated_as_a_handover():
     """Two different locations of the same Place type (two different schools, say) are not a
     handover -- only the exact same place (SPEC §6.1) floors the gap."""
@@ -623,6 +644,25 @@ def test_transfer_info_handover():
     prev = _lesson("S1", 0, 480, 540, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall)
     curr = _lesson(
         "S2", 0, 545, 605, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall,
+    )
+    kind, chained_minutes, solo_minutes = transfer_info(
+        prev, curr, _settings(), _fixed_travel(0),
+    )
+    assert kind == TRANSFER_HANDOVER
+    assert chained_minutes is None
+    assert solo_minutes is None
+
+
+def test_transfer_info_handover_even_when_marked_chained():
+    """Fixed bug, 2026-11-30: a pair at the exact same place (e.g. two mall lessons back to
+    back) must display as a handover -- with its real break, not a free 0-minute chain leg --
+    even if `chained` is True (a pre-fix solve, or a manual edit, can still carry that flag)."""
+    from scheduler.rules import TRANSFER_HANDOVER, transfer_info
+
+    mall = Location(MALL, "shared:mall")
+    prev = _lesson("S1", 0, 480, 540, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall)
+    curr = _lesson(
+        "S2", 0, 540, 600, LessonType.STANDARD, MALL, MALL, pickup=mall, drop=mall, chained=True,
     )
     kind, chained_minutes, solo_minutes = transfer_info(
         prev, curr, _settings(), _fixed_travel(0),

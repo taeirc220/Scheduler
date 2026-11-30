@@ -915,7 +915,8 @@ def _build_stage1_model(
                 # minutes driving alone" below, unlike a genuine (even zero-distance) solo drive.
                 handover = ci.drop.key == cj.pickup.key
                 if (
-                    ci.lesson_type in (LessonType.TEST, LessonType.INTERNAL_TEST)
+                    handover
+                    or ci.lesson_type in (LessonType.TEST, LessonType.INTERNAL_TEST)
                     or cj.lesson_type in (LessonType.TEST, LessonType.INTERNAL_TEST)
                 ):
                     # SPEC §6.x / §6.7: a driving test is never chained on either side -- chaining
@@ -929,6 +930,14 @@ def _build_stage1_model(
                     # otherwise have chained like any other. A lesson ending (or the next one
                     # starting) at the mall still connects with 0 drive -- just via the unchained
                     # gap, which is already 0 when the locations match, not via chaining.
+                    #
+                    # Same-place handover (fixed bug, 2026-11-30): `_chain_leg` drives from
+                    # `cj.pickup` to `ci.drop`, which is 0 when they're the same place, so
+                    # `chain_ok` used to pass for free -- letting the solver "chain" with 0 gap
+                    # exactly where a real handover needs `handover_break_minutes` to actually
+                    # swap the students. Forcing `chain_ok = False` here routes the pair through
+                    # the unchained branch below instead, where `_unchained_gap` already floors
+                    # it at `handover_break_minutes` (see that function's own docstring).
                     chain_ok = False
 
                 adjacent = model.NewBoolVar(f"arc_d{day}_{local_i}_{local_j}")
