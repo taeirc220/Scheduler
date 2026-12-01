@@ -1,6 +1,7 @@
 import logging
 import threading
 import time
+from collections import defaultdict
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
@@ -15,7 +16,6 @@ from scheduler.day_metrics import (
     BreakSuggestion,
     DayMetrics,
     WeekMetrics,
-    break_suggestions,
     compute_week_metrics,
 )
 from scheduler.fairness_state import boost_for, save_fairness_state, update_after_export
@@ -39,6 +39,7 @@ from scheduler.models import (
     Schedule,
     Settings,
     Severity,
+    SolveResult,
     Student,
     Unscheduled,
     WorkingRange,
@@ -83,8 +84,11 @@ from scheduler.session import (
 from scheduler.solver import (
     Candidate,
     LocationFor,
+    Stage2ReflowState,
+    _test_lesson,
     build_candidates,
     build_internal_test_candidates,
+    evaluate_break_removal,
     internal_test_pickup_drop_locations,
     internal_test_pickup_place,
 )
@@ -1044,12 +1048,15 @@ def _run_solve(
         fairness_boost_by_student = boost_for(
             session.fairness_state, settings.fairness_boost_per_missed_week,
         )
+        reflow_sink: dict = {}
         session.solve_result = solve_schedule(
             parsed, settings, travel_minutes, week.location_for, locked_lessons,
             on_checkpoint=lambda checkpoint: setattr(session, "solve_result", checkpoint),
             driving_tests=driving_tests, fairness_boost_by_student=fairness_boost_by_student,
             internal_tests=internal_tests, internal_test_meeting_point=meeting_point,
+            reflow_sink=reflow_sink,
         )
+        session.stage2_reflow_state = reflow_sink.get("state")
         if _schedule_has_rule_violations(
             session.solve_result.schedule, parsed, settings, travel_minutes, driving_tests,
             internal_tests, meeting_point,
@@ -1272,8 +1279,175 @@ def _break_suggestion_dict(suggestion: BreakSuggestion) -> dict:
         "day": suggestion.day, "lesson_index": suggestion.lesson_index,
         "student_id": suggestion.student_id,
         "student_name": student.name if student else suggestion.student_id,
-        "lesson_start": suggestion.lesson_start, "gap_minutes": suggestion.gap_minutes,
+        "lesson_start": suggestion.lesson_start,
+        "idle_saved_minutes": suggestion.idle_saved_minutes,
+        "closes_long_break": suggestion.closes_long_break,
+        "old_first_start": suggestion.old_first_start,
+        "new_first_start": suggestion.new_first_start,
+        "old_last_end": suggestion.old_last_end, "new_last_end": suggestion.new_last_end,
     }
+
+
+_MIN_IDLE_SAVED_MINUTES = 60  # SPEC §8 (2026-12-01): a suggestion that doesn't close a long
+                              # break outright is only shown if it saves at least this much
+                              # idle time that day -- otherwise a lesson that's merely a little
+                              # inconvenient would get suggested for removal too.
+
+
+def _driving_test_blocks(settings: Settings) -> list[Lesson]:
+    """Driving-test blocks as locked, mall-anchored `Lesson`s, mirroring `solve()`'s own
+    `_test_lesson` (SPEC §6.5/§8, fixed 2026-12-01): `Schedule.lessons` never contains a TEST
+    block -- the solver deliberately strips them out once solving is done -- so day metrics and
+    break suggestions, which only ever see `schedule.lessons`, were blind to a test occupying
+    real time on its day. Returns `[]` (rather than raising) if a test's mall location can't be
+    resolved; that can only happen before a solve ever ran, when there is nothing to display
+    for yet anyway."""
+    if not session.driving_tests or session.week_routing is None:
+        return []
+    students_by_id = {s.id: s for s in _effective_parsed().students}
+    blocks: list[Lesson] = []
+    for test in session.driving_tests:
+        first_student = students_by_id.get(test.student_ids[0])
+        mall = (
+            session.week_routing.location_for(first_student, Place.MALL)
+            if first_student else None
+        )
+        if mall is None:
+            continue
+        blocks.append(_test_lesson(test, settings, mall))
+    return blocks
+
+
+def _day_summary(
+    lessons: list[Lesson], settings: Settings, travel_minutes: TravelMinutes | None,
+) -> tuple[int, int, int, int] | None:
+    """(first_start, last_end, idle_minutes, long_break_count) for one day's lessons (real
+    lessons plus any test blocks, both already merged by the caller) -- `None` if `lessons` is
+    empty (every lesson on that day was removed)."""
+    metrics = compute_week_metrics(Schedule(lessons=tuple(lessons)), settings, travel_minutes)
+    if not metrics.days:
+        return None
+    day = metrics.days[0]
+    ordered = sorted(lessons, key=lambda lesson: lesson.start)
+    long_break_count = sum(
+        1 for pos in range(1, len(ordered))
+        if ordered[pos].start - ordered[pos - 1].end > settings.long_break_minutes
+    )
+    return day.first_start, day.last_end, day.idle_minutes, long_break_count
+
+
+def _compute_break_suggestions(
+    result: SolveResult, settings: Settings, travel_minutes: TravelMinutes | None,
+) -> tuple[BreakSuggestion, ...]:
+    """SPEC §8 (reworked 2026-12-01, instructor report): a bare removal used to decide whether
+    to suggest a lesson, but a removed lesson's neighbours stay at their old clock times unless
+    something actually re-times them -- so the obvious case (the removed lesson's chained
+    successor, or any lesson the day's own slack could pull earlier) never triggered the old
+    "closes the gap exactly" check. This version removes each candidate lesson for real (via
+    `evaluate_break_removal`, a genuine stage-2 reflow of that lesson's day, day order and
+    chain/unchained nature unchanged) and only suggests it if the reflowed day either has fewer
+    long breaks than before, or saves at least `_MIN_IDLE_SAVED_MINUTES` of idle time -- no
+    restriction to a day with exactly one long break, since a real reflow (not a static gap
+    count) now decides whether removal actually helps.
+
+    Returns `()` without even trying if `session.stage2_reflow_state` is missing or stale (any
+    manual edit since the last real solve invalidates it, SPEC §8) -- a suggestion is only ever
+    offered against the solver's own fresh result."""
+    state: Stage2ReflowState | None = session.stage2_reflow_state
+    if state is None:
+        return ()
+    test_blocks = _driving_test_blocks(settings)
+    test_by_day: dict[int, list[Lesson]] = defaultdict(list)
+    for block in test_blocks:
+        test_by_day[block.day].append(block)
+
+    by_day: dict[int, list[tuple[int, Lesson]]] = defaultdict(list)
+    for index, lesson in enumerate(result.schedule.lessons):
+        by_day[lesson.day].append((index, lesson))
+
+    idx_by_student_day = {
+        (cand.student_id, cand.day): idx for idx, cand, _start in state.winning
+    }
+
+    suggestions: list[BreakSuggestion] = []
+    for day, indexed in sorted(by_day.items()):
+        day_all = sorted(indexed, key=lambda item: item[1].start)
+        day_all_with_tests = sorted(
+            [*day_all, *((-1, block) for block in test_by_day.get(day, ()))],
+            key=lambda item: item[1].start,
+        )
+        old_summary = _day_summary(
+            [lesson for _index, lesson in day_all_with_tests], settings, travel_minutes,
+        )
+        if old_summary is None:
+            continue
+        old_first_start, old_last_end, old_idle, old_long_count = old_summary
+        if old_long_count == 0:
+            continue
+
+        long_gap_positions = [
+            pos for pos in range(1, len(day_all_with_tests))
+            if day_all_with_tests[pos][1].start - day_all_with_tests[pos - 1][1].end
+            > settings.long_break_minutes
+        ]
+
+        # Per gap, the later side is tried first (matches how the instructor themselves would
+        # frame it -- "this lesson shows up after a gap"), the earlier side only if the later
+        # one doesn't qualify; a position already scored for an earlier gap isn't re-scored
+        # (e.g. two long gaps sharing a lesson between them).
+        best: tuple[tuple[bool, int], BreakSuggestion] | None = None
+        scored_positions: set[int] = set()
+        for gap_pos in long_gap_positions:
+            for pos in (gap_pos, gap_pos - 1):
+                if pos in scored_positions:
+                    continue
+                scored_positions.add(pos)
+                index, lesson = day_all_with_tests[pos]
+                if index == -1 or lesson.locked or lesson.lesson_type == LessonType.TEST:
+                    continue
+                remove_idx = idx_by_student_day.get((lesson.student_id, lesson.day))
+                if remove_idx is None:
+                    continue
+                reflowed = evaluate_break_removal(state, remove_idx)
+                if reflowed is None:
+                    continue
+                reflowed_day = [ls for ls in reflowed if ls.day == day] + test_by_day.get(day, [])
+                new_summary = _day_summary(reflowed_day, settings, travel_minutes)
+                if new_summary is None:
+                    new_first_start, new_last_end, new_idle, new_long_count = (
+                        old_first_start, old_last_end, 0, 0,
+                    )
+                else:
+                    new_first_start, new_last_end, new_idle, new_long_count = new_summary
+                idle_saved = old_idle - new_idle
+                closes = new_long_count < old_long_count
+                if not (closes or idle_saved >= _MIN_IDLE_SAVED_MINUTES):
+                    continue
+                score = (closes, idle_saved)
+                if best is None or score > best[0]:
+                    best = (score, BreakSuggestion(
+                        day=day, lesson_index=index, student_id=lesson.student_id,
+                        lesson_start=lesson.start, idle_saved_minutes=idle_saved,
+                        closes_long_break=closes, old_first_start=old_first_start,
+                        new_first_start=new_first_start, old_last_end=old_last_end,
+                        new_last_end=new_last_end,
+                    ))
+        if best is not None:
+            suggestions.append(best[1])
+    return tuple(suggestions)
+
+
+def _break_suggestions_for_result(
+    result: SolveResult, settings: Settings, travel_minutes: TravelMinutes | None,
+) -> tuple[BreakSuggestion, ...]:
+    """Cached per `result.schedule` object (SPEC §8): the reflow simulation above runs real
+    CP-SAT calls, too slow to redo on every GET /api/review poll of an unchanged schedule."""
+    if session.break_suggestions_cache_schedule is not result.schedule:
+        session.break_suggestions_cache_schedule = result.schedule
+        session.break_suggestions_cache = _compute_break_suggestions(
+            result, settings, travel_minutes,
+        )
+    return session.break_suggestions_cache
 
 
 def _day_metrics_dict(day: DayMetrics) -> dict:
@@ -1442,10 +1616,14 @@ def review() -> dict:
         "outdated": session.schedule_outdated,
         "auto_unlocked_students": list(session.auto_unlocked_students),
         "week_metrics": _week_metrics_dict(
-            compute_week_metrics(result.schedule, settings, travel_minutes),
+            compute_week_metrics(
+                Schedule(lessons=result.schedule.lessons + tuple(_driving_test_blocks(settings))),
+                settings, travel_minutes,
+            ),
         ),
         "break_suggestions": [
-            _break_suggestion_dict(s) for s in break_suggestions(result.schedule, settings)
+            _break_suggestion_dict(s)
+            for s in _break_suggestions_for_result(result, settings, travel_minutes)
         ],
         "break_suggestion_undo_available": session.pre_break_suggestion_schedule is not None,
     }
@@ -1828,8 +2006,12 @@ def _apply_edit(lessons: tuple[Lesson, ...]) -> list[Issue]:
 
     Clears any pending break-suggestion undo (SPEC §8): that one-click undo only ever reaches
     back to the single edit that accepted the suggestion, never past whatever the instructor
-    does next -- the accept endpoint itself re-sets it right after this call succeeds."""
+    does next -- the accept endpoint itself re-sets it right after this call succeeds. Also
+    invalidates the break-suggestion reflow state, since it reflects stage 1's own schedule,
+    not whatever this edit is about to produce -- no new suggestion is computed until the next
+    real solve."""
     session.pre_break_suggestion_schedule = None
+    session.stage2_reflow_state = None
     settings = Settings(working_hours=_effective_working_hours())
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
     lessons = _resolve_chain_flags(lessons, travel_minutes, settings)
@@ -1861,21 +2043,40 @@ def lock_lesson(index: int, body: SetLocked) -> dict:
 
 @app.post("/api/review/break-suggestions/{day}/accept")
 def accept_break_suggestion(day: int) -> dict:
-    """SPEC §8 (added 2026-11-30): accepts the one break suggestion for `day`, if there still
-    is one -- removing its lesson the same way `delete_lesson` does, except the student lands
-    in the unscheduled list (`REMOVED_TO_COMPACT_DAY_REASON`) rather than just vanishing, since
-    this removal has a specific, instructor-facing reason `delete_lesson`'s own free-form edit
-    never has. The pre-removal schedule is snapshotted for the matching one-click undo below."""
+    """SPEC §8 (reworked 2026-12-01, instructor report): accepts the one break suggestion for
+    `day`, if there still is one -- removing its lesson and reflowing the rest of that day
+    exactly as the suggestion itself was evaluated (a real stage-2 reflow, not a bare deletion,
+    `delete_lesson`-style), so the instructor actually gets the idle minutes/closed break the
+    suggestion promised, not just the removal with everyone else still sitting at their old
+    clock times. The student lands in the unscheduled list (`REMOVED_TO_COMPACT_DAY_REASON`)
+    rather than just vanishing. The pre-removal schedule is snapshotted for the matching
+    one-click undo below."""
     schedule = _get_schedule()
     settings = Settings(working_hours=_effective_working_hours())
+    travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
     suggestion = next(
-        (s for s in break_suggestions(schedule, settings) if s.day == day), None,
+        (
+            s for s in _break_suggestions_for_result(session.solve_result, settings, travel_minutes)
+            if s.day == day
+        ),
+        None,
     )
     if suggestion is None:
         raise HTTPException(status_code=404, detail="NO_BREAK_SUGGESTION_FOR_DAY")
 
-    lessons = list(schedule.lessons)
-    del lessons[suggestion.lesson_index]
+    state = session.stage2_reflow_state
+    idx_by_student_day = (
+        {(cand.student_id, cand.day): idx for idx, cand, _start in state.winning}
+        if state is not None else {}
+    )
+    remove_idx = idx_by_student_day.get((suggestion.student_id, day))
+    reflowed = evaluate_break_removal(state, remove_idx) if remove_idx is not None else None
+    if reflowed is None:
+        raise HTTPException(status_code=409, detail="BREAK_SUGGESTION_STALE")
+
+    other_days = [lesson for lesson in schedule.lessons if lesson.day != day]
+    new_day_lessons = [lesson for lesson in reflowed if lesson.day == day]
+    lessons = sorted(other_days + new_day_lessons, key=lambda lesson: (lesson.day, lesson.start))
     _reject_if_invalid(_apply_edit(tuple(lessons)))
     # `Unscheduled` means zero lessons this week (SPEC §7) -- only true here if this was this
     # student's only lesson; with everyone else's max_sessions_per_week at 1 (the common case),

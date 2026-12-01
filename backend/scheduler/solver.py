@@ -1835,8 +1835,17 @@ def _solve_stage1(
         remaining_objectives = (
             (chosen.tier_A, chosen.tier_sessions, chosen.tier_tiebreak)
             if settings.objective_mode == "cost_aware"
+            # tier4 (idle minutes) dropped from stage 1's own cascade (2026-12-01, instructor
+            # report): stage 2's `idle_total` tier now minimises idle unconditionally on every
+            # solve regardless of which stage-1 tiers completed (SPEC §6.1), and on the real
+            # week tier4 never even reached FEASIBLE here to begin with -- it was contributing
+            # nothing but eating a `_MIN_PER_TIER_RESERVE_SECONDS` floor that tier3 (chain-leg
+            # overage, which stage 2 only partially covers) badly needed instead. tier4 itself
+            # is left computed above (harmless, cost_aware still never uses it) in case a future
+            # measurement shows stage 1's own idle objective -- which can steer the day/order
+            # choice itself, unlike stage 2 -- still earns its keep.
             else (
-                chosen.tier_A, chosen.tier_sessions, chosen.tier2, chosen.tier3, chosen.tier4,
+                chosen.tier_A, chosen.tier_sessions, chosen.tier2, chosen.tier3,
                 chosen.tier_tiebreak,
             )
         )
@@ -2311,6 +2320,51 @@ def _solve_stage2(
     return lessons, result.possibly_nonreproducible
 
 
+@dataclass
+class Stage2ReflowState:
+    """Everything `_solve_stage2` itself needs, captured once right after a real solve (SPEC
+    §8's break-suggestion reflow simulation, added 2026-12-01) so the Review screen can ask "if
+    I removed this one lesson, how would its day reflow?" without re-running stage 1. Never
+    serialized or persisted (CLAUDE.md: no PII beyond what the session already holds in memory
+    for the live solve), and invalidated by any manual edit (SPEC §8) since it reflects stage
+    1's own schedule, not whatever the instructor has edited since."""
+
+    winning: list[tuple[int, Candidate, int]]
+    chain_resolved: dict[tuple[int, int], bool]
+    stage1_nodes: list[_Node]
+    settings: Settings
+    travel_minutes: TravelMinutes
+    location_for: LocationFor
+    students_by_id: dict[str, Student]
+    fairness_boost_by_student: dict[str, float] | None
+
+
+def evaluate_break_removal(
+    state: Stage2ReflowState, remove_idx: int,
+) -> list[Lesson] | None:
+    """Re-run stage 2 with the lesson at `remove_idx` (an index into `state.stage1_nodes`, i.e.
+    one entry of `state.winning`) excluded, so every other lesson on its day reflows around the
+    gap it leaves -- day order and chain/unchained nature stay exactly as stage 1 fixed them,
+    same as any other stage 2 pass (SPEC §8's break-suggestion simulation, added 2026-12-01).
+    Returns the reflowed lesson list (TEST blocks stripped, as `SolveResult.schedule` always
+    is), or `None` if `remove_idx` wasn't actually scheduled."""
+    filtered = [item for item in state.winning if item[0] != remove_idx]
+    if len(filtered) == len(state.winning):
+        return None
+    # Removing a middle lesson makes its former neighbours newly adjacent -- a pair stage 1
+    # never decided a chain for, since it never existed as an arc there. `chain_resolved` only
+    # has entries for pairs stage 1 actually considered, so default any other pair to unchained
+    # (the conservative, correct choice: a brand-new adjacency from a removal was never
+    # validated as chainable, so it shouldn't be assumed to be).
+    chain_resolved = defaultdict(bool, state.chain_resolved)
+    lessons, _nonreproducible = _solve_stage2(
+        filtered, chain_resolved, state.stage1_nodes, state.settings,
+        state.travel_minutes, state.location_for, state.students_by_id,
+        state.fairness_boost_by_student,
+    )
+    return [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
+
+
 def solve(
     parsed: ParseResult,
     settings: Settings,
@@ -2323,6 +2377,7 @@ def solve(
     single_variant_hint: tuple[Lesson, ...] | None = None,
     internal_tests: tuple[InternalTest, ...] = (),
     internal_test_meeting_point: Location | None = None,
+    reflow_sink: dict | None = None,
 ) -> SolveResult:
     """The production solver (SPEC §7): stage 1 (STANDARD-only circuit, fairness then
     alone-driving/chain-overage/idle/tie-break, lexicographically) followed by stage 2 (DOUBLE
@@ -2484,6 +2539,11 @@ def solve(
             fairness_boost_by_student,
         )
         result = legacy_result if legacy_net_score > cost_aware_net_score else cost_aware_result
+        chosen_winning, chosen_chain_resolved, chosen_nodes, chosen_settings = (
+            (legacy_winning, legacy_chain_resolved, legacy_nodes, legacy_settings)
+            if legacy_net_score > cost_aware_net_score
+            else (winning, chain_resolved, stage1_nodes, settings)
+        )
     else:
         stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = _solve_stage1(
             parsed, settings, travel_minutes, location_for, all_locked,
@@ -2523,7 +2583,17 @@ def solve(
             objective_gap=stage1_result.worst_gap, driving_tests=driving_tests,
             travel_minutes=travel_minutes, fairness_boost_by_student=fairness_boost_by_student,
         )
+        chosen_winning, chosen_chain_resolved, chosen_nodes, chosen_settings = (
+            winning, chain_resolved, stage1_nodes, settings,
+        )
 
+    if reflow_sink is not None:
+        reflow_sink["state"] = Stage2ReflowState(
+            winning=chosen_winning, chain_resolved=chosen_chain_resolved,
+            stage1_nodes=chosen_nodes, settings=chosen_settings, travel_minutes=travel_minutes,
+            location_for=location_for, students_by_id=students_by_id,
+            fairness_boost_by_student=fairness_boost_by_student,
+        )
     if on_checkpoint is not None:
         on_checkpoint(result)
     return result

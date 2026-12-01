@@ -14,6 +14,8 @@ from scheduler.geo_quality import Verdict, normalize
 from scheduler.lesson_type_prefs import load_lesson_type_modes
 from scheduler.main import app
 from scheduler.models import (
+    DayHours,
+    DrivingTest,
     Lesson,
     LessonType,
     LessonTypeMode,
@@ -21,6 +23,7 @@ from scheduler.models import (
     ParseResult,
     Place,
     Schedule,
+    Settings,
     SolveResult,
     Student,
     Window,
@@ -32,10 +35,12 @@ from scheduler.routing import (
     MALL_DISPLAY_NAME,
     HomeResolution,
     PlaceResolution,
+    WeekRouting,
     resolve_week,
     week_routing_from_resolutions,
 )
 from scheduler.session import next_sunday, session
+from scheduler.solver import Candidate, Stage2ReflowState, _Node
 
 client = TestClient(app)
 
@@ -1591,19 +1596,49 @@ def _set_single_long_break_session():
     session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
     session.working_hours_confirmed = True
     session.driving_tests_confirmed = True
+    loc_a = Location(Place.HOME, key="home:A")
+    loc_b = Location(Place.HOME, key="home:B")
     session.solve_result = SolveResult(
         schedule=Schedule((
             Lesson(
                 student_id="A", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
-                pickup=Location(Place.HOME, key="home:A"), drop=Location(Place.HOME, key="home:A"),
+                pickup=loc_a, drop=loc_a,
             ),
             Lesson(
                 student_id="B", day=0, start=600, end=660, lesson_type=LessonType.STANDARD,
-                pickup=Location(Place.HOME, key="home:B"), drop=Location(Place.HOME, key="home:B"),
+                pickup=loc_b, drop=loc_b,
             ),
         )),
         status="FEASIBLE", objective_gap=0.0, unscheduled=(), tiers_completed=1,
         deterministic_time_used=0.1,
+    )
+    # The break-suggestion reflow (SPEC §8, reworked 2026-12-01) needs stage 1's own state --
+    # built here exactly as `solve()` itself would have left it for this trivial two-lesson day.
+    # Pinned to a single-point window (not the student's real full-day one) so stage 2's
+    # reflow has no freedom to place the surviving lesson anywhere but its original slot --
+    # otherwise, with nothing left to time against once the other lesson is removed, CP-SAT
+    # could legally pick any point in a wider window, making this test's exact-time assertions
+    # flaky.
+    cand_a = Candidate(
+        student_id="A", lesson_type=LessonType.STANDARD, day=0, pickup=loc_a, drop=loc_a,
+        duration=60, earliest_start=480, latest_start=480,
+    )
+    cand_b = Candidate(
+        student_id="B", lesson_type=LessonType.STANDARD, day=0, pickup=loc_b, drop=loc_b,
+        duration=60, earliest_start=600, latest_start=600,
+    )
+    session.stage2_reflow_state = Stage2ReflowState(
+        winning=[(0, cand_a, 480), (1, cand_b, 600)],
+        chain_resolved={},
+        stage1_nodes=[
+            _Node(candidate=cand_a, scheduled=None, start=None),
+            _Node(candidate=cand_b, scheduled=None, start=None),
+        ],
+        settings=Settings(working_hours={0: DayHours(0, 24 * 60)}),
+        travel_minutes=None,
+        location_for=lambda student, _place: loc_a if student.id == "A" else loc_b,
+        students_by_id={s.id: s for s in session.parsed.students},
+        fairness_boost_by_student=None,
     )
 
 
@@ -1612,7 +1647,9 @@ def test_review_lists_the_break_suggestion():
     body = client.get("/api/review").json()
     assert body["break_suggestions"] == [{
         "day": 0, "lesson_index": 1, "student_id": "B", "student_name": "שם ב",
-        "lesson_start": 600, "gap_minutes": 60,
+        "lesson_start": 600, "idle_saved_minutes": 60, "closes_long_break": True,
+        "old_first_start": 480, "new_first_start": 480,
+        "old_last_end": 660, "new_last_end": 540,
     }]
     assert body["break_suggestion_undo_available"] is False
 
@@ -1642,6 +1679,114 @@ def test_accepting_a_break_suggestion_for_a_day_with_none_is_404():
 def test_undo_without_a_pending_break_suggestion_is_400():
     _set_single_long_break_session()
     assert client.post("/api/review/break-suggestions/undo").status_code == 400
+
+
+def _student(student_id, name):
+    return Student(
+        id=student_id, name=name, row=2,
+        windows=(Window(day=0, start=0, end=24 * 60, places=(Place.HOME,)),),
+        home_address=f"address {student_id}",
+    )
+
+
+def _standard(student_id, start, end):
+    loc = Location(Place.HOME, key=f"home:{student_id}")
+    return Lesson(
+        student_id=student_id, day=0, start=start, end=end, lesson_type=LessonType.STANDARD,
+        pickup=loc, drop=loc,
+    )
+
+
+def test_break_suggestion_prefers_removing_the_first_lesson_when_only_that_helps():
+    """SPEC §8 (reworked 2026-12-01, instructor report): C(07:45-08:45), a 135-minute gap, then
+    D(11:00-12:00) and E(12:10-13:10) close together. Removing D alone still leaves a 205-minute
+    gap (C to E) -- worse, not better -- so only removing C (the day's first lesson) helps; the
+    day is then reported as starting later, exactly the instructor's own reported example."""
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[_student("C", "שם C"), _student("D", "שם D"), _student("E", "שם E")],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+    session.solve_result = SolveResult(
+        schedule=Schedule((
+            _standard("C", 465, 525), _standard("D", 660, 720), _standard("E", 730, 790),
+        )),
+        status="FEASIBLE", objective_gap=0.0, unscheduled=(), tiers_completed=1,
+        deterministic_time_used=0.1,
+    )
+    pinned = {
+        "C": (465, 465), "D": (660, 660), "E": (730, 730),
+    }
+    candidates = {
+        sid: Candidate(
+            student_id=sid, lesson_type=LessonType.STANDARD, day=0,
+            pickup=Location(Place.HOME, key=f"home:{sid}"),
+            drop=Location(Place.HOME, key=f"home:{sid}"),
+            duration=60, earliest_start=lo, latest_start=hi,
+        )
+        for sid, (lo, hi) in pinned.items()
+    }
+    session.stage2_reflow_state = Stage2ReflowState(
+        winning=[(0, candidates["C"], 465), (1, candidates["D"], 660), (2, candidates["E"], 730)],
+        chain_resolved={},
+        stage1_nodes=[
+            _Node(candidate=candidates[sid], scheduled=None, start=None) for sid in ("C", "D", "E")
+        ],
+        settings=Settings(working_hours={0: DayHours(0, 24 * 60)}),
+        travel_minutes=lambda _origin, _destination: 0,
+        location_for=lambda student, _place: Location(Place.HOME, key=f"home:{student.id}"),
+        students_by_id={s.id: s for s in session.parsed.students},
+        fairness_boost_by_student=None,
+    )
+
+    body = client.get("/api/review").json()
+    assert body["break_suggestions"] == [{
+        "day": 0, "lesson_index": 0, "student_id": "C", "student_name": "שם C",
+        "lesson_start": 465, "idle_saved_minutes": 135, "closes_long_break": True,
+        "old_first_start": 465, "new_first_start": 660,
+        "old_last_end": 790, "new_last_end": 790,
+    }]
+
+
+def test_week_metrics_counts_a_driving_test_block_as_occupied_time():
+    """SPEC §6.5/§8 (fixed 2026-12-01, instructor report): a driving-test block is stripped
+    from the final schedule, so a 140-minute gap either side of it used to show up as one long
+    idle block instead of the two short, legal gaps either side of the test itself."""
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[_student("A", "שם A"), _student("T", "שם T"), _student("B", "שם B")],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+    mall = Location(Place.MALL, key="shared:mall")
+    session.driving_tests = [DrivingTest(day=0, test_start=620, student_ids=("T",))]
+    session.week_routing = WeekRouting(
+        location_for=lambda student, place: (
+            mall if place == Place.MALL else Location(place, key=f"home:{student.id}")
+        ),
+        travel_minutes=lambda _origin, _destination: 0,
+    )
+    session.solve_result = SolveResult(
+        schedule=Schedule((_standard("A", 480, 540), _standard("B", 680, 740))),
+        status="FEASIBLE", objective_gap=0.0, unscheduled=(), tiers_completed=1,
+        deterministic_time_used=0.1,
+    )
+
+    body = client.get("/api/review").json()
+    day0 = next(d for d in body["week_metrics"]["days"] if d["day"] == 0)
+    # Test block occupies 09:30-11:05 (570-665): A->test = 30 min, test->B = 15 min, both
+    # legal -- not the 140-minute gap a test-blind calculation would have reported.
+    assert day0["idle_minutes"] == 30 + 15
+    assert day0["teaching_minutes"] == 120  # the test block itself is never "teaching"
 
 
 def test_resolve_without_a_solve_result_reports_no_result(monkeypatch):

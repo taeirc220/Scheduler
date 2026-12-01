@@ -84,57 +84,27 @@ def compute_week_metrics(
 
 @dataclass(frozen=True)
 class BreakSuggestion:
-    """A day whose one long break (SPEC §6.1's Rule A threshold, `long_break_minutes`) is
-    cleanly attributable to a single lesson -- removing it (and no other) closes every long
-    break that day, a plain, display-only analysis (not a rule, nothing `validate()` enforces),
-    offered on the Review screen as a one-click suggestion (SPEC §8, added 2026-11-30)."""
+    """One lesson whose removal -- followed by a real stage-2 reflow of its day, not a bare
+    deletion -- either closes a long break (SPEC §6.1's `long_break_minutes` threshold) or saves
+    at least `_MIN_IDLE_SAVED_MINUTES` of idle time that day, a plain, display-only analysis
+    (not a rule, nothing `validate()` enforces) offered on the Review screen as a one-click
+    suggestion (SPEC §8, added 2026-11-30; reworked 2026-12-01 to use a real reflow instead of
+    bare removal, and to drop the old "exactly one long break" restriction -- see
+    `main._compute_break_suggestions`, which builds these; the reflow itself needs stage 1's
+    internal state, which this module deliberately knows nothing about).
+
+    `old_first_start`/`new_first_start` and `old_last_end`/`new_last_end` differ only when the
+    removed lesson was the day's first or last (including a driving-test block) -- the Review
+    screen uses that to say the day will now start later or end earlier, instead of a generic
+    "saves N minutes" that wouldn't explain why for an edge lesson."""
 
     day: int
     lesson_index: int  # into Schedule.lessons, for the accept action
     student_id: str
     lesson_start: int
-    gap_minutes: int
-
-
-def break_suggestions(schedule: Schedule, settings: Settings) -> tuple[BreakSuggestion, ...]:
-    """Only a day with *exactly one* long-break gap is considered: with two or more, no single
-    removal can be credited with "the" long break, so nothing is suggested for that day. A
-    driving-test block is never the suggested lesson -- it isn't a regular lesson the
-    instructor can pull from the schedule this way."""
-    by_day: dict[int, list[tuple[int, Lesson]]] = defaultdict(list)
-    for index, lesson in enumerate(schedule.lessons):
-        by_day[lesson.day].append((index, lesson))
-
-    suggestions: list[BreakSuggestion] = []
-    for day, indexed in sorted(by_day.items()):
-        items = sorted(indexed, key=lambda item: item[1].start)
-        long_gap_positions = [
-            pos for pos in range(1, len(items))
-            if items[pos][1].start - items[pos - 1][1].end > settings.long_break_minutes
-        ]
-        if len(long_gap_positions) != 1:
-            continue
-        pos = long_gap_positions[0]
-        gap_minutes = items[pos][1].start - items[pos - 1][1].end
-
-        def closes_every_long_break(removed_pos: int, items=items) -> bool:
-            remaining = [item for p, item in enumerate(items) if p != removed_pos]
-            return all(
-                b[1].start - a[1].end <= settings.long_break_minutes
-                for a, b in zip(remaining, remaining[1:], strict=False)
-            )
-
-        # Prefer the later side of the gap (matches how the instructor themselves would frame
-        # it -- "this lesson shows up after a gap" -- falling back to the earlier side only
-        # when that's the one that actually closes it).
-        for candidate_pos in (pos, pos - 1):
-            index, lesson = items[candidate_pos]
-            if lesson.lesson_type == LessonType.TEST or lesson.locked:
-                continue
-            if closes_every_long_break(candidate_pos):
-                suggestions.append(BreakSuggestion(
-                    day=day, lesson_index=index, student_id=lesson.student_id,
-                    lesson_start=lesson.start, gap_minutes=gap_minutes,
-                ))
-                break
-    return tuple(suggestions)
+    idle_saved_minutes: int
+    closes_long_break: bool
+    old_first_start: int
+    new_first_start: int
+    old_last_end: int
+    new_last_end: int

@@ -211,6 +211,19 @@ class Session:
     # manual edit here (no broader undo stack). Cleared by any other edit, so "undo" never
     # reaches back past whatever the instructor did since.
     pre_break_suggestion_schedule: Schedule | None = None
+    # SPEC §8 (reworked 2026-12-01): stage 1's own internal state, captured right after the
+    # live solve, so the Review screen's break-suggestion reflow simulation can re-run stage 2
+    # with one lesson removed without re-running stage 1. Never serialized/persisted (same
+    # privacy profile as `solve_result` itself -- nothing here beyond what the live solve
+    # already held in memory); cleared by any manual edit, since it reflects stage 1's own
+    # schedule, not whatever the instructor has changed since.
+    stage2_reflow_state: object | None = None
+    # Cached break suggestions for the current `solve_result.schedule` (the reflow simulation
+    # above is a real CP-SAT call per candidate lesson, too slow to redo on every GET
+    # /api/review poll) -- `break_suggestions_cache_schedule` is compared with `is`, so any new
+    # `Schedule` object (an edit, an accept, a fresh solve) naturally invalidates it.
+    break_suggestions_cache: tuple = ()
+    break_suggestions_cache_schedule: Schedule | None = None
 
     def reset(self) -> None:
         self.parsed = None
@@ -233,6 +246,9 @@ class Session:
         self.solve_thread = None
         self.auto_unlocked_students = ()
         self.pre_break_suggestion_schedule = None
+        self.stage2_reflow_state = None
+        self.break_suggestions_cache = ()
+        self.break_suggestions_cache_schedule = None
         self.schedule_outdated = False
         self.week_routing = None
         self.home_resolutions = {}

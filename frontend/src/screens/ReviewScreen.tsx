@@ -199,9 +199,15 @@ function BreakSuggestionBanner({
       }}
     >
       <span>
-        ההפסקה הארוכה ביום {DAY_LABELS[suggestion.day]} ({suggestion.gap_minutes} דק&apos;) נוצרת
-        בגלל השיעור של {studentLabel(suggestion.student_id, suggestion.student_name)} ב-
-        {minutesToTimeInput(suggestion.lesson_start)}. להסיר אותו?
+        הסרת השיעור של {studentLabel(suggestion.student_id, suggestion.student_name)} ב-
+        {minutesToTimeInput(suggestion.lesson_start)} תחסוך {suggestion.idle_saved_minutes} דק&apos;
+        המתנה ביום {DAY_LABELS[suggestion.day]}
+        {suggestion.new_first_start !== suggestion.old_first_start && (
+          <>; היום יתחיל ב-{minutesToTimeInput(suggestion.new_first_start)}</>
+        )}
+        {suggestion.new_last_end !== suggestion.old_last_end && (
+          <>; היום יסתיים ב-{minutesToTimeInput(suggestion.new_last_end)}</>
+        )}
       </span>
       <button
         type="button" className="btn btn-secondary btn-sm" disabled={disabled || busy}

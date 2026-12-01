@@ -1,6 +1,6 @@
 """Tests for per-day/weekly schedule metrics (SPEC §6.2 item 3, added 2026-11-16)."""
 
-from scheduler.day_metrics import break_suggestions, compute_week_metrics
+from scheduler.day_metrics import compute_week_metrics
 from scheduler.models import DayHours, LessonType, Location, Place, Schedule, Settings
 
 HOME = Place.HOME
@@ -123,75 +123,6 @@ def test_none_travel_minutes_treats_every_gap_as_pure_idle():
     assert day.idle_minutes == 30
 
 
-# --- Break suggestions (SPEC §8, added 2026-11-30) ----------------------------------------------
-
-
-def test_break_suggestion_for_the_later_lesson_when_removing_it_closes_the_gap():
-    schedule = Schedule((
-        _lesson("A", 0, 480, 540),
-        _lesson("B", 0, 600, 660),  # 60-min gap after A, and nothing comes after it
-    ))
-    suggestions = break_suggestions(schedule, _settings())
-    assert len(suggestions) == 1
-    assert suggestions[0].day == 0
-    assert suggestions[0].student_id == "B"
-    assert suggestions[0].gap_minutes == 60
-
-
-def test_break_suggestion_falls_back_to_the_earlier_lesson_when_only_that_closes_it():
-    schedule = Schedule((
-        _lesson("A", 0, 480, 540),
-        _lesson("B", 0, 600, 660),  # removing B alone still leaves a long gap to C
-        _lesson("C", 0, 665, 725),
-    ))
-    suggestions = break_suggestions(schedule, _settings())
-    assert len(suggestions) == 1
-    assert suggestions[0].student_id == "A"  # the only side that actually closes it
-
-
-def test_no_break_suggestion_when_removal_would_not_close_the_gap():
-    # Removing either A or B still leaves a long gap to/from the other neighbour.
-    schedule = Schedule((
-        _lesson("A", 0, 480, 540),
-        _lesson("B", 0, 600, 660),
-        _lesson("C", 0, 900, 960),
-    ))
-    assert break_suggestions(schedule, _settings()) == ()
-
-
-def test_no_break_suggestion_for_a_day_with_two_long_gaps():
-    schedule = Schedule((
-        _lesson("A", 0, 480, 540),
-        _lesson("B", 0, 600, 660),
-        _lesson("C", 0, 900, 960),
-        _lesson("D", 0, 965, 1025),
-    ))
-    # A->B (60) and C->D has no gap, but B->C (240) is a second long gap this day.
-    assert break_suggestions(schedule, _settings()) == ()
-
-
-def test_a_driving_test_block_is_never_the_suggested_lesson():
-    from scheduler.models import Lesson
-
-    mall = Location(Place.MALL, "shared:mall")
-    test_block = Lesson(
-        student_id="__test__", day=0, start=480, end=540, lesson_type=LessonType.TEST,
-        pickup=mall, drop=mall, locked=True,
-    )
-    schedule = Schedule((test_block, _lesson("B", 0, 600, 660)))
-    suggestions = break_suggestions(schedule, _settings())
-    assert len(suggestions) == 1
-    assert suggestions[0].student_id == "B"  # the test block itself is never suggested
-
-
-def test_no_break_suggestion_when_the_only_side_that_would_close_it_is_locked():
-    from scheduler.models import Lesson
-
-    locked_a = Lesson(
-        student_id="A", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
-        pickup=_loc("home:A"), drop=_loc("home:A"), locked=True,
-    )
-    # Removing B alone still leaves a long gap to C (as in the fallback test above), and the
-    # side that *would* close it -- A -- is locked, so no suggestion at all, not a fallback.
-    schedule = Schedule((locked_a, _lesson("B", 0, 600, 660), _lesson("C", 0, 665, 725)))
-    assert break_suggestions(schedule, _settings()) == ()
+# Break-suggestion tests moved to tests/test_main.py (SPEC §8, reworked 2026-12-01): the
+# suggestion logic now needs a real stage-2 reflow (`evaluate_break_removal`), which lives in
+# main.py, not here -- this module only computes display metrics from a plain `Schedule`.

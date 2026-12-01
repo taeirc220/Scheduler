@@ -601,15 +601,23 @@ export interface WeekMetrics {
   total_solo_drive_minutes: number
 }
 
-// A day whose one long break is cleanly attributable to a single lesson (SPEC §8, added
-// 2026-11-30): removing `student_name`'s lesson at `lesson_start` closes it entirely.
+// One lesson whose removal -- followed by a real reflow of its day, not a bare deletion (SPEC
+// §8, added 2026-11-30, reworked 2026-12-01) -- either closes a long break or saves at least
+// 60 idle minutes that day. `new_first_start`/`new_last_end` differ from the `old_*` ones only
+// when the removed lesson was the day's first/last (including a driving-test block), so the
+// Review screen can say the day will start later or end earlier instead of a generic message.
 export interface BreakSuggestion {
   day: number
   lesson_index: number
   student_id: string
   student_name: string
   lesson_start: number
-  gap_minutes: number
+  idle_saved_minutes: number
+  closes_long_break: boolean
+  old_first_start: number
+  new_first_start: number
+  old_last_end: number
+  new_last_end: number
 }
 
 export interface ReviewData extends SolveResultSummary {
