@@ -126,3 +126,51 @@ def test_none_travel_minutes_treats_every_gap_as_pure_idle():
 # Break-suggestion tests moved to tests/test_main.py (SPEC §8, reworked 2026-12-01): the
 # suggestion logic now needs a real stage-2 reflow (`evaluate_break_removal`), which lives in
 # main.py, not here -- this module only computes display metrics from a plain `Schedule`.
+
+
+# --- a test block's own teaching-minutes credit (SPEC §6.5/§6.7, added 2026-12-04, instructor
+# report): only the pre-test lesson(s)/internal-test teaching portion counts, not the whole
+# block -- the wait/test/drive-back portion is busy, neither teaching nor idle ---------------
+
+
+def _test_block(day, start, end, student_count):
+    from scheduler.models import Lesson
+    mall = Location(Place.MALL, "shared:mall")
+    return Lesson(
+        student_id=f"__test__{day}_{start}", day=day, start=start, end=end,
+        lesson_type=LessonType.TEST, pickup=mall, drop=mall, locked=True,
+        test_session_count=student_count,
+    )
+
+
+def test_driving_test_block_credits_only_its_pre_test_lessons_as_teaching():
+    # Default settings: test_lesson_minutes=40, so a 1-student block's own 95-minute span
+    # (40 pre-test + 10 wait + 45 test/drive-back) credits only 40 minutes of teaching.
+    schedule = Schedule((_test_block(0, 480, 575, student_count=1),))
+    metrics = compute_week_metrics(schedule, _settings(), _fixed_travel(0))
+    day = metrics.days[0]
+    assert day.teaching_minutes == 40
+    assert day.idle_minutes == 0  # nothing else that day to be idle against
+
+
+def test_driving_test_block_credits_both_students_pre_test_lessons():
+    # A 2-student block credits 40 minutes each (80 total), still well under its own span.
+    schedule = Schedule((_test_block(0, 480, 615, student_count=2),))
+    metrics = compute_week_metrics(schedule, _settings(), _fixed_travel(0))
+    assert metrics.days[0].teaching_minutes == 80
+
+
+def test_internal_test_lesson_credits_only_its_own_teaching_portion():
+    from scheduler.models import Lesson
+
+    # Default settings: internal_test_total_minutes=100, internal_test_duration_minutes=25, so
+    # the teaching portion is 75 minutes, not the full 100-minute session.
+    meeting = Location(Place.MALL, "shared:meeting")
+    schedule = Schedule((
+        Lesson(
+            student_id="S1", day=0, start=480, end=580, lesson_type=LessonType.INTERNAL_TEST,
+            pickup=_loc("home:S1"), drop=meeting,
+        ),
+    ))
+    metrics = compute_week_metrics(schedule, _settings(), _fixed_travel(0))
+    assert metrics.days[0].teaching_minutes == 75

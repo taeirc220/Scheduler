@@ -14,6 +14,13 @@ export const LESSON_TYPE_LABELS: Record<string, string> = {
   INTERNAL_TEST: 'שיעור כפול + טסט פנימי',
 }
 
+// A driving-test block's own label (SPEC §6.5, added 2026-12-04, instructor report) -- names
+// the 1-2 real pre-test lessons riding along with the test, distinct from
+// LESSON_TYPE_LABELS.INTERNAL_TEST, an unrelated feature.
+export function drivingTestLabel(studentCount: number): string {
+  return studentCount === 1 ? 'טסט + שיעור בודד' : 'טסט + 2 שיעורים בודדים'
+}
+
 export function formatTime(minutes: number): string {
   const h = Math.floor(minutes / 60)
   const m = minutes % 60

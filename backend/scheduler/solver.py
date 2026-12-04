@@ -621,7 +621,7 @@ def _test_lesson(test: DrivingTest, settings: Settings, mall: Location) -> Lesso
     return Lesson(
         student_id=_test_sentinel_id(test), day=test.day, start=test.block_start(settings),
         end=test.block_end(settings), lesson_type=LessonType.TEST, pickup=mall, drop=mall,
-        chained=False, locked=True,
+        chained=False, locked=True, test_session_count=len(test.student_ids),
     )
 
 

@@ -26,7 +26,7 @@ import {
   CheckIcon, ClockIcon, LinkIcon, LockIcon, MoveIcon, SwapIcon, TrashIcon, UnlockIcon,
   WarningIcon,
 } from '../Icon'
-import { DAY_LABELS, LESSON_TYPE_LABELS, PLACE_LABELS, minutesToTimeInput, studentLabel, timeInputToMinutes } from '../labels'
+import { DAY_LABELS, LESSON_TYPE_LABELS, PLACE_LABELS, drivingTestLabel, minutesToTimeInput, studentLabel, timeInputToMinutes } from '../labels'
 import ProgressBar from '../ProgressBar'
 import { reasonLabel } from '../reasonLabels'
 import { ruleIssueLabel } from '../ruleIssueLabels'
@@ -139,7 +139,7 @@ function TestBlockRow({ test }: { test: DrivingTest }) {
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span className="badge badge-double">טסט</span>
+            <span className="badge badge-double">{drivingTestLabel(test.student_ids.length)}</span>
             <strong>
               {test.student_ids.map((id) => studentLabel(id, test.student_names[id])).join(', ')}
             </strong>

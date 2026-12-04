@@ -303,7 +303,12 @@ class Location:
 @dataclass(frozen=True)
 class Lesson:
     """One scheduled lesson (SPEC §6). `chained` marks a lesson whose first leg (H2) carries the
-    previous student to their drop-off; `end` is this lesson's own end, including that leg."""
+    previous student to their drop-off; `end` is this lesson's own end, including that leg.
+    `test_session_count` (SPEC §6.5, added 2026-12-04): 0 for every ordinary lesson; for a
+    driving-test block (`LessonType.TEST`) specifically, the number of real students folded into
+    it (1 or 2) -- day/week metrics (day_metrics.py) need this to credit each one's own 40-minute
+    pre-test lesson as teaching time, and it isn't recoverable from this lesson's own
+    `student_id` (a synthetic sentinel, not a real student)."""
 
     student_id: str
     day: int
@@ -314,6 +319,7 @@ class Lesson:
     drop: Location
     chained: bool = False
     locked: bool = False
+    test_session_count: int = 0
 
 
 @dataclass(frozen=True)

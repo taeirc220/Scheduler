@@ -64,6 +64,13 @@ _LESSON_TYPE_LABELS = {
     "STANDARD": "שיעור וחצי", "DOUBLE": "שיעור כפול", "INTERNAL_TEST": "שיעור כפול + טסט פנימי",
 }
 
+
+def _driving_test_label(student_ids: tuple[str, ...] | list[str]) -> str:
+    """A driving-test block's own display label (SPEC §6.5, added 2026-12-04, instructor
+    report): names the 1-2 real pre-test lessons riding along with the test itself, distinct
+    from "טסט פנימי" (`_LESSON_TYPE_LABELS["INTERNAL_TEST"]`), an unrelated feature."""
+    return "טסט + שיעור בודד" if len(student_ids) == 1 else "טסט + 2 שיעורים בודדים"
+
 # Mirrors frontend/src/reasonLabels.ts exactly (SPEC §7) -- duplicated, not shared, since one is
 # TypeScript and one is Python.
 _REASON_LABELS = {
@@ -219,7 +226,7 @@ def _test_row(
         _format_time(test.block_start(settings)),
         _format_time(test.block_end(settings)),
         names,
-        "טסט",
+        _driving_test_label(test.student_ids),
         mall,
         mall,
         "נפרד",
@@ -439,7 +446,8 @@ def _messages_sheet(
             test_date = (week_start + timedelta(days=test.day)).strftime("%d/%m")
             block_start_text = _format_time(test.block_start(settings))
             lines.append(
-                f"טסט ביום {_DAY_NAMES[test.day]} ({test_date}) ב-{_format_time(test.test_start)}, "
+                f"{_driving_test_label(test.student_ids)} ביום {_DAY_NAMES[test.day]} "
+                f"({test_date}) ב-{_format_time(test.test_start)}, "
                 f"איסוף מ{_PLACE_FALLBACK[Place.MALL]} ב-{block_start_text}",
             )
         lines.append("בהצלחה!")
@@ -511,7 +519,7 @@ def _print_view_sheet(
             mall = _PLACE_FALLBACK[Place.MALL]
             row = (
                 _format_time(test.block_start(settings)), _format_time(test.block_end(settings)),
-                names, "טסט", mall, mall, "נפרד", "", "",
+                names, _driving_test_label(test.student_ids), mall, mall, "נפרד", "", "",
             )
             entries.append((test.block_start(settings), row, "driving", ""))
         entries.sort(key=lambda entry: entry[0])

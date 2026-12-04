@@ -495,7 +495,7 @@ def test_weekly_sheet_shows_a_test_row_with_both_students_named():
     assert len(rows) == 1
     row = rows[0]
     assert row[4] == "דנה, עומר"
-    assert row[5] == "טסט"
+    assert row[5] == "טסט + 2 שיעורים בודדים"
     assert row[6] == "קניון איילון"
     assert row[7] == "קניון איילון"
     assert row[8] == "נפרד"
@@ -580,7 +580,7 @@ def test_messages_sheet_includes_a_test_line_for_a_test_student_with_no_lessons(
     rows = _rows(sheets["הודעות"])
     assert len(rows) == 1
     message = rows[0][1]
-    assert "טסט ביום שלישי" in message
+    assert "טסט + שיעור בודד ביום שלישי" in message
     assert "14:00" in message
     assert "איסוף מקניון איילון ב-13:10" in message
 
@@ -597,7 +597,7 @@ def test_messages_sheet_includes_both_lessons_and_the_test_line_for_the_same_stu
 
     message = _rows(sheets["הודעות"])[0][1]
     assert "השיעורים שלך השבוע" in message
-    assert "טסט ביום שלישי" in message
+    assert "טסט + שיעור בודד ביום שלישי" in message
 
 
 def test_messages_sheet_omits_the_weekly_lessons_line_for_a_test_only_student():

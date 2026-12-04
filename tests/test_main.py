@@ -1786,7 +1786,9 @@ def test_week_metrics_counts_a_driving_test_block_as_occupied_time():
     # Test block occupies 09:30-11:05 (570-665): A->test = 30 min, test->B = 15 min, both
     # legal -- not the 140-minute gap a test-blind calculation would have reported.
     assert day0["idle_minutes"] == 30 + 15
-    assert day0["teaching_minutes"] == 120  # the test block itself is never "teaching"
+    # A + B (60 each) plus T's own 40-minute pre-test lesson (SPEC §6.5, fixed 2026-12-04) --
+    # the wait/test/drive-back portion of the block stays neither teaching nor idle.
+    assert day0["teaching_minutes"] == 120 + 40
 
 
 def test_resolve_without_a_solve_result_reports_no_result(monkeypatch):
