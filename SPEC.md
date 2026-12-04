@@ -316,14 +316,26 @@ Run by a different instructor, on his own fixed schedule -- ours sends him a stu
 - **Per-day metrics (first/last lesson, teaching/idle minutes, teaching share) treat a driving-test block as occupied time (fixed 2026-12-01, instructor report).** `Schedule.lessons` never contains a `TEST` lesson -- the solver deliberately strips it out once solving is done (§6.5) -- so `day_metrics.compute_week_metrics` and the break-suggestion reflow below, which only ever see `schedule.lessons`, used to be blind to a test occupying real time on its day: a 75-minute real gap either side of a test block could be reported as one long idle block spanning the whole test. `main._driving_test_blocks` rebuilds each test's block (mirroring `solver._test_lesson`) from `session.driving_tests` and merges it back in, by day, before either calculation runs.
 - **Long-break suggestions (added 2026-11-30, instructor report; reworked 2026-12-01, instructor report).** A bare-removal test used to decide whether to suggest a lesson -- but a removed lesson's neighbours stay at their old clock times unless something actually re-times them, so the obvious case (the removed lesson's chained successor, or any lesson the day's own slack could pull earlier) often never qualified. This version removes each candidate lesson for real: a genuine stage-2 reflow of that lesson's day (day order and chain/unchained nature unchanged, `solver.evaluate_break_removal`, reusing `solver.Stage2ReflowState` captured right after the live solve), and suggests it if the reflowed day either has fewer long breaks than before, or saves at least 60 idle minutes that day -- no restriction to a day with exactly one long break any more, since a real reflow (not a static gap count) now decides whether removal actually helps. Per long-break gap, the later side is tried first (matches how the instructor themselves would frame it -- "this lesson shows up after a gap"), the earlier side only if that doesn't qualify; across every gap on a day, only the single best-scoring candidate is shown. Message: "הסרת השיעור של [שם] ב-HH:MM תחסוך N דק' המתנה ביום X" plus, only if the removed lesson was the day's first or last (including a driving-test block, which the reflow and every metric below now correctly treats as occupied time -- see below), "; היום יתחיל/יסתיים ב-HH:MM". A driving-test block and a locked lesson are never the suggested one. Accepting removes the lesson **and applies the same reflow** (not a bare deletion) so the instructor actually gets the promised benefit, moving the student to the unscheduled list with reason `REMOVED_TO_COMPACT_DAY` ("הוסר כדי לקבץ את היום") only when this was that student's only lesson this week. One-click, single-level undo (`POST /api/review/break-suggestions/{day}/accept`/`.../undo`): restores the exact pre-removal schedule. The reflow state -- and so every suggestion -- is invalidated by any manual edit since the last real solve (it reflects stage 1's own schedule, not whatever's been edited since); `resolve_partial` (a real re-solve, locked lessons held) is the way to get suggestions again, or a genuinely compacted day, after an edit.
 
+**Validation screen redesign (2026-12-04, instructor report): the address-check screen was the
+hardest to use.** One card per unresolved item, with a short plain-Hebrew explanation of the
+problem and what each action does (already-ok items reopened via "שינוי" get their own calmer
+message instead). The recommended candidate (street and number match) renders first and
+primary-styled; other candidates are secondary. The free-text correction input is now full-width
+and large, with the address as typed shown directly above it for comparison, instead of repeated
+next to every candidate. A progress line at the top ("X מתוך Y טופלו") tracks the *original*
+count of items that needed attention this session (captured once, not recomputed from the
+shrinking live list, so it only ever counts up as items are fixed); a resolved item collapses to
+one line (name/text, a check badge, and a short detail) rather than disappearing, so it's visibly
+done rather than silently gone. Place items (school/mall/the internal-test meeting point) are
+now deduplicated across students and shown once in their own section, separate from student
+homes, instead of once per student referencing them -- they're fixed once and rarely appear.
+Same component contract (`LocationsRepair`'s props), same repair endpoints; no backend change.
+
 **Planned visual design pass (not yet scheduled).** Found testing the Solve/Review screens
 against the real week (2026-11-09); recorded here so they aren't lost, not yet actioned:
 
-- **Address repair is unclear to a non-technical user.** Next to each option, say in plain
-  Hebrew what happens: pick the suggestion (recommended if street and number match), override
-  (the student is scheduled, but drive times may be inaccurate), skip (this student won't be
-  scheduled). Show the address as typed next to the suggestion. Pinning by latitude/longitude is
-  unusable for the instructor: replace it with a map click, or remove it.
+- ~~**Address repair is unclear to a non-technical user.**~~ Addressed by the 2026-11-28 redesign
+  (map click replacing lat/lng pinning) and the 2026-12-04 redesign below.
 - The review screen shows the long student ID next to every name again; it should be a tooltip
   only (as on the other screens).
 - **"סטטוס: חלקי" reads as a failure.** Replace it with plain Hebrew (e.g. the schedule is
