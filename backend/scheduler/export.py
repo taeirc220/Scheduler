@@ -55,13 +55,13 @@ def _write_test_legend(sheet: Worksheet, start_column: int) -> None:
     the real table, so they can't shift the data rows' own row numbers or be mistaken for one."""
     driving_cell = sheet.cell(row=1, column=start_column, value="טסט נהיגה")
     driving_cell.fill = _DRIVING_TEST_FILL
-    internal_cell = sheet.cell(row=1, column=start_column + 2, value="טסט פנימי")
+    internal_cell = sheet.cell(row=1, column=start_column + 2, value="שיעור כפול + טסט פנימי")
     internal_cell.fill = _INTERNAL_TEST_FILL
 
 
 _PLACE_FALLBACK = {Place.HOME: "בית", Place.MALL: "קניון איילון", Place.SCHOOL: "בית הספר"}
 _LESSON_TYPE_LABELS = {
-    "STANDARD": "שיעור וחצי", "DOUBLE": "שיעור כפול", "INTERNAL_TEST": "טסט פנימי",
+    "STANDARD": "שיעור וחצי", "DOUBLE": "שיעור כפול", "INTERNAL_TEST": "שיעור כפול + טסט פנימי",
 }
 
 # Mirrors frontend/src/reasonLabels.ts exactly (SPEC §7) -- duplicated, not shared, since one is
@@ -420,8 +420,8 @@ def _messages_sheet(
                 )
                 test_time = _format_time(option.test_start) if option is not None else ""
                 lines.append(
-                    f"טסט פנימי ביום {_DAY_NAMES[lesson.day]} ({lesson_date}) ב-{test_time}, "
-                    f"נקודת מפגש: {INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME}",
+                    f"שיעור כפול + טסט פנימי ביום {_DAY_NAMES[lesson.day]} ({lesson_date}) "
+                    f"ב-{test_time}, נקודת מפגש: {INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME}",
                 )
                 continue
             pickup_display = _place_display(lesson.pickup, places_by_id)

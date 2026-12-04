@@ -66,6 +66,12 @@ _OBJECTIVE_SCALE = 100
 # idle); this one wasn't named, so it stays a minor tie-breaker-ish cost, not a new setting.
 _CHAIN_OVERAGE_COST_PER_MINUTE = 0.1
 
+# End-of-day mall-avoidance (SPEC §6.x, added 2026-12-04): ranked below fairness, compact days,
+# alone-driving and idle (SPEC's own ordering) -- a fixed, deliberately small per-occurrence
+# cost (not per-minute: there's nothing to scale it by) so it only ever decides between options
+# that are already tied, or nearly so, on everything ranked above it.
+_MALL_END_COST_PER_OCCURRENCE = 0.05
+
 # The cost-aware pass's own wall-clock safety net (SPEC §6.2, re-tuned 2026-11-17): tighter than
 # the generic 10x deterministic-time multiplier (`_WALL_CLOCK_SAFETY_MULTIPLIER`), so this one
 # pass can't itself run away, independent of how long the mandatory legacy solve before it took.
@@ -719,7 +725,8 @@ def _build_stage1_model(
 ) -> tuple[
     cp_model.CpModel, list[_Node], cp_model.LinearExpr, cp_model.LinearExpr,
     cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
-    cp_model.LinearExpr, dict[tuple[int, int], object], int, list[tuple[int, Candidate, int]],
+    cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
+    dict[tuple[int, int], object], int, list[tuple[int, Candidate, int]],
     dict[tuple[int, int], bool], dict[str, int], int, int,
 ]:
     """Stage 1's model: per-day circuit (H2, H4, H6; H5 via candidate generation), H3 (at most
@@ -731,9 +738,13 @@ def _build_stage1_model(
     overage/idle/tie-break, and rule A (soft tier_A, added 2026-11-28: minimise days beyond
     max_days_with_long_break that contain any gap over long_break_minutes, ranked right after
     fairness and above tier_sessions)
-    expressions. Returns `(model, nodes, tier_must_schedule, tier_fairness, tier_A, tier_sessions,
-    tier2, tier3, tier4, tier_tiebreak, pair_chain, greedy_floor_value, greedy_winning,
-    greedy_chain_resolved, max_days_by_student, max_k, num_students)` -- `pair_chain` records,
+    expressions, plus the end-of-day mall-avoidance soft rule (SPEC §6.x, added 2026-12-04:
+    minimise `tier_mall_end`, a day-in-`mall_end_avoid_days`'s own end_arc landing on a "bad"
+    drop -- the mall itself, or a home within `mall_end_near_minutes` of it -- ranked below
+    tier4/idle). Returns `(model, nodes, tier_must_schedule, tier_fairness, tier_A,
+    tier_sessions, tier2, tier3, tier4, tier_tiebreak, tier_mall_end, pair_chain,
+    greedy_floor_value, greedy_winning, greedy_chain_resolved, max_days_by_student, max_k,
+    num_students)` -- `pair_chain` records,
     for every (i, j) pair an adjacency arc was built for, whether being adjacent means chained
     (`True`/`False` if only one mode was structurally
     possible, else the `chained`/`both` BoolVar to read after solving) -- stage 2 keeps this
@@ -841,6 +852,38 @@ def _build_stage1_model(
     cost_aware = settings.objective_mode == "cost_aware"
     long_break_day_vars = []  # rule A: one bool per day, OR of that day's own long-break arcs
 
+    # End-of-day traffic preference (SPEC §6.x, added 2026-12-04): resolve the mall's own
+    # Location by scanning candidates (this function isn't given `location_for` -- only
+    # `candidates`/`travel_minutes` -- so there's no other way to find it) rather than a fresh
+    # lookup; `None` if no candidate ever touches the mall (e.g. a tiny fixture), in which case
+    # the rule is simply a no-op everywhere below.
+    mall_location: Location | None = None
+    for _candidate in candidates:
+        if _candidate.pickup.place == Place.MALL:
+            mall_location = _candidate.pickup
+            break
+        if _candidate.drop.place == Place.MALL:
+            mall_location = _candidate.drop
+            break
+    _bad_mall_end_cache: dict[str, bool] = {}
+
+    def _bad_mall_end(drop: Location) -> bool:
+        """True if ending a day at `drop` is the thing this soft rule avoids: the mall itself,
+        or a home within `mall_end_near_minutes` of it."""
+        if drop.place == Place.MALL:
+            return True
+        if mall_location is None:
+            return False
+        cached = _bad_mall_end_cache.get(drop.key)
+        if cached is not None:
+            return cached
+        minutes = travel_minutes(mall_location, drop)
+        result = minutes is not None and minutes <= settings.mall_end_near_minutes
+        _bad_mall_end_cache[drop.key] = result
+        return result
+
+    mall_end_terms = []  # end_arc booleans landing on a "bad" (mall/near-mall) drop, avoid days
+
     for day, indices in by_day.items():
         n = len(indices)
         start_node, end_node = n, n + 1
@@ -888,6 +931,10 @@ def _build_stage1_model(
                 model.AddHint(start_arc, 1)
             if global_i == greedy_last:
                 model.AddHint(end_arc, 1)
+            if day in settings.mall_end_avoid_days and _bad_mall_end(
+                nodes[global_i].candidate.drop,
+            ):
+                mall_end_terms.append(end_arc)
             if cost_aware:
                 model.Add(day_start_var == nodes[global_i].start).OnlyEnforceIf(start_arc)
                 model.Add(
@@ -1091,6 +1138,8 @@ def _build_stage1_model(
             model.Add(day_span == day_end_var - day_start_var)
             day_span_terms.append(day_span)
 
+    tier_mall_end = sum(mall_end_terms) if mall_end_terms else 0
+
     for idx, node in enumerate(nodes):
         terms = chained_in_sum.get(idx, [])
         if terms:
@@ -1281,6 +1330,7 @@ def _build_stage1_model(
             + [_scaled(settings.idle_cost_per_minute) * term for term in tier4_terms]
             + [_scaled(_CHAIN_OVERAGE_COST_PER_MINUTE) * term for term in tier3_terms]
             + [_scaled(settings.day_end_cost_per_minute) * term for term in day_span_terms]
+            + [_scaled(_MALL_END_COST_PER_OCCURRENCE) * term for term in mall_end_terms]
         )
         tier_fairness = sum(value_terms) - (sum(cost_terms) if cost_terms else 0)
         greedy_floor_value = cost_floor_value if cost_floor_value is not None else 0
@@ -1336,8 +1386,8 @@ def _build_stage1_model(
 
     return (
         model, nodes, tier_must_schedule, tier_fairness, tier_A, tier_sessions,
-        sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier_tiebreak, pair_chain,
-        greedy_floor_value, greedy_winning, greedy_chain_resolved,
+        sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier_tiebreak, tier_mall_end,
+        pair_chain, greedy_floor_value, greedy_winning, greedy_chain_resolved,
         max_days_by_student, max_k, num_students,
     )
 
@@ -1591,6 +1641,7 @@ class _Stage1FairnessResult:
     tier3: cp_model.LinearExpr
     tier4: cp_model.LinearExpr
     tier_tiebreak: cp_model.LinearExpr
+    tier_mall_end: cp_model.LinearExpr
 
 
 def _extract_schedule(
@@ -1692,8 +1743,8 @@ def _solve_stage1(
         greedy_lessons: tuple[Lesson, ...], cost_floor_value: int | None = None,
     ) -> _Stage1FairnessResult:
         model, nodes, tier_must_schedule, tier_fairness, tier_A, tier_sessions, tier2, tier3, \
-            tier4, tier_tiebreak, pair_chain, greedy_floor_value, greedy_winning, \
-            greedy_chain_resolved, max_days_by_student, max_k, num_students = (
+            tier4, tier_tiebreak, tier_mall_end, pair_chain, greedy_floor_value, \
+            greedy_winning, greedy_chain_resolved, max_days_by_student, max_k, num_students = (
                 _build_stage1_model(
                     standard_candidates, settings, travel_minutes, locked_lessons,
                     greedy_lessons, fairness_boost_by_student, cost_floor_value,
@@ -1740,7 +1791,7 @@ def _solve_stage1(
             nodes=nodes, pair_chain=pair_chain, used_greedy_floor=used_greedy_floor,
             max_days_by_student=max_days_by_student, max_k=max_k, num_students=num_students,
             tier_A=tier_A, tier_sessions=tier_sessions, tier2=tier2, tier3=tier3, tier4=tier4,
-            tier_tiebreak=tier_tiebreak,
+            tier_tiebreak=tier_tiebreak, tier_mall_end=tier_mall_end,
         )
 
     unhinted: _Stage1FairnessResult | None = None
@@ -1846,7 +1897,7 @@ def _solve_stage1(
             # choice itself, unlike stage 2 -- still earns its keep.
             else (
                 chosen.tier_A, chosen.tier_sessions, chosen.tier2, chosen.tier3,
-                chosen.tier_tiebreak,
+                chosen.tier_mall_end, chosen.tier_tiebreak,
             )
         )
         # The tie-break tier is always last in `remaining_objectives` above -- identified by
@@ -2261,16 +2312,57 @@ def _solve_stage2(
                 start_vars[last_idx] + last_cand.duration + last_extra - start_vars[first_idx],
             )
 
+    # End-of-day mall-avoidance (SPEC §6.x, added 2026-12-04): stage 2 can still reorder a day
+    # and re-pick options (unlike stage 1's own version of this rule, fixed per-arc), so this
+    # reads the day's *solved* last item (`items[-1]`, the existing day-span pattern just
+    # above) and sums over whichever of its options is actually "bad" -- weighted by that
+    # option's own selection literal, so re-picking the last slot's option can still change the
+    # outcome. The mall's own Location is resolved the same way stage 1 does it (scanning real
+    # candidates), since this function has no other source for it.
+    mall_location: Location | None = None
+    for _idx, _cand, _ in winning:
+        if _cand.pickup.place == Place.MALL:
+            mall_location = _cand.pickup
+            break
+        if _cand.drop.place == Place.MALL:
+            mall_location = _cand.drop
+            break
+    _bad_mall_end_cache: dict[str, bool] = {}
+
+    def _bad_mall_end(drop: Location) -> bool:
+        if drop.place == Place.MALL:
+            return True
+        if mall_location is None:
+            return False
+        cached = _bad_mall_end_cache.get(drop.key)
+        if cached is not None:
+            return cached
+        minutes = travel_minutes(mall_location, drop)
+        result = minutes is not None and minutes <= settings.mall_end_near_minutes
+        _bad_mall_end_cache[drop.key] = result
+        return result
+
+    mall_end_terms = []
+    for day, items in by_day.items():
+        if day not in settings.mall_end_avoid_days:
+            continue
+        last_idx, _last_cand, _ = items[-1]
+        for option, ovar in option_vars[last_idx]:
+            if _bad_mall_end(option.drop):
+                mall_end_terms.append(ovar)
+
     tier_value = sum(value_terms)
     tier2 = sum(tier2_terms) if tier2_terms else 0
     tier3 = sum(tier3_terms) if tier3_terms else 0
     idle_total = sum(idle_terms) if idle_terms else 0
+    tier_mall_end = sum(mall_end_terms) if mall_end_terms else 0
     if cost_aware:
         cost_terms = (
             [_scaled(settings.solo_drive_cost_per_minute) * term for term in tier2_terms]
             + [_scaled(_CHAIN_OVERAGE_COST_PER_MINUTE) * term for term in tier3_terms]
             + [_scaled(settings.idle_cost_per_minute) * term for term in idle_terms]
             + [_scaled(settings.day_end_cost_per_minute) * term for term in day_span_terms]
+            + [_scaled(_MALL_END_COST_PER_OCCURRENCE) * term for term in mall_end_terms]
         )
         net_value = tier_value - (sum(cost_terms) if cost_terms else 0)
         tiers = ((net_value, False, None),)
@@ -2278,10 +2370,11 @@ def _solve_stage2(
         # SPEC §6.1/§6.2 (extended 2026-11-30): after teaching value, rule A (no long break
         # beyond one day a week) outranks alone-driving and chain-overage exactly as it does in
         # stage 1, with idle time minimised last -- the tie-break among schedules that are
-        # already equally good on every rule above it.
+        # already equally good on every rule above it. End-of-day mall-avoidance (added
+        # 2026-12-04) ranks below even idle, per the instructor's own ordering.
         tiers = (
             (tier_value, False, None), (tier_A, True, None), (tier2, True, None),
-            (tier3, True, None), (idle_total, True, None),
+            (tier3, True, None), (idle_total, True, None), (tier_mall_end, True, None),
         )
 
     # Stage 2 is cheap by construction (no circuit); giving it the same total budget as stage 1

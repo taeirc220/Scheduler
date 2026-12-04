@@ -11,7 +11,7 @@ export const PLACE_LABELS: Record<string, string> = {
 export const LESSON_TYPE_LABELS: Record<string, string> = {
   STANDARD: 'שיעור וחצי',
   DOUBLE: 'שיעור כפול',
-  INTERNAL_TEST: 'טסט פנימי',
+  INTERNAL_TEST: 'שיעור כפול + טסט פנימי',
 }
 
 export function formatTime(minutes: number): string {

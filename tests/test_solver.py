@@ -1452,8 +1452,8 @@ def test_a_test_node_never_offers_a_chained_arc_even_when_chaining_would_otherwi
 
     (
         _model, nodes, _tier_must_schedule, _tier_fairness, _tier_A, _tier_sessions, _tier2,
-        _tier3, _tier4, _tier_tiebreak, pair_chain, _greedy_floor_value, _greedy_winning,
-        _greedy_chain_resolved, _max_days_by_student, _max_k, _num_students,
+        _tier3, _tier4, _tier_tiebreak, _tier_mall_end, pair_chain, _greedy_floor_value,
+        _greedy_winning, _greedy_chain_resolved, _max_days_by_student, _max_k, _num_students,
     ) = scheduler.solver._build_stage1_model(
         candidates, settings, _fixed_travel(0), (test_lesson,),
     )
@@ -2039,3 +2039,98 @@ def test_internal_test_with_several_same_day_options_matches_its_own_chosen_one(
         internal_tests=(test,), internal_test_meeting_point=meeting_point,
     )
     assert not any(i.code.startswith("H10_") for i in issues)
+
+
+# --- end-of-day mall-avoidance (SPEC §6.x, added 2026-12-04) -----------------------------------
+
+
+def test_mall_end_tier_is_a_literal_zero_when_no_candidate_is_on_an_avoid_day():
+    """`tier_mall_end` is built purely from arcs on `mall_end_avoid_days` -- with every candidate
+    on a day outside that set, no term is ever appended, so it stays the plain int 0 by
+    construction (never merely 0-valued at the optimum)."""
+    settings = _settings(mall_end_avoid_days=())
+    student = _student("S1", [Window(1, 480, 600, (MALL,))])
+    locations = _locations({("S1", MALL): _verified(MALL)})
+    candidates = build_candidates(
+        _parsed(student), settings, locations, lesson_types=(LessonType.STANDARD,),
+    )
+    _model, _nodes, _tms, _tf, _ta, _ts, _t2, _t3, _t4, _tb, tier_mall_end, *_rest = (
+        scheduler.solver._build_stage1_model(candidates, settings, _fixed_travel(0), ())
+    )
+    assert tier_mall_end == 0
+
+
+def test_solve_prefers_ending_an_avoid_day_away_from_the_mall():
+    """Two students, one only reachable at the mall and one only reachable at a home far from
+    it (SPEC: 'near' is within mall_end_near_minutes), on a day in mall_end_avoid_days (Sunday,
+    day 0, by default). Travel is symmetric either way round, so alone-driving/idle/tie-break
+    are indifferent to the order -- only the new rule prefers finishing with the home student,
+    not the mall one."""
+    mall = _verified(MALL)
+    home = _verified(HOME, ":far")
+    s_mall = _student("S1", [Window(0, 480, 1440, (MALL,))])
+    s_home = _student("S2", [Window(0, 480, 1440, (HOME,))])
+    locations = _locations({("S1", MALL): mall, ("S2", HOME): home})
+    travel = _travel_table({
+        (mall.key, mall.key): 0, (home.key, home.key): 0,
+        (mall.key, home.key): 20, (home.key, mall.key): 20,
+    })
+    result = solve(_parsed(s_mall, s_home), _settings(), travel, locations)
+    assert result.status == "OPTIMAL"
+    lessons = sorted(result.schedule.lessons, key=lambda lesson: lesson.start)
+    assert len(lessons) == 2
+    assert lessons[-1].student_id == "S2"  # ends at the home far from the mall, not the mall
+
+
+def test_mall_end_preference_never_blocks_scheduling_when_unavoidable():
+    """Soft, never a hard rule (SPEC): when every feasible arrangement ends at the mall anyway
+    (here, the only other student's own window doesn't even open until after the mall
+    student's), the solve must still fully succeed, just with a non-zero tier_mall_end."""
+    mall = _verified(MALL)
+    home = _verified(HOME, ":far")
+    s_mall = _student("S1", [Window(0, 480, 600, (MALL,))])
+    s_home = _student("S2", [Window(0, 300, 420, (HOME,))])
+    locations = _locations({("S1", MALL): mall, ("S2", HOME): home})
+    travel = _travel_table({
+        (mall.key, mall.key): 0, (home.key, home.key): 0,
+        (mall.key, home.key): 20, (home.key, mall.key): 20,
+    })
+    result = solve(_parsed(s_mall, s_home), _settings(), travel, locations)
+    assert result.status == "OPTIMAL"
+    assert len(result.schedule.lessons) == 2  # still both scheduled -- the rule never drops one
+
+
+def test_stage2_option_repick_can_change_which_student_ends_an_avoid_day():
+    """Stage 2 reruns this same preference over its own option re-pick (SPEC: 'stage 2 can
+    reorder the day and re-pick options') -- directly exercised via `_solve_stage2`, mirroring
+    `test_stage2_repicks_an_earlier_same_day_window_to_close_a_long_break`'s own pattern: a
+    sibling candidate stage 1 didn't pick (idx 1, not in `winning`) that stage 2 may substitute
+    in instead. Only one student/lesson this day, so no alone-driving/idle term can possibly
+    differ between the two options -- isolating the mall-avoidance tier as the only thing that
+    can move the pick."""
+    mall = _verified(MALL)
+    home = _verified(HOME, ":far")
+    # Stage 1's own pick: ends the day at the mall.
+    mall_cand = Candidate(
+        student_id="S2", lesson_type=LessonType.STANDARD, day=0, pickup=mall, drop=mall,
+        duration=60, earliest_start=560, latest_start=600,
+    )
+    # A same-day sibling stage 1 could have used instead: a home far from the mall.
+    home_cand = Candidate(
+        student_id="S2", lesson_type=LessonType.STANDARD, day=0, pickup=home, drop=home,
+        duration=60, earliest_start=560, latest_start=600,
+    )
+    winning = [(0, mall_cand, 560)]
+    stage1_nodes = [
+        _Node(candidate=mall_cand, scheduled=None, start=None),
+        _Node(candidate=home_cand, scheduled=None, start=None),  # idx 1: not in `winning`
+    ]
+    students_by_id = {"S2": _student("S2", [Window(0, 560, 660, (MALL, HOME))])}
+    travel = _travel_table({(mall.key, home.key): 20, (home.key, mall.key): 20})
+
+    lessons, _ = _solve_stage2(
+        winning, {}, stage1_nodes, _settings(), travel, _locations({}), students_by_id,
+    )
+
+    assert len(lessons) == 1
+    assert lessons[0].drop.place == Place.HOME  # re-picked away from the mall-ending option

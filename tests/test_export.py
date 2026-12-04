@@ -624,7 +624,7 @@ def test_weekly_sheet_colors_a_driving_test_row_yellow_and_shows_a_legend():
         if cell.value
     }
     assert "טסט נהיגה" in legend_texts
-    assert "טסט פנימי" in legend_texts
+    assert "שיעור כפול + טסט פנימי" in legend_texts
 
 
 def test_weekly_sheet_colors_an_internal_test_lesson_row_purple():
@@ -673,7 +673,7 @@ def test_messages_sheet_shows_the_fixed_test_time_for_an_internal_test_lesson():
     )
 
     message = _rows(sheets["הודעות"])[0][1]
-    assert "טסט פנימי ביום שלישי" in message
+    assert "שיעור כפול + טסט פנימי ביום שלישי" in message
     assert "15:30" in message  # the test's own fixed start, not the session's 14:30/16:10
     assert "14:30" not in message
     assert "16:10" not in message
@@ -709,7 +709,7 @@ def test_internal_test_lesson_gets_its_own_label_on_other_sheets():
     )
     sheets = _basic_export([lesson], [student])
     rows = _rows(sheets["לו\"ז שבועי"])
-    assert any("טסט פנימי" in str(cell) for row in rows for cell in row)
+    assert any("שיעור כפול + טסט פנימי" in str(cell) for row in rows for cell in row)
 
 
 # --- Per-day metrics sheet (SPEC §6.2 item 3, added 2026-11-16) -----------------------------

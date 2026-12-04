@@ -261,6 +261,15 @@ class Settings:
     # structurally-expensive-to-reach student doesn't become a permanent write-off.
     fairness_boost_per_missed_week: float = 0.15
     fairness_boost_max: float = 1.0
+    # End-of-day traffic preference (SPEC §6.x, added 2026-12-04): soft, ranked below fairness,
+    # compact days, alone-driving and idle (it only breaks ties among otherwise-equal options).
+    # On these days (0=Sunday by this dataclass's own working_hours convention, 3=Wednesday),
+    # prefer the day's *last* lesson not to end at the mall or at a student's home within
+    # mall_end_near_minutes of it -- a DOUBLE from home/school always ends at the mall, so this
+    # in practice prefers ending with a STANDARD (or a mall-start DOUBLE) at a home far enough
+    # from the mall.
+    mall_end_avoid_days: tuple[int, ...] = (0, 3)
+    mall_end_near_minutes: int = 10
 
     def minutes_for(self, lesson_type: LessonType) -> int:
         if lesson_type == LessonType.INTERNAL_TEST:
