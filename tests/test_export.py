@@ -69,6 +69,7 @@ def _unscheduled_failure_rows(sheet):
 def _basic_export(
     lessons, students, unscheduled=(), places=None, home_resolutions=None, driving_tests=(),
     settings=None, travel_minutes=None, internal_tests=(), internal_test_meeting_point=None,
+    test_blocks=(),
 ):
     parsed = ParseResult(students=students, issues=[])
     result = SolveResult(
@@ -80,6 +81,7 @@ def _basic_export(
         parsed, result, settings or _settings(), travel_minutes or _fixed_travel(5),
         date(2026, 11, 15), places or {}, home_resolutions or {}, 10.0, 20.0,
         "2026-11-15T09:00:00", driving_tests, internal_tests, internal_test_meeting_point,
+        test_blocks=test_blocks,
     )
     return _workbook_sheets(data)
 
@@ -736,3 +738,29 @@ def test_day_metrics_sheet_is_empty_but_present_with_no_lessons():
     sheets = _basic_export([], [])
     rows = _rows(sheets["מדדי יום"])
     assert rows == [("סך הכל", None, None, 0, 0, 0, None)]
+
+
+def test_day_metrics_sheet_credits_a_driving_test_blocks_teaching_minutes():
+    """Fixed 2026-12-06 (instructor report): `result.schedule.lessons` never contains a
+    driving-test block -- the solver strips it before returning -- so the day-metrics sheet
+    must be given it back via `test_blocks`, same as the live Review screen already gets it,
+    or the block's pre-test lessons get read as a plain idle gap instead of teaching time."""
+    student1 = _student("S1", "דנה", [Window(0, 480, 600, (Place.MALL,))])
+    student2 = _student("S2", "נועה", [Window(0, 480, 600, (Place.MALL,))])
+    mall = Location(Place.MALL, "place:mall1")
+    real_lesson = Lesson(
+        student_id="S3", day=0, start=560, end=600, lesson_type=LessonType.STANDARD,
+        pickup=_home("S3"), drop=_home("S3"),
+    )
+    test_block = Lesson(
+        student_id="__test__", day=0, start=480, end=560, lesson_type=LessonType.TEST,
+        pickup=mall, drop=mall, test_session_count=2,
+    )
+    sheets = _basic_export(
+        [real_lesson], [student1, student2],
+        test_blocks=(test_block,),
+    )
+    rows = _rows(sheets["מדדי יום"])
+    assert rows[0][0] == "ראשון"
+    assert rows[0][1] == "08:00"  # the test block's own start, not the real lesson's
+    assert rows[0][3] == 40 + 40 + 40  # the test block's two students' lessons, plus the real one

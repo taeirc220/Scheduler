@@ -1678,6 +1678,7 @@ def export_workbook() -> Response:
             if normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME) in session.place_resolutions
             else None
         ),
+        test_blocks=tuple(_driving_test_blocks(Settings(working_hours=_effective_working_hours()))),
     )
     return Response(
         content=data,

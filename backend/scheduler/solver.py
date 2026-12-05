@@ -72,6 +72,11 @@ _CHAIN_OVERAGE_COST_PER_MINUTE = 0.1
 # that are already tied, or nearly so, on everything ranked above it.
 _MALL_END_COST_PER_OCCURRENCE = 0.05
 
+# Early-start mall-pickup preference (SPEC §6.x, added 2026-12-06): ranked at the bottom
+# alongside the end-of-day preference above, same reasoning -- a small per-occurrence cost so
+# it only ever decides between otherwise-tied options.
+_EARLY_MALL_COST_PER_OCCURRENCE = 0.05
+
 # The cost-aware pass's own wall-clock safety net (SPEC §6.2, re-tuned 2026-11-17): tighter than
 # the generic 10x deterministic-time multiplier (`_WALL_CLOCK_SAFETY_MULTIPLIER`), so this one
 # pass can't itself run away, independent of how long the mandatory legacy solve before it took.
@@ -722,10 +727,11 @@ def _build_stage1_model(
     test_session_counts: dict[str, int] | None = None,
     max_sessions_by_student: dict[str, int] | None = None,
     transitioning_student_ids: frozenset[str] = frozenset(),
+    must_schedule_hard_ids: frozenset[str] = frozenset(),
 ) -> tuple[
     cp_model.CpModel, list[_Node], cp_model.LinearExpr, cp_model.LinearExpr,
     cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
-    cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
+    cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr, cp_model.LinearExpr,
     dict[tuple[int, int], object], int, list[tuple[int, Candidate, int]],
     dict[tuple[int, int], bool], dict[str, int], int, int,
 ]:
@@ -740,11 +746,14 @@ def _build_stage1_model(
     fairness and above tier_sessions)
     expressions, plus the end-of-day mall-avoidance soft rule (SPEC §6.x, added 2026-12-04:
     minimise `tier_mall_end`, a day-in-`mall_end_avoid_days`'s own end_arc landing on a "bad"
-    drop -- the mall itself, or a home within `mall_end_near_minutes` of it -- ranked below
-    tier4/idle). Returns `(model, nodes, tier_must_schedule, tier_fairness, tier_A,
-    tier_sessions, tier2, tier3, tier4, tier_tiebreak, tier_mall_end, pair_chain,
-    greedy_floor_value, greedy_winning, greedy_chain_resolved, max_days_by_student, max_k,
-    num_students)` -- `pair_chain` records,
+    drop -- the mall itself, or a home within `mall_end_near_minutes` of it -- ranked at the
+    bottom) and the early-start mall-pickup soft rule (SPEC §6.x, added 2026-12-06: minimise
+    `tier_early_mall`, a day's own start_arc landing on an early (before
+    `early_start_mall_pickup_before`), non-mall pickup -- ranked at the bottom alongside
+    `tier_mall_end`). Returns `(model, nodes, tier_must_schedule, tier_fairness, tier_A,
+    tier_sessions, tier2, tier3, tier4, tier_tiebreak, tier_mall_end, tier_early_mall,
+    pair_chain, greedy_floor_value, greedy_winning, greedy_chain_resolved, max_days_by_student,
+    max_k, num_students)` -- `pair_chain` records,
     for every (i, j) pair an adjacency arc was built for, whether being adjacent means chained
     (`True`/`False` if only one mode was structurally
     possible, else the `chained`/`both` BoolVar to read after solving) -- stage 2 keeps this
@@ -756,15 +765,29 @@ def _build_stage1_model(
     result (see `_solve_stage1`), since the greedy hint was measured to pull CP-SAT's own
     time-limited search toward a worse point on some inputs even as it rescues others.
 
-    `tier_must_schedule` ("חובה לשבץ", SPEC §6.2, added 2026-11-18): the sum, over
-    `must_schedule_student_ids`, of each such student's own first-lesson staircase boolean
-    (`y[s,1]` from the fairness/cost-aware staircase below -- reused directly, not a separate
-    variable, since it already means exactly "this student has >=1 lesson this week" at any
-    optimum). The caller runs this as its own tier, strictly before `tier_fairness`, so a forced
-    student's first lesson outranks even another student's first lesson -- the solver's own
-    highest-priority objective, never a hard constraint, so a forced student with no genuinely
-    feasible candidate at all just stays unscheduled with the ordinary §7 reason instead of
-    making the whole solve infeasible."""
+    `tier_must_schedule` ("חובה לשבץ", SPEC §6.2, added 2026-11-18, made cheap 2026-12-06): the
+    sum, over `must_schedule_student_ids`, of each such student's own first-lesson staircase
+    boolean (`y[s,1]` from the fairness/cost-aware staircase below -- reused directly, not a
+    separate variable, since it already means exactly "this student has >=1 lesson this week"
+    at any optimum). This is now the *fallback* path only (option b, SPEC §6.2): the caller
+    uses it, with its own small capped budget, only for students `must_schedule_hard_ids`
+    couldn't cover because hard-constraining the whole must-schedule set together turned out
+    infeasible. A student with no candidate at all just stays unscheduled with the ordinary §7
+    reason either way -- never makes the whole solve infeasible.
+
+    `must_schedule_hard_ids` (added 2026-12-06, instructor report: marking more students
+    "חובה לשבץ" was degrading the whole week, because the old soft tier ran as its own extra
+    `Solve()` call sharing the same budget pool as `tier_fairness`, and a worse fairness result
+    under a shrunk budget cascaded through every downstream tier): each such student's
+    `first_lesson_y[sid] == 1` is added as a genuine hard constraint at model-build time instead
+    -- no separate tier, no extra `Solve()` call, so it costs nothing beyond what satisfying it
+    actually requires. The caller (`_solve_stage1`) only puts a student in this set after
+    confirming they have at least one candidate node at all (so the constraint is never added
+    against a nonexistent variable) and after a quick feasibility probe on the combined hard
+    constraints passes; if that probe finds them jointly infeasible, the caller rebuilds the
+    model with this set empty and falls back to the soft `must_schedule_student_ids` tier above
+    instead, for every must-schedule student -- the solve itself must never fail because of
+    this feature."""
     test_session_counts = test_session_counts or {}
     max_sessions_by_student = max_sessions_by_student or {}
     model = cp_model.CpModel()
@@ -883,6 +906,8 @@ def _build_stage1_model(
         return result
 
     mall_end_terms = []  # end_arc booleans landing on a "bad" (mall/near-mall) drop, avoid days
+    early_mall_terms = []  # start_arc booleans for an early first lesson not picked up at the
+                           # mall (SPEC §6.x, added 2026-12-06)
 
     for day, indices in by_day.items():
         n = len(indices)
@@ -935,6 +960,29 @@ def _build_stage1_model(
                 nodes[global_i].candidate.drop,
             ):
                 mall_end_terms.append(end_arc)
+            # Early-start mall-pickup preference (SPEC §6.x, added 2026-12-06): this node's own
+            # actual start is a decision variable (not a fixed candidate field), so "early" is
+            # reified against it directly, then AND-ed with start_arc (this node IS the day's
+            # first) via the standard two-boolean linearization -- skipped entirely for a
+            # candidate whose own window can never start before the threshold, to avoid
+            # building dead variables for the common case.
+            if (
+                nodes[global_i].candidate.pickup.place != Place.MALL
+                and nodes[global_i].candidate.earliest_start
+                < settings.early_start_mall_pickup_before
+            ):
+                is_early = model.NewBoolVar(f"is_early_d{day}_{local_i}")
+                model.Add(
+                    nodes[global_i].start < settings.early_start_mall_pickup_before,
+                ).OnlyEnforceIf(is_early)
+                model.Add(
+                    nodes[global_i].start >= settings.early_start_mall_pickup_before,
+                ).OnlyEnforceIf(is_early.Not())
+                early_penalty = model.NewBoolVar(f"early_mall_d{day}_{local_i}")
+                model.Add(early_penalty <= start_arc)
+                model.Add(early_penalty <= is_early)
+                model.Add(early_penalty >= start_arc + is_early - 1)
+                early_mall_terms.append(early_penalty)
             if cost_aware:
                 model.Add(day_start_var == nodes[global_i].start).OnlyEnforceIf(start_arc)
                 model.Add(
@@ -1139,6 +1187,7 @@ def _build_stage1_model(
             day_span_terms.append(day_span)
 
     tier_mall_end = sum(mall_end_terms) if mall_end_terms else 0
+    tier_early_mall = sum(early_mall_terms) if early_mall_terms else 0
 
     for idx, node in enumerate(nodes):
         terms = chained_in_sum.get(idx, [])
@@ -1331,6 +1380,7 @@ def _build_stage1_model(
             + [_scaled(_CHAIN_OVERAGE_COST_PER_MINUTE) * term for term in tier3_terms]
             + [_scaled(settings.day_end_cost_per_minute) * term for term in day_span_terms]
             + [_scaled(_MALL_END_COST_PER_OCCURRENCE) * term for term in mall_end_terms]
+            + [_scaled(_EARLY_MALL_COST_PER_OCCURRENCE) * term for term in early_mall_terms]
         )
         tier_fairness = sum(value_terms) - (sum(cost_terms) if cost_terms else 0)
         greedy_floor_value = cost_floor_value if cost_floor_value is not None else 0
@@ -1375,6 +1425,19 @@ def _build_stage1_model(
             model.Add(tier_fairness >= greedy_floor_value)
     greedy_winning, greedy_chain_resolved = _schedule_from_greedy(greedy_lessons, nodes)
 
+    # "חובה לשבץ" as a genuine hard constraint (SPEC §6.2, made cheap 2026-12-06): see this
+    # function's own docstring above. Iterates `first_lesson_y` (built in `by_student`'s own
+    # fixed insertion order, itself derived from `nodes`' fixed order) rather than the
+    # `must_schedule_hard_ids` frozenset directly -- a previously-shipped bug (SPEC §11,
+    # `test_deterministic_across_processes_with_different_hash_seeds`) showed that iterating a
+    # set of raw student-ID strings adds constraints to the model in a PYTHONHASHSEED-dependent
+    # order, which can change which of several equally-optimal solutions CP-SAT's search finds
+    # whenever a tier is cut short (FEASIBLE, not OPTIMAL) -- exactly SPEC §11's determinism
+    # requirement.
+    for sid in first_lesson_y:
+        if sid in must_schedule_hard_ids:
+            model.Add(first_lesson_y[sid] == 1)
+
     # Internal tests (SPEC §6.7, added 2026-11-27) share this same top-priority tier with
     # "חובה לשבץ" -- never a hard constraint, so a student with no feasible offered option just
     # stays unscheduled for it, with a dedicated Hebrew alert (main.py's own concern, not this
@@ -1387,7 +1450,7 @@ def _build_stage1_model(
     return (
         model, nodes, tier_must_schedule, tier_fairness, tier_A, tier_sessions,
         sum(tier2_terms), sum(tier3_terms), sum(tier4_terms), tier_tiebreak, tier_mall_end,
-        pair_chain, greedy_floor_value, greedy_winning, greedy_chain_resolved,
+        tier_early_mall, pair_chain, greedy_floor_value, greedy_winning, greedy_chain_resolved,
         max_days_by_student, max_k, num_students,
     )
 
@@ -1402,17 +1465,20 @@ _TIEBREAK_MAX_BUDGET = 3.0  # the final tie-break tier only breaks ties among al
                             # own optimum, so it never needs more than a few seconds even when a
                             # lot of budget is still unused
 
-_FAIRNESS_VARIANT_BUDGET_SHARE = 0.6  # each stage-1 variant's fairness-only run may use at
+_FAIRNESS_VARIANT_BUDGET_SHARE = 0.45  # each stage-1 variant's fairness-only run may use at
                               # most this share of stage 1's total budget (SPEC §6.2's
-                              # restructure, 2026-11-11) -- the same per-variant share as
-                              # before the restructure, since a smaller share (tried: 0.3)
-                              # measurably cost zero-lesson students on the real data, which
-                              # matters more than wall time. The two variants combined can
-                              # therefore use up to 2 * 0.6 = 1.2x the total budget just on
-                              # fairness before the winner's own remaining tiers run at all --
-                              # accepted deliberately; `_MIN_REMAINING_TIERS_BUDGET_SHARE` below
-                              # still floors whatever is left for them even if both variants use
-                              # their full share.
+                              # restructure, 2026-11-11; shrunk from 0.6 on 2026-12-06,
+                              # instructor report: real-week solves routinely took 9-10 minutes
+                              # and only completed 5/8 and 4/8 tiers). 0.6 predates both rule
+                              # A/H9's extra per-arc booleans and the must-schedule hard
+                              # constraint (now free of its own extra `Solve()` call, see
+                              # `must_schedule_hard_ids`) -- `_MIN_REMAINING_TIERS_BUDGET_SHARE`
+                              # below already floors a separate share for the tiers after
+                              # fairness regardless of what the variants spend, so the two
+                              # variants combined using up to 2 * 0.45 = 0.9x the total budget
+                              # (down from 1.2x) leaves more realistic room for that floor to
+                              # matter instead of being a theoretical guarantee the variants
+                              # never left any room for in practice.
 
 _MIN_PER_TIER_RESERVE_SECONDS = 4.0  # fixed bug, 2026-11-30: `_MIN_REMAINING_TIERS_BUDGET_SHARE`
     # below floors the *total* pool for every tier after fairness, but nothing stopped the
@@ -1456,16 +1522,45 @@ _MIN_REMAINING_TIERS_BUDGET_SHARE = 0.4  # fixed bug, 2026-11-30: the tiers afte
     # the fairness variants actually spent -- those can still run up to their own 1.2x combined
     # ceiling, but the remaining tiers are never left with less than this share to work with.
 
-_WALL_CLOCK_SAFETY_MULTIPLIER = 10.0  # layer 2 of SPEC §11's time budget: a secondary,
+_WALL_CLOCK_SAFETY_MULTIPLIER = 4.0  # layer 2 of SPEC §11's time budget: a secondary,
                                       # wall-clock cap set alongside the deterministic one, at
                                       # this many times the tier's deterministic allocation.
-                                      # Measured wall/deterministic ratio was 2.5-7.8x under
-                                      # normal machine load (one outlier near 300x, almost
-                                      # certainly the machine sleeping, not load) -- 10x is
-                                      # generous enough not to fire under ordinary contention,
-                                      # but still bounds the instructor's real wait when a tier
-                                      # is, for whatever reason, far slower in wall-clock terms
-                                      # than its deterministic budget suggests.
+                                      # Tightened from 10x on 2026-12-06 (instructor report:
+                                      # 9-10 minute real-week solves) -- measured wall/
+                                      # deterministic ratio was 2.5-7.8x under normal machine
+                                      # load (one outlier near 300x, almost certainly the
+                                      # machine sleeping, not load). Tried 3.5x first, but that
+                                      # sits inside the measured normal range itself and was
+                                      # observed firing mid-search on an otherwise-ordinary tier
+                                      # (test_deterministic_when_cut_off_by_the_time_limit
+                                      # started failing: the wall-clock net, not the
+                                      # deterministic budget, became the actual bottleneck,
+                                      # which is non-deterministic by construction). 4.0x is the
+                                      # top of the instructor-approved 3-4x range and still a
+                                      # real cut from 10x, but leaves enough margin over the
+                                      # common case to keep ordinary tiers bounded by
+                                      # deterministic time, not wall clock.
+
+_MUST_SCHEDULE_PROBE_SECONDS = 3.0  # a quick feasibility-only check (SPEC §6.2, 2026-12-06):
+                                     # before relying on `must_schedule_hard_ids`'s hard
+                                     # constraints for the real tiered solve, probe whether the
+                                     # model is even feasible with them in place. A few seconds
+                                     # is enough for CP-SAT to prove infeasibility on a
+                                     # genuinely conflicting handful of hard constraints; if it
+                                     # can't decide within this budget the probe is treated as
+                                     # feasible (status != INFEASIBLE) and the hard-constraint
+                                     # path is used -- any real infeasibility would almost
+                                     # always be provable this fast given how few students are
+                                     # ever marked must-schedule at once.
+
+_MUST_SCHEDULE_MAX_BUDGET = 8.0  # option (b)'s own capped budget (SPEC §6.2, 2026-12-06): used
+                                  # only when the hard-constraint probe above finds the
+                                  # must-schedule set jointly infeasible. Keeps the fallback
+                                  # soft tier cheap and bounded regardless of how many students
+                                  # are marked, instead of sharing `_FAIRNESS_VARIANT_BUDGET_
+                                  # SHARE`'s pool the way the old unconditional soft tier did --
+                                  # that sharing was the root cause of marking more students
+                                  # must-schedule degrading the whole week's schedule.
 
 
 def _configure_determinism(
@@ -1642,6 +1737,7 @@ class _Stage1FairnessResult:
     tier4: cp_model.LinearExpr
     tier_tiebreak: cp_model.LinearExpr
     tier_mall_end: cp_model.LinearExpr
+    tier_early_mall: cp_model.LinearExpr
 
 
 def _extract_schedule(
@@ -1739,29 +1835,71 @@ def _solve_stage1(
         s.id for s in parsed.students if s.lesson_type_mode == LessonTypeMode.TRANSITIONING
     )
 
+    # "חובה לשבץ" as a hard constraint, made cheap (SPEC §6.2, 2026-12-06, instructor report):
+    # split out, up front, the must-schedule students who have no candidate at all -- hard-
+    # constraining a nonexistent variable isn't meaningful, and they'll surface in the ordinary
+    # §7 unscheduled reasons regardless, same as before this fix. For the rest, probe whether
+    # hard-constraining all of them together is even feasible; if it is (or the probe can't
+    # decide within its small budget), use the hard-constraint path for the whole set -- no
+    # extra tier, no extra `Solve()` call sharing the fairness budget. If the probe proves the
+    # combination infeasible, fall back to the old soft tier for all of them, but with its own
+    # small capped budget so it can never again eat into the rest of the week's quality.
+    candidate_student_ids = {c.student_id for c in standard_candidates}
+    must_schedule_feasible_ids = frozenset(
+        sid for sid in must_schedule_ids if sid in candidate_student_ids
+    )
+    must_schedule_hard_ids = must_schedule_feasible_ids
+    must_schedule_soft_ids: frozenset[str] = frozenset()
+    if must_schedule_feasible_ids:
+        probe_model, *_ = _build_stage1_model(
+            standard_candidates, settings, travel_minutes, locked_lessons,
+            must_schedule_student_ids=frozenset(),
+            test_session_counts=test_session_counts,
+            max_sessions_by_student=max_sessions_by_student,
+            transitioning_student_ids=transitioning_ids,
+            must_schedule_hard_ids=must_schedule_feasible_ids,
+        )
+        probe_solver = cp_model.CpSolver()
+        _configure_determinism(probe_solver, _MUST_SCHEDULE_PROBE_SECONDS)
+        probe_status = probe_solver.Solve(probe_model)
+        if probe_status == cp_model.INFEASIBLE:
+            logging.info(
+                "must-schedule hard constraints infeasible together (%d students) -- "
+                "falling back to the capped soft tier",
+                len(must_schedule_feasible_ids),
+            )
+            must_schedule_hard_ids = frozenset()
+            must_schedule_soft_ids = must_schedule_feasible_ids
+
     def run_fairness_tier(
         greedy_lessons: tuple[Lesson, ...], cost_floor_value: int | None = None,
     ) -> _Stage1FairnessResult:
         model, nodes, tier_must_schedule, tier_fairness, tier_A, tier_sessions, tier2, tier3, \
-            tier4, tier_tiebreak, tier_mall_end, pair_chain, greedy_floor_value, \
-            greedy_winning, greedy_chain_resolved, max_days_by_student, max_k, num_students = (
+            tier4, tier_tiebreak, tier_mall_end, tier_early_mall, pair_chain, \
+            greedy_floor_value, greedy_winning, greedy_chain_resolved, max_days_by_student, \
+            max_k, num_students = (
                 _build_stage1_model(
                     standard_candidates, settings, travel_minutes, locked_lessons,
                     greedy_lessons, fairness_boost_by_student, cost_floor_value,
-                    must_schedule_ids, test_session_counts, max_sessions_by_student,
-                    transitioning_ids,
+                    must_schedule_soft_ids, test_session_counts, max_sessions_by_student,
+                    transitioning_ids, must_schedule_hard_ids,
                 )
             )
 
         fairness_budget = settings.solver_time_limit_seconds * _FAIRNESS_VARIANT_BUDGET_SHARE
-        # "חובה לשבץ" and internal tests (SPEC §6.2/§6.7) share one tier, strictly ahead of
-        # tier_fairness -- the solver's highest-priority objective, never a hard constraint.
-        # Only added when at least one student is actually forced or has an internal test: an
-        # extra no-op tier would still cost a whole extra Solve() call on every ordinary run,
-        # for nothing.
+        # "חובה לשבץ" (SPEC §6.2, made cheap 2026-12-06) is now a hard constraint baked into
+        # the model above for whichever students `must_schedule_hard_ids` covers -- no separate
+        # tier, no extra `Solve()` call. Only `must_schedule_soft_ids` (the fallback used when
+        # the hard constraints were jointly infeasible) and internal tests still need their own
+        # tier ahead of tier_fairness, and only that fallback tier gets its own small capped
+        # budget (`_MUST_SCHEDULE_MAX_BUDGET`) so it can never again eat into fairness's share
+        # the way the old unconditional soft tier did.
         fairness_tiers = (
-            ((tier_must_schedule, False, None), (tier_fairness, False, None))
-            if must_schedule_ids or internal_test_ids else ((tier_fairness, False, None),)
+            (
+                (tier_must_schedule, False, _MUST_SCHEDULE_MAX_BUDGET),
+                (tier_fairness, False, None),
+            )
+            if must_schedule_soft_ids or internal_test_ids else ((tier_fairness, False, None),)
         )
         result = _run_tiers(
             model, fairness_tiers, fairness_budget,
@@ -1792,6 +1930,7 @@ def _solve_stage1(
             max_days_by_student=max_days_by_student, max_k=max_k, num_students=num_students,
             tier_A=tier_A, tier_sessions=tier_sessions, tier2=tier2, tier3=tier3, tier4=tier4,
             tier_tiebreak=tier_tiebreak, tier_mall_end=tier_mall_end,
+            tier_early_mall=tier_early_mall,
         )
 
     unhinted: _Stage1FairnessResult | None = None
@@ -1897,7 +2036,7 @@ def _solve_stage1(
             # choice itself, unlike stage 2 -- still earns its keep.
             else (
                 chosen.tier_A, chosen.tier_sessions, chosen.tier2, chosen.tier3,
-                chosen.tier_mall_end, chosen.tier_tiebreak,
+                chosen.tier_mall_end, chosen.tier_early_mall, chosen.tier_tiebreak,
             )
         )
         # The tie-break tier is always last in `remaining_objectives` above -- identified by
@@ -1998,6 +2137,7 @@ def _solve_stage2(
     location_for: LocationFor,
     students_by_id: dict[str, Student],
     fairness_boost_by_student: dict[str, float] | None = None,
+    time_budget_seconds: float | None = None,
 ) -> tuple[list[Lesson], bool]:
     """Stage 2: with each day's order and each pair's chained/unchained nature fixed from stage
     1, a small model (no circuit) decides which lessons upgrade to DOUBLE and re-times the day.
@@ -2351,11 +2491,38 @@ def _solve_stage2(
             if _bad_mall_end(option.drop):
                 mall_end_terms.append(ovar)
 
+    # Early-start mall-pickup preference (SPEC §6.x, added 2026-12-06): mirrors the end-of-day
+    # rule just above, but on the day's *first* item and testing its pickup instead of its
+    # drop. `start_vars[first_idx]` is shared across whichever option ends up chosen (option
+    # re-pick only changes pickup/drop, never this slot's own start variable), so "early" is
+    # reified once per day and AND-ed with each non-mall option's own selection literal.
+    early_mall_terms = []
+    for day, items in by_day.items():
+        first_idx, first_cand, _ = items[0]
+        if first_cand.earliest_start >= settings.early_start_mall_pickup_before:
+            continue
+        is_early = model.NewBoolVar(f"is_early2_d{day}")
+        model.Add(
+            start_vars[first_idx] < settings.early_start_mall_pickup_before,
+        ).OnlyEnforceIf(is_early)
+        model.Add(
+            start_vars[first_idx] >= settings.early_start_mall_pickup_before,
+        ).OnlyEnforceIf(is_early.Not())
+        for opt_num, (option, ovar) in enumerate(option_vars[first_idx]):
+            if option.pickup.place == Place.MALL:
+                continue
+            early_penalty = model.NewBoolVar(f"early_mall2_d{day}_{opt_num}")
+            model.Add(early_penalty <= ovar)
+            model.Add(early_penalty <= is_early)
+            model.Add(early_penalty >= ovar + is_early - 1)
+            early_mall_terms.append(early_penalty)
+
     tier_value = sum(value_terms)
     tier2 = sum(tier2_terms) if tier2_terms else 0
     tier3 = sum(tier3_terms) if tier3_terms else 0
     idle_total = sum(idle_terms) if idle_terms else 0
     tier_mall_end = sum(mall_end_terms) if mall_end_terms else 0
+    tier_early_mall = sum(early_mall_terms) if early_mall_terms else 0
     if cost_aware:
         cost_terms = (
             [_scaled(settings.solo_drive_cost_per_minute) * term for term in tier2_terms]
@@ -2363,6 +2530,7 @@ def _solve_stage2(
             + [_scaled(settings.idle_cost_per_minute) * term for term in idle_terms]
             + [_scaled(settings.day_end_cost_per_minute) * term for term in day_span_terms]
             + [_scaled(_MALL_END_COST_PER_OCCURRENCE) * term for term in mall_end_terms]
+            + [_scaled(_EARLY_MALL_COST_PER_OCCURRENCE) * term for term in early_mall_terms]
         )
         net_value = tier_value - (sum(cost_terms) if cost_terms else 0)
         tiers = ((net_value, False, None),)
@@ -2371,19 +2539,31 @@ def _solve_stage2(
         # beyond one day a week) outranks alone-driving and chain-overage exactly as it does in
         # stage 1, with idle time minimised last -- the tie-break among schedules that are
         # already equally good on every rule above it. End-of-day mall-avoidance (added
-        # 2026-12-04) ranks below even idle, per the instructor's own ordering.
+        # 2026-12-04) and the early-start mall-pickup preference (added 2026-12-06) rank below
+        # even idle, together, per the instructor's own ordering.
         tiers = (
             (tier_value, False, None), (tier_A, True, None), (tier2, True, None),
             (tier3, True, None), (idle_total, True, None), (tier_mall_end, True, None),
+            (tier_early_mall, True, None),
         )
 
-    # Stage 2 is cheap by construction (no circuit); giving it the same total budget as stage 1
-    # is a generous ceiling, not an expectation it'll ever be needed. "Never upgrade anything"
-    # is always a feasible point (it's exactly stage 1's own solution), so stage 2's own search
-    # finding nothing should not happen -- but if it ever does (a solver quirk, not a model
-    # that's actually infeasible), fail safe to stage 1's schedule verbatim rather than losing
-    # the whole solve to it (the job must never vanish a user's run without a usable result).
-    result = _run_tiers(model, tiers, settings.solver_time_limit_seconds)
+    # Stage 2 is cheap by construction (no circuit). Fixed 2026-12-06 (instructor report):
+    # stage 1 and stage 2 used to each get a *fresh* `solver_time_limit_seconds`, as if they
+    # were two independent budgets, instead of sharing one real total -- on a real week that
+    # alone could put the whole solve at 2x the configured limit before either stage's own
+    # per-tier overshoot even entered into it. The caller now passes what's actually left of
+    # the shared total after stage 1 (`time_budget_seconds`); `_MIN_TIER_BUDGET` is still the
+    # floor so a nearly-exhausted total can't starve stage 2 down to zero. "Never upgrade
+    # anything" is always a feasible point (it's exactly stage 1's own solution), so stage 2's
+    # own search finding nothing should not happen -- but if it ever does (a solver quirk, not
+    # a model that's actually infeasible), fail safe to stage 1's schedule verbatim rather than
+    # losing the whole solve to it (the job must never vanish a user's run without a usable
+    # result).
+    stage2_budget = (
+        time_budget_seconds if time_budget_seconds is not None
+        else settings.solver_time_limit_seconds
+    )
+    result = _run_tiers(model, tiers, max(_MIN_TIER_BUDGET, stage2_budget))
     if result.last_good_solver is None:
         return _lessons_from_stage1(winning, chain_resolved, locked_indices), True
     solver = result.last_good_solver
@@ -2559,6 +2739,8 @@ def solve(
         legacy_lessons, legacy_stage2_nonreproducible = _solve_stage2(
             legacy_winning, legacy_chain_resolved, legacy_nodes, legacy_settings, travel_minutes,
             location_for, students_by_id, None,
+            time_budget_seconds=legacy_settings.solver_time_limit_seconds
+            - legacy_stage1_result.deterministic_time_used,
         )
         legacy_lessons = [
             lesson for lesson in legacy_lessons if lesson.lesson_type != LessonType.TEST
@@ -2603,6 +2785,8 @@ def solve(
         lessons, stage2_nonreproducible = _solve_stage2(
             winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
             students_by_id, fairness_boost_by_student,
+            time_budget_seconds=settings.solver_time_limit_seconds
+            - stage1_result.deterministic_time_used,
         )
         lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
         cost_aware_result = _build_result(
@@ -2654,6 +2838,8 @@ def solve(
         lessons, stage2_nonreproducible = _solve_stage2(
             winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
             students_by_id, fairness_boost_by_student,
+            time_budget_seconds=settings.solver_time_limit_seconds
+            - stage1_result.deterministic_time_used,
         )
         lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
         _stage2_done = time.monotonic()

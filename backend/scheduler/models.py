@@ -270,6 +270,13 @@ class Settings:
     # from the mall.
     mall_end_avoid_days: tuple[int, ...] = (0, 3)
     mall_end_near_minutes: int = 10
+    # Early-start mall-pickup preference (SPEC §6.x, added 2026-12-06, instructor report): soft,
+    # ranked at the bottom alongside the end-of-day preference above -- it only breaks ties
+    # among otherwise-equal options. On any day whose first lesson starts before this clock
+    # time, prefer that lesson's pickup to be the mall (קניון איילון) over a home or school
+    # pickup, so the instructor's own first drive of the day is more likely to start from a
+    # predictable, central place.
+    early_start_mall_pickup_before: int = 9 * 60 + 30
 
     def minutes_for(self, lesson_type: LessonType) -> int:
         if lesson_type == LessonType.INTERNAL_TEST:

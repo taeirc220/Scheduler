@@ -528,13 +528,14 @@ def test_must_schedule_is_soft_never_blocks_the_solve():
     assert [u.student_id for u in result.unscheduled] == ["S1"]
 
 
-def test_tiers_total_reflects_the_extra_must_schedule_tier_not_a_hardcoded_count():
-    """Bug fixed 2026-11-30: after stage 1's fairness phase hands off to its "remaining tiers"
-    continuation, the combined `tiers_total`/`tiers_completed` used to hardcode the fairness
-    phase as exactly 1 tier -- wrong whenever a must_schedule/internal-test student gives it its
-    own extra tier ahead of fairness (2 tiers, not 1). This is the "6 of 5"/"1 of 5" the
-    instructor saw on the exported run details. Flipping one student to must_schedule=True,
-    with everything else identical, must raise `tiers_total` by exactly 1."""
+def test_must_schedule_with_a_feasible_candidate_adds_no_extra_tier():
+    """Fixed 2026-12-06 (instructor report): marking more students must_schedule used to cost
+    an extra tier sharing the fairness budget pool (a real extra `Solve()` call) even when that
+    student had an easy, uncontested candidate -- degrading the whole week's schedule for zero
+    behavioral gain. "חובה לשבץ" is now a hard constraint baked into the model at build time
+    (`must_schedule_hard_ids`) whenever a quick feasibility probe confirms it's safe, so it adds
+    no separate tier at all: `tiers_total` must be identical to the plain run, and the forced
+    student must still get scheduled."""
     student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
     student2 = _student("S2", [Window(0, 605, 665, (HOME,))])
     locations = _locations({
@@ -546,7 +547,26 @@ def test_tiers_total_reflects_the_extra_must_schedule_tier_not_a_hardcoded_count
     forced1 = _student("S1", [Window(0, 480, 540, (HOME,))], must_schedule=True)
     with_forced = solve(_parsed(forced1, student2), _settings(), _fixed_travel(0), locations)
 
-    assert with_forced.tiers_total == plain.tiers_total + 1
+    assert with_forced.tiers_total == plain.tiers_total
+    assert any(lesson.student_id == "S1" for lesson in with_forced.schedule.lessons)
+
+
+def test_must_schedule_falls_back_to_soft_tier_when_hard_constraints_are_infeasible_together():
+    """Two students both marked must_schedule, but H3 (<=1 lesson/day) and each having only one
+    shared day/window means hard-constraining both `first_lesson_y == 1` at once is infeasible.
+    The solve must still succeed (never fail because of must_schedule, per the instructor's own
+    requirement) -- it should fall back to the soft, capped tier for the whole must-schedule
+    set, scheduling at least one of the two rather than finding nothing at all."""
+    same_window = [Window(0, 480, 540, (HOME,))]
+    student1 = _student("S1", same_window, must_schedule=True)
+    student2 = _student("S2", same_window, must_schedule=True)
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+
+    result = solve(_parsed(student1, student2), _settings(), _fixed_travel(0), locations)
+
+    assert len(result.schedule.lessons) >= 1
 
 
 def test_h6_candidate_outside_working_hours_is_never_scheduled():
@@ -1452,8 +1472,9 @@ def test_a_test_node_never_offers_a_chained_arc_even_when_chaining_would_otherwi
 
     (
         _model, nodes, _tier_must_schedule, _tier_fairness, _tier_A, _tier_sessions, _tier2,
-        _tier3, _tier4, _tier_tiebreak, _tier_mall_end, pair_chain, _greedy_floor_value,
-        _greedy_winning, _greedy_chain_resolved, _max_days_by_student, _max_k, _num_students,
+        _tier3, _tier4, _tier_tiebreak, _tier_mall_end, _tier_early_mall, pair_chain,
+        _greedy_floor_value, _greedy_winning, _greedy_chain_resolved, _max_days_by_student,
+        _max_k, _num_students,
     ) = scheduler.solver._build_stage1_model(
         candidates, settings, _fixed_travel(0), (test_lesson,),
     )

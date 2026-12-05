@@ -628,9 +628,16 @@ def build_workbook(
     driving_tests: tuple[DrivingTest, ...] = (),
     internal_tests: tuple[InternalTest, ...] = (),
     internal_test_meeting_point: Location | None = None,
+    test_blocks: tuple[Lesson, ...] = (),
 ) -> bytes:
     """The full export workbook (SPEC §10): one sheet per artifact, all RTL. Pure function --
-    every input explicit, so this is testable without a running session."""
+    every input explicit, so this is testable without a running session.
+
+    `test_blocks` (fixed 2026-12-06, instructor report): `result.schedule.lessons` never
+    contains a driving-test block -- the solver strips it out once solving is done, same as
+    `main._driving_test_blocks`'s own docstring explains -- so the day-metrics sheet must be
+    given those blocks back explicitly, the same merge `main.py` already does for the live
+    Review screen, or a test's pre-test teaching minutes are read as a plain idle gap instead."""
     students_by_id = {s.id: s for s in parsed.students}
     places_by_id = {entry.place_id: entry for entry in places.values()}
     unscheduled_by_student = {
@@ -658,7 +665,12 @@ def build_workbook(
         workbook, result.schedule, settings, week_start, parsed.students, places_by_id,
         driving_tests, internal_tests, travel_minutes, internal_test_meeting_point,
     )
-    _day_metrics_sheet(workbook, compute_week_metrics(result.schedule, settings, travel_minutes))
+    _day_metrics_sheet(
+        workbook,
+        compute_week_metrics(
+            Schedule(lessons=result.schedule.lessons + test_blocks), settings, travel_minutes,
+        ),
+    )
     _run_details_sheet(
         workbook, result, settings, week_start, deterministic_time_used, wall_seconds,
         home_resolutions, students_by_id, generated_at,
