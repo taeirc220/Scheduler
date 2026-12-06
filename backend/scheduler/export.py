@@ -14,6 +14,13 @@ from openpyxl.worksheet.pagebreak import Break
 from openpyxl.worksheet.worksheet import Worksheet
 
 from scheduler.day_metrics import WeekMetrics, compute_week_metrics
+from scheduler.formatting import DAY_NAMES as _DAY_NAMES
+from scheduler.formatting import LESSON_TYPE_LABELS as _LESSON_TYPE_LABELS
+from scheduler.formatting import PLACE_FALLBACK as _PLACE_FALLBACK
+from scheduler.formatting import driving_test_label as _driving_test_label
+from scheduler.formatting import format_time as _format_time
+from scheduler.formatting import place_display as _place_display
+from scheduler.messages import build_student_message, whatsapp_link
 from scheduler.models import (
     DAY_HEADERS,
     DrivingTest,
@@ -34,8 +41,6 @@ from scheduler.rules import TravelMinutes, internal_test_option_for_lesson, tran
 
 # Bare day names (no "יום" prefix -- that's its own column), Sunday first, matching DAY_HEADERS'
 # own order (SPEC §4).
-_DAY_NAMES = ("ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי")
-
 # Added 2026-11-30: light, readable row fills marking driving-test and internal-test rows,
 # consistent across every sheet that lists lessons by row (weekly, by-student, print view).
 _DRIVING_TEST_FILL = PatternFill(start_color="FFFFF2CC", end_color="FFFFF2CC", fill_type="solid")
@@ -58,18 +63,6 @@ def _write_test_legend(sheet: Worksheet, start_column: int) -> None:
     internal_cell = sheet.cell(row=1, column=start_column + 2, value="שיעור כפול + טסט פנימי")
     internal_cell.fill = _INTERNAL_TEST_FILL
 
-
-_PLACE_FALLBACK = {Place.HOME: "בית", Place.MALL: "קניון איילון", Place.SCHOOL: "בית הספר"}
-_LESSON_TYPE_LABELS = {
-    "STANDARD": "שיעור וחצי", "DOUBLE": "שיעור כפול", "INTERNAL_TEST": "שיעור כפול + טסט פנימי",
-}
-
-
-def _driving_test_label(student_ids: tuple[str, ...] | list[str]) -> str:
-    """A driving-test block's own display label (SPEC §6.5, added 2026-12-04, instructor
-    report): names the 1-2 real pre-test lessons riding along with the test itself, distinct
-    from "טסט פנימי" (`_LESSON_TYPE_LABELS["INTERNAL_TEST"]`), an unrelated feature."""
-    return "טסט + שיעור בודד" if len(student_ids) == 1 else "טסט + 2 שיעורים בודדים"
 
 # Mirrors frontend/src/reasonLabels.ts exactly (SPEC §7) -- duplicated, not shared, since one is
 # TypeScript and one is Python.
@@ -98,24 +91,6 @@ _WEEKLY_HEADER = (
 # Three handover states (SPEC §6.1/H2, added 2026-11-25): mirrors rules.py's TRANSFER_CHAINED/
 # TRANSFER_HANDOVER/TRANSFER_SOLO.
 _TRANSFER_LABELS = {"CHAINED": "מחובר", "HANDOVER": "החלפה במקום", "SOLO": "נפרד"}
-
-
-def _format_time(minutes: int) -> str:
-    return f"{minutes // 60:02d}:{minutes % 60:02d}"
-
-
-def _place_display(location: Location, places_by_id: dict[str, PlaceEntry]) -> str:
-    """The specific place a pickup/drop-off means to the instructor (not just its type):
-    a school's own name, the mall's name, or "בית" for a home -- never the student's actual
-    home address (CLAUDE.md: home addresses are never persisted, and aren't shown here either,
-    even transiently in an exported file)."""
-    if location.place == Place.HOME:
-        return _PLACE_FALLBACK[Place.HOME]
-    place_id = location.key.split(":", 1)[1]
-    entry = places_by_id.get(place_id)
-    if entry is not None and entry.aliases:
-        return entry.aliases[0]
-    return _PLACE_FALLBACK[location.place]
 
 
 def _highlight_long_solo_drive(cell, value: float | str, settings: Settings) -> None:
@@ -387,9 +362,11 @@ def _messages_sheet(
     """A ready-to-copy Hebrew message per student listing their lessons this week -- the
     instructor sends these manually (SPEC §8's Q14 decision: v1 never sends anything itself).
     A driving-test student's message gets a test line too (SPEC §6.x), even on a week where
-    that's the only thing in it."""
+    that's the only thing in it. The message text itself comes from
+    `scheduler.messages.build_student_message`, the same function the Messages screen uses
+    (main.py's /api/messages), so the two never differ (SPEC §8, added 2026-12-06)."""
     sheet = workbook.create_sheet("הודעות")
-    _write_header(sheet, ("תלמיד/ה", "הודעה"))
+    _write_header(sheet, ("תלמיד/ה", "הודעה", "קישור וואטסאפ"))
     sheet.column_dimensions["B"].width = 60
     by_day = _by_day_sorted(schedule)
     tests_by_student: dict[str, DrivingTest] = {
@@ -407,52 +384,13 @@ def _messages_sheet(
             key=lambda lesson: (lesson.day, lesson.start),
         )
         test = tests_by_student.get(student.id)
-        if not lessons and test is None:
+        message = build_student_message(
+            student, lessons, test, internal_tests_by_student.get(student.id), settings,
+            week_start, places_by_id, travel_minutes, meeting_point,
+        )
+        if message is None:
             continue
-        lines = [f"שלום {student.name},"]
-        if lessons:
-            lines.append("השיעורים שלך השבוע:")
-        for lesson in lessons:
-            lesson_date = (week_start + timedelta(days=lesson.day)).strftime("%d/%m")
-            if lesson.lesson_type == LessonType.INTERNAL_TEST:
-                # SPEC §6.7/§8 (fixed 2026-11-29, instructor report): the exact test time, not
-                # the session's own start/end -- disambiguated by each offered option's own
-                # feasible start window (internal_test_option_for_lesson, solver.py), not just
-                # matching by day, which is ambiguous whenever 2+ options share a day.
-                internal_test = internal_tests_by_student.get(student.id)
-                option = (
-                    internal_test_option_for_lesson(
-                        internal_test, lesson, settings, meeting_point, travel_minutes,
-                    ) if internal_test is not None and travel_minutes is not None else None
-                )
-                test_time = _format_time(option.test_start) if option is not None else ""
-                lines.append(
-                    f"שיעור כפול + טסט פנימי ביום {_DAY_NAMES[lesson.day]} ({lesson_date}) "
-                    f"ב-{test_time}, נקודת מפגש: {INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME}",
-                )
-                continue
-            pickup_display = _place_display(lesson.pickup, places_by_id)
-            drop_display = _place_display(lesson.drop, places_by_id)
-            place_text = f"איסוף מ{pickup_display}"
-            if drop_display != pickup_display:
-                place_text += f", סיום ב{drop_display}"
-            lines.append(
-                f"יום {_DAY_NAMES[lesson.day]} ({lesson_date}), "
-                f"{_format_time(lesson.start)}-{_format_time(lesson.end)}: "
-                f"{_LESSON_TYPE_LABELS[lesson.lesson_type.value]}, "
-                f"{place_text}",
-            )
-        if test is not None:
-            test_date = (week_start + timedelta(days=test.day)).strftime("%d/%m")
-            block_start_text = _format_time(test.block_start(settings))
-            lines.append(
-                f"{_driving_test_label(test.student_ids)} ביום {_DAY_NAMES[test.day]} "
-                f"({test_date}) ב-{_format_time(test.test_start)}, "
-                f"איסוף מ{_PLACE_FALLBACK[Place.MALL]} ב-{block_start_text}",
-            )
-        lines.append("בהצלחה!")
-        message = "\n".join(lines)
-        sheet.append((student.name, message))
+        sheet.append((student.name, message, whatsapp_link(student.phone, message)))
         sheet.cell(row=sheet.max_row, column=2).alignment = Alignment(wrap_text=True)
 
 

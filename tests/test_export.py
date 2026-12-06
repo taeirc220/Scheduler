@@ -381,11 +381,12 @@ def test_messages_sheet_lists_every_lesson_for_a_scheduled_student_only():
     )
     rows = _rows(sheets["הודעות"])
     assert len(rows) == 1  # only the scheduled student gets a message
-    name, message = rows[0]
+    name, message, link = rows[0]
     assert name == "דנה"
     assert "דנה" in message
     assert "08:00-09:00" in message
     assert "שיעור וחצי" in message
+    assert link.startswith("https://wa.me/")
 
 
 def test_messages_sheet_names_the_end_place_when_it_differs_from_pickup():
@@ -396,7 +397,7 @@ def test_messages_sheet_names_the_end_place_when_it_differs_from_pickup():
         pickup=_home("S1"), drop=mall,
     )
     sheets = _basic_export([lesson], [student])
-    _, message = _rows(sheets["הודעות"])[0]
+    _, message, _ = _rows(sheets["הודעות"])[0]
     assert "איסוף מבית" in message
     assert "סיום בקניון איילון" in message
 
@@ -408,7 +409,7 @@ def test_messages_sheet_omits_end_place_when_it_matches_pickup():
         pickup=_home("S1"), drop=_home("S1"),
     )
     sheets = _basic_export([lesson], [student])
-    _, message = _rows(sheets["הודעות"])[0]
+    _, message, _ = _rows(sheets["הודעות"])[0]
     assert "סיום ב" not in message
 
 

@@ -776,3 +776,34 @@ export async function exportWorkbook(): Promise<{ blob: Blob } | { error: string
   }
   return { blob: await response.blob() }
 }
+
+// --- messages (SPEC §8, added 2026-12-06) ----------------------------------------------------
+
+export interface MessageEntry {
+  student_id: string
+  name: string
+  message: string
+  whatsapp_link: string
+  status: 'not_sent' | 'sent' | 'needs_resend'
+}
+
+export interface MessagesSummary {
+  students: MessageEntry[]
+  sent_count: number
+  total: number
+}
+
+export function getMessages(): Promise<ApiResult<MessagesSummary>> {
+  return fetch('/api/messages').then(asJson<ApiResult<MessagesSummary>>)
+}
+
+export function setMessageSent(
+  studentId: string,
+  sent: boolean,
+): Promise<ApiResult<MessagesSummary>> {
+  return fetch(`/api/messages/${studentId}/sent`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ sent }),
+  }).then(asJsonOrError<MessagesSummary>)
+}

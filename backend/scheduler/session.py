@@ -224,6 +224,13 @@ class Session:
     # `Schedule` object (an edit, an accept, a fresh solve) naturally invalidates it.
     break_suggestions_cache: tuple = ()
     break_suggestions_cache_schedule: Schedule | None = None
+    # Messages screen "נשלח" marks (SPEC §8, added 2026-12-06): the exact message text that was
+    # on screen when the instructor marked a student sent, keyed by student_id -- compared
+    # against that student's *current* message on every GET /api/messages, so a lesson change
+    # after marking sent shows up as "עודכן - לשלוח שוב" rather than staying silently "sent".
+    # Session-only, like must_schedule_students -- starts empty every week, never persisted
+    # (phone numbers are session-only input too; nothing here is written to disk).
+    sent_messages: dict[str, str] = field(default_factory=dict)  # student_id -> message text
 
     def reset(self) -> None:
         self.parsed = None
@@ -254,6 +261,7 @@ class Session:
         self.home_resolutions = {}
         self.place_resolutions = {}
         self.geocoding_error = None
+        self.sent_messages = {}
 
 
 session = Session()

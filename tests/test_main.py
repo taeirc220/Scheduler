@@ -2,6 +2,7 @@
 requests, working hours, and solve. No real network calls -- solve tests use a fake provider."""
 
 import time
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -3484,5 +3485,84 @@ def test_starting_a_fresh_solve_clears_outdated(monkeypatch):
     _wait_for_solve()
 
     assert client.get("/api/review").json()["outdated"] is False
+
+
+# --- Messages screen (SPEC §8, added 2026-12-06) ----------------------------------------------
+
+
+def test_messages_without_a_solve_result_reports_no_solve_result():
+    session.reset()
+    assert client.get("/api/messages").json() == {"error": "NO_SOLVE_RESULT"}
+
+
+def test_messages_lists_one_row_per_scheduled_student_with_a_whatsapp_link(monkeypatch):
+    _solve_two_students(monkeypatch)
+
+    body = client.get("/api/messages").json()
+
+    assert body["total"] == 2
+    assert body["sent_count"] == 0
+    student_ids = {item["student_id"] for item in body["students"]}
+    assert student_ids == {"S1", "S2"}
+    for item in body["students"]:
+        assert item["status"] == "not_sent"
+        assert item["whatsapp_link"].startswith("https://wa.me/")
+        assert "מה קורה" in item["message"]
+        assert item["message"].splitlines()[-1] == "נפגש :)"
+
+
+def test_marking_a_message_sent_is_reflected_in_the_counter(monkeypatch):
+    _solve_two_students(monkeypatch)
+
+    response = client.post("/api/messages/S1/sent", json={"sent": True})
+
+    assert response.json()["sent_count"] == 1
+    body = client.get("/api/messages").json()
+    assert body["sent_count"] == 1
+    by_id = {item["student_id"]: item for item in body["students"]}
+    assert by_id["S1"]["status"] == "sent"
+    assert by_id["S2"]["status"] == "not_sent"
+
+
+def test_unmarking_a_sent_message_restores_not_sent(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/messages/S1/sent", json={"sent": True})
+
+    response = client.post("/api/messages/S1/sent", json={"sent": False})
+
+    assert response.json()["sent_count"] == 0
+    by_id = {item["student_id"]: item for item in client.get("/api/messages").json()["students"]}
+    assert by_id["S1"]["status"] == "not_sent"
+
+
+def test_a_lesson_change_after_marking_sent_flips_the_student_to_needs_resend(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/messages/S1/sent", json={"sent": True})
+
+    # Simulate a schedule change after the mark (e.g. a manual edit) directly, rather than via
+    # the full edit/re-solve path -- what matters here is only that the message text changes.
+    changed = tuple(
+        replace(lesson, start=lesson.start + 10, end=lesson.end + 10)
+        if lesson.student_id == "S1" else lesson
+        for lesson in session.solve_result.schedule.lessons
+    )
+    session.solve_result = replace(
+        session.solve_result, schedule=Schedule(lessons=changed),
+    )
+
+    by_id = {item["student_id"]: item for item in client.get("/api/messages").json()["students"]}
+    assert by_id["S1"]["status"] == "needs_resend"
+
+
+def test_marking_sent_for_an_unknown_student_is_404(monkeypatch):
+    _solve_two_students(monkeypatch)
+    response = client.post("/api/messages/UNKNOWN/sent", json={"sent": True})
+    assert response.status_code == 404
+
+
+def test_marking_sent_without_a_solve_result_is_400():
+    session.reset()
+    response = client.post("/api/messages/S1/sent", json={"sent": True})
+    assert response.status_code == 400
 
 

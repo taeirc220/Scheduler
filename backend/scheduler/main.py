@@ -22,6 +22,7 @@ from scheduler.fairness_state import boost_for, save_fairness_state, update_afte
 from scheduler.geo import GeoError
 from scheduler.geo_quality import is_pickable_result, normalize, precision_label
 from scheduler.lesson_type_prefs import save_lesson_type_modes
+from scheduler.messages import build_student_message, whatsapp_link
 from scheduler.models import (
     DAY_HEADERS,
     REMOVED_TO_COMPACT_DAY_REASON,
@@ -1685,6 +1686,97 @@ def export_workbook() -> Response:
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="schedule_{week_start}.xlsx"'},
     )
+
+
+def _messages_list() -> list[dict]:
+    """SPEC §8 (added 2026-12-06): one entry per scheduled (or test-only) student, built from
+    the exact same text as the export's own "הודעות" sheet (scheduler.messages
+    .build_student_message), so the Messages screen and the exported file never differ."""
+    result = session.solve_result
+    settings = Settings(working_hours=_effective_working_hours())
+    places_by_id = {entry.place_id: entry for entry in session.places.values()}
+    travel_minutes = (
+        session.week_routing.travel_minutes if session.week_routing
+        else (lambda origin, destination: None)
+    )
+    meeting_point_resolution = session.place_resolutions.get(
+        normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME),
+    )
+    meeting_point = meeting_point_resolution.location() if meeting_point_resolution else None
+    week_start = session.week_start or next_sunday()
+    tests_by_student = {
+        sid: test for test in session.driving_tests for sid in test.student_ids
+    }
+    internal_tests_by_student = {test.student_id: test for test in session.internal_tests}
+    items = []
+    for student in _effective_parsed().students:
+        lessons = sorted(
+            (
+                lesson for lesson in result.schedule.lessons
+                if lesson.student_id == student.id
+            ),
+            key=lambda lesson: (lesson.day, lesson.start),
+        )
+        message = build_student_message(
+            student, lessons, tests_by_student.get(student.id),
+            internal_tests_by_student.get(student.id), settings, week_start, places_by_id,
+            travel_minutes, meeting_point,
+        )
+        if message is None:
+            continue
+        sent_text = session.sent_messages.get(student.id)
+        status = (
+            "not_sent" if sent_text is None
+            else "sent" if sent_text == message
+            else "needs_resend"
+        )
+        items.append({
+            "student_id": student.id,
+            "name": student.name,
+            "message": message,
+            "whatsapp_link": whatsapp_link(student.phone, message),
+            "status": status,
+        })
+    return items
+
+
+@app.get("/api/messages")
+def get_messages() -> dict:
+    """SPEC §8: the "הודעות" step after Review -- one row per scheduled (or test-only)
+    student. "נשלח" marks are session-only (never exported, never persisted): the instructor
+    still sends every message himself on WhatsApp (SPEC §8's Q14 decision), this only tracks
+    what he's already done. A lesson change after a student was marked sent flips them back to
+    "needs_resend" rather than staying silently marked."""
+    if session.solve_result is None:
+        return {"error": "NO_SOLVE_RESULT"}
+    items = _messages_list()
+    sent_count = sum(1 for item in items if item["status"] == "sent")
+    return {"students": items, "sent_count": sent_count, "total": len(items)}
+
+
+class SetMessageSent(BaseModel):
+    sent: bool
+
+
+@app.post("/api/messages/{student_id}/sent")
+def set_message_sent(student_id: str, body: SetMessageSent) -> dict:
+    """Marks (or unmarks) one student's message as sent. Marking sent snapshots the *current*
+    message text, so a later lesson change for that student is detected on the next GET
+    /api/messages (SPEC §8) rather than leaving a stale "sent" mark."""
+    if session.solve_result is None:
+        raise HTTPException(status_code=400, detail="NO_SOLVE_RESULT")
+    if body.sent:
+        _find_student(student_id)  # raises 404 if unknown
+        items = _messages_list()
+        item = next((i for i in items if i["student_id"] == student_id), None)
+        if item is None:
+            raise HTTPException(status_code=404, detail="STUDENT_HAS_NO_MESSAGE")
+        session.sent_messages[student_id] = item["message"]
+    else:
+        session.sent_messages.pop(student_id, None)
+    items = _messages_list()
+    sent_count = sum(1 for item in items if item["status"] == "sent")
+    return {"students": items, "sent_count": sent_count, "total": len(items)}
 
 
 def _place_dict(entry: PlaceEntry) -> dict:

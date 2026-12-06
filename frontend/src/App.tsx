@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { getRequests, isError, type RequestsList, type StudentRequest, type ValidationSummary } from './api'
 import DrivingTestsScreen from './screens/DrivingTestsScreen'
+import MessagesScreen from './screens/MessagesScreen'
 import RequestsScreen from './screens/RequestsScreen'
 import ReviewScreen from './screens/ReviewScreen'
 import SolveScreen from './screens/SolveScreen'
@@ -10,15 +11,18 @@ import WorkingHoursScreen from './screens/WorkingHoursScreen'
 import StepIndicator from './StepIndicator'
 import type { StepIndex } from './steps'
 
-type Step = 'validation' | 'requests' | 'driving-tests' | 'working-hours' | 'solve' | 'review'
+type Step =
+  | 'validation' | 'requests' | 'driving-tests' | 'working-hours' | 'solve' | 'review' | 'messages'
 
 const STEP_INDEX: Record<Step, StepIndex> = {
   validation: 1, requests: 2, 'driving-tests': 3, 'working-hours': 4, solve: 5, review: 6,
+  messages: 7,
 }
 // Reverse of STEP_INDEX, for the step indicator's "go back" clicks -- index 0 (upload) has no
 // entry: starting over means a fresh upload, not a step this bar can jump back to.
 const STEP_FOR_INDEX: Record<number, Step> = {
   1: 'validation', 2: 'requests', 3: 'driving-tests', 4: 'working-hours', 5: 'solve', 6: 'review',
+  7: 'messages',
 }
 
 function App() {
@@ -116,7 +120,14 @@ function App() {
         <SolveScreen onDone={() => setStep('review')} />
       )}
       {summary !== null && step === 'review' && (
-        <ReviewScreen studentNames={studentNames} students={requests?.students ?? []} />
+        <ReviewScreen
+          studentNames={studentNames}
+          students={requests?.students ?? []}
+          onContinue={() => setStep('messages')}
+        />
+      )}
+      {summary !== null && step === 'messages' && (
+        <MessagesScreen onBack={() => setStep('review')} />
       )}
       </div>
     </main>

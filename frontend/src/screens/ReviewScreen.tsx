@@ -37,6 +37,7 @@ import TimeRange from '../TimeRange'
 interface ReviewScreenProps {
   studentNames: Record<string, string>
   students: StudentRequest[]
+  onContinue: () => void
 }
 
 /** Whether `student` could plausibly take over a slot at `day`/`start`-`end` picked up at
@@ -464,7 +465,7 @@ function AddLessonForm({
   )
 }
 
-function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
+function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps) {
   const studentsById: Record<string, StudentRequest> = Object.fromEntries(
     students.map((s) => [s.id, s]),
   )
@@ -622,9 +623,14 @@ function ReviewScreen({ studentNames, students }: ReviewScreenProps) {
             {review.scheduled_count} תלמידים משובצים · {review.lessons.length} שיעורים השבוע
           </p>
         </div>
-        <button type="button" className="btn btn-primary" disabled={anyActionRunning} onClick={() => void handleExport()}>
-          {exporting ? 'מייצא…' : 'ייצוא ללוח זמנים'}
-        </button>
+        <div style={{ display: 'flex', gap: 10 }}>
+          <button type="button" className="btn btn-primary" disabled={anyActionRunning} onClick={() => void handleExport()}>
+            {exporting ? 'מייצא…' : 'ייצוא ללוח זמנים'}
+          </button>
+          <button type="button" className="btn btn-secondary" onClick={onContinue}>
+            המשך להודעות
+          </button>
+        </div>
       </div>
 
       {resolving && (
