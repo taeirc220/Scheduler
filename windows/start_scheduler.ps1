@@ -4,12 +4,14 @@
 #
 # What it does, in order: (1) if the server is already running, just open the browser and
 # exit -- never start a second copy; (2) fetch git tags and switch to the latest release tag
-# (never main) if the checkout isn't already on it; (3) reinstall/rebuild only when
-# pyproject.toml or frontend/package-lock.json changed since the last run; (4) start uvicorn
-# hidden, wait for /api/health, then open the browser. Any failure shows a Hebrew message box
-# (CLAUDE.md: UI-facing text is Hebrew) and writes details to this install's own data dir
-# (C:\SchedulerData by default, or whatever setup_scheduler.ps1 -DataDir set, read back from
-# the .scheduler_data_dir marker below) under logs\.
+# (never main) if the checkout isn't already on it -- if no v* tag exists at all, shows a
+# Hebrew warning (not a silent no-op) and continues on the current checkout, since that's only
+# expected on a pre-release/rehearsal install, never a real one once v1.0 is tagged; (3)
+# reinstall/rebuild only when pyproject.toml or frontend/package-lock.json changed since the
+# last run; (4) start uvicorn hidden, wait for /api/health, then open the browser. Any failure
+# shows a Hebrew message box (CLAUDE.md: UI-facing text is Hebrew) and writes details to this
+# install's own data dir (C:\SchedulerData by default, or whatever setup_scheduler.ps1
+# -DataDir set, read back from the .scheduler_data_dir marker below) under logs\.
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -43,6 +45,18 @@ function Show-Error {
         'שגיאה בהפעלת מערכת השיעורים',
         [System.Windows.Forms.MessageBoxButtons]::OK,
         [System.Windows.Forms.MessageBoxIcon]::Error
+    ) | Out-Null
+}
+
+function Show-Warning {
+    param([string]$HebrewMessage)
+    Write-Log "WARNING: $HebrewMessage"
+    Add-Type -AssemblyName System.Windows.Forms
+    [System.Windows.Forms.MessageBox]::Show(
+        $HebrewMessage,
+        'מערכת שיעורי נהיגה',
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Warning
     ) | Out-Null
 }
 
@@ -103,6 +117,7 @@ try {
                 }
             } else {
                 Write-Log 'no release tags found (v*); staying on current checkout'
+                Show-Warning "לא נמצאה אף תגית גרסה רשמית (v*) בריפוזיטורי.`nהמערכת תמשיך לפעול עם הגרסה הנוכחית (לא גרסה רשמית) -- מתאים לבדיקות, לא למחשב התפעולי."
             }
         }
     }
