@@ -1,14 +1,23 @@
-# First-time setup -- run ONCE, by the developer, on the instructor's PC. Not something the
+﻿# First-time setup -- run ONCE, by the developer, on the instructor's PC. Not something the
 # instructor runs himself (see INSTALL.md). Needs internet access and the read-only deploy key
 # already added to the Windows machine (see docs/deploy-key.md) before this will clone.
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File setup_scheduler.ps1 `
 #       [-InstallPath 'C:\Scheduler'] [-RepoUrl 'git@github-scheduler-deploy:taeirc220/Scheduler.git'] `
+#       [-DataDir 'C:\SchedulerData'] [-Port 8000] [-ShortcutName 'מערכת שיעורי נהיגה'] `
 #       [-ImportDataFrom 'D:\some\folder']   # optional: folder with places.json / lesson_type_modes.json
+#
+# -DataDir and -Port exist mainly for a dress-rehearsal install on a non-instructor PC (e.g.
+# -InstallPath C:\SchedulerTest -DataDir C:\SchedulerTestData -Port 8010) that must not collide
+# with a real install's C:\SchedulerData or its port 8000. The real instructor install should
+# just use the defaults for both.
 param(
     [string]$InstallPath = 'C:\Scheduler',
     [string]$RepoUrl = 'git@github-scheduler-deploy:taeirc220/Scheduler.git',
+    [string]$DataDir = 'C:\SchedulerData',
+    [int]$Port = 8000,
+    [string]$ShortcutName = 'מערכת שיעורי נהיגה',
     [string]$ImportDataFrom = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -78,13 +87,20 @@ if ($latestTag) {
     Write-Host '  אין עדיין תגית גרסה (v*) -- נשאר על main.' -ForegroundColor Yellow
 }
 
-# --- 3. C:\SchedulerData\ : logs + the non-personal, persisted stores ------
-Step 'יצירת תיקיית הנתונים C:\SchedulerData'
-$dataDir = 'C:\SchedulerData'
+# --- 3. Data dir: logs + the non-personal, persisted stores ----------------
+Step "יצירת תיקיית הנתונים $DataDir"
+$dataDir = $DataDir
 New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $dataDir 'logs') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $dataDir 'backups') | Out-Null
 Write-Host "  [OK] $dataDir"
+
+# Marker files inside the install itself (gitignored, untouched by `git checkout` when the
+# launcher switches tags) so start_scheduler.ps1 knows this install's own data dir and port
+# without needing them passed in every time -- it's invoked with no arguments from the desktop
+# shortcut.
+Set-Content -Path (Join-Path $InstallPath '.scheduler_data_dir') -Value $dataDir -NoNewline
+Set-Content -Path (Join-Path $InstallPath '.scheduler_port') -Value $Port -NoNewline
 
 # --- 4. .env : Google API key + data-file locations outside the repo ------
 # Keeping these three files under C:\SchedulerData (not the repo's own data\ folder) means a
@@ -143,14 +159,14 @@ if ($ImportDataFrom) {
 
 # --- 7. Desktop shortcut with icon -----------------------------------------
 Step 'יצירת קיצור דרך בשולחן העבודה'
-$shortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'מערכת שיעורי נהיגה.lnk'
+$shortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) "$ShortcutName.lnk"
 $wshShell = New-Object -ComObject WScript.Shell
 $shortcut = $wshShell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = 'wscript.exe'
 $shortcut.Arguments = "`"$InstallPath\windows\start_scheduler.vbs`""
 $shortcut.WorkingDirectory = $InstallPath
 $shortcut.IconLocation = "$InstallPath\windows\scheduler.ico"
-$shortcut.Description = 'מערכת שיעורי נהיגה'
+$shortcut.Description = $ShortcutName
 $shortcut.Save()
 Write-Host "  [OK] $shortcutPath"
 

@@ -20,6 +20,10 @@ __pycache__/
 backend_stdout.log
 backend_stderr.log
 
+# Per-install markers written by windows/setup_scheduler.ps1 (not part of the source tree)
+.scheduler_data_dir
+.scheduler_port
+
 # Frontend
 node_modules/
 frontend/dist/

@@ -1,4 +1,4 @@
-# Instructor's day-to-day launcher (see INSTALL.md). Run via the desktop shortcut, which
+﻿# Instructor's day-to-day launcher (see INSTALL.md). Run via the desktop shortcut, which
 # points at start_scheduler.vbs so no terminal window ever appears -- this script still works
 # if double-clicked directly, but PowerShell's own window will flash briefly in that case.
 #
@@ -7,13 +7,24 @@
 # (never main) if the checkout isn't already on it; (3) reinstall/rebuild only when
 # pyproject.toml or frontend/package-lock.json changed since the last run; (4) start uvicorn
 # hidden, wait for /api/health, then open the browser. Any failure shows a Hebrew message box
-# (CLAUDE.md: UI-facing text is Hebrew) and writes details to C:\SchedulerData\logs\.
+# (CLAUDE.md: UI-facing text is Hebrew) and writes details to this install's own data dir
+# (C:\SchedulerData by default, or whatever setup_scheduler.ps1 -DataDir set, read back from
+# the .scheduler_data_dir marker below) under logs\.
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
-$dataDir = 'C:\SchedulerData'
+# Read back what setup_scheduler.ps1 recorded for this install (its own data dir and port --
+# both default to C:\SchedulerData / 8000, but a dress-rehearsal install can use different
+# ones so it never collides with a real install on the same machine). Falls back to the
+# defaults if the marker files are missing, e.g. an install made before this existed.
+$dataDirMarker = Join-Path $repoRoot '.scheduler_data_dir'
+$portMarker = Join-Path $repoRoot '.scheduler_port'
+$dataDir = if (Test-Path $dataDirMarker) { (Get-Content $dataDirMarker -Raw).Trim() } else { 'C:\SchedulerData' }
+$port = if (Test-Path $portMarker) { (Get-Content $portMarker -Raw).Trim() } else { '8000' }
+$baseUrl = "http://127.0.0.1:$port"
+
 $logDir = Join-Path $dataDir 'logs'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $logFile = Join-Path $logDir ('launcher_{0}.log' -f (Get-Date -Format 'yyyy-MM-dd'))
@@ -37,7 +48,7 @@ function Show-Error {
 
 function Test-ServerHealthy {
     try {
-        $resp = Invoke-WebRequest -Uri 'http://127.0.0.1:8000/api/health' -TimeoutSec 2 -UseBasicParsing
+        $resp = Invoke-WebRequest -Uri "$baseUrl/api/health" -TimeoutSec 2 -UseBasicParsing
         return $resp.StatusCode -eq 200
     } catch {
         return $false
@@ -49,7 +60,7 @@ try {
 
     if (Test-ServerHealthy) {
         Write-Log 'already running; opening browser only'
-        Start-Process 'http://127.0.0.1:8000/'
+        Start-Process "$baseUrl/"
         exit 0
     }
 
@@ -138,7 +149,7 @@ try {
     Write-Log 'starting backend'
     $backend = Start-Process -FilePath $venvPython -ArgumentList @(
         '-m', 'uvicorn', 'scheduler.main:app', '--app-dir', 'backend',
-        '--host', '127.0.0.1', '--port', '8000'
+        '--host', '127.0.0.1', '--port', $port
     ) -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $logDir 'backend_stdout.log') `
         -RedirectStandardError (Join-Path $logDir 'backend_stderr.log')
@@ -151,12 +162,12 @@ try {
     }
 
     if (-not $ready) {
-        Show-Error "השרת לא עלה כצפוי. יכול להיות שהפורט 8000 תפוס, או שיש תקלה בהגדרות (למשל קובץ .env עם מפתח Google חסר או שגוי).`nפרטים נוספים בקובצי backend_stdout.log ו-backend_stderr.log בתיקיית היומן."
+        Show-Error "השרת לא עלה כצפוי. יכול להיות שהפורט $port תפוס, או שיש תקלה בהגדרות (למשל קובץ .env עם מפתח Google חסר או שגוי).`nפרטים נוספים בקובצי backend_stdout.log ו-backend_stderr.log בתיקיית היומן."
         exit 1
     }
 
     Write-Log 'backend ready; opening browser'
-    Start-Process 'http://127.0.0.1:8000/'
+    Start-Process "$baseUrl/"
     Write-Log '--- start_scheduler.ps1 finished ---'
 }
 catch {
