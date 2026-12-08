@@ -94,10 +94,30 @@ async function asJsonOrError<T>(response: Response): Promise<ApiResult<T>> {
 
 const jsonHeaders = { 'Content-Type': 'application/json' }
 
-export function uploadFile(file: File): Promise<ValidationSummary> {
+// SPEC §2 step 1 (fixed 2026-12-08, instructor report): a network failure (the backend
+// unreachable) used to throw the same plain `fetch` TypeError as any other failure, and the
+// screen showed one generic "invalid file" message for every cause -- including a dead server,
+// which has nothing to do with the file itself. `fetch` failing outright is marked
+// NETWORK_ERROR; an HTTP error status carries the server's own detail text when there is one.
+export async function uploadFile(file: File): Promise<ValidationSummary> {
   const body = new FormData()
   body.append('file', file)
-  return fetch('/api/upload', { method: 'POST', body }).then(asJson<ValidationSummary>)
+  let response: Response
+  try {
+    response = await fetch('/api/upload', { method: 'POST', body })
+  } catch {
+    throw new Error('NETWORK_ERROR')
+  }
+  if (!response.ok && response.status !== 422) {
+    let detail = `${response.status} ${response.statusText}`
+    try {
+      detail = detailFromBody(await response.json()) ?? detail
+    } catch {
+      // keep the status text
+    }
+    throw new Error(detail)
+  }
+  return response.json() as Promise<ValidationSummary>
 }
 
 export function getValidation(): Promise<ApiResult<ValidationSummary>> {

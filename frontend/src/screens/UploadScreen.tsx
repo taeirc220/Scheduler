@@ -18,9 +18,15 @@ function UploadScreen({ onUploaded }: UploadScreenProps) {
     try {
       const summary = await uploadFile(file)
       onUploaded(summary)
-    } catch {
+    } catch (err) {
       setStatus('error')
-      setErrorMessage('העלאת הקובץ נכשלה. ודא שזהו קובץ Excel תקין ונסה שוב.')
+      // SPEC §2 step 1 (fixed 2026-12-08, instructor report): the real reason, not one generic
+      // message for every cause -- a dead server looks nothing like a corrupt file.
+      setErrorMessage(
+        err instanceof Error && err.message === 'NETWORK_ERROR'
+          ? 'לא ניתן להתחבר לשרת. ודא שהשרת פועל ונסה שוב.'
+          : `העלאת הקובץ נכשלה: ${err instanceof Error ? err.message : 'שגיאה לא ידועה'}`,
+      )
     }
   }
 
