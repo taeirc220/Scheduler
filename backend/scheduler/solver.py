@@ -1508,19 +1508,34 @@ def _reserve_caps(
     return tuple(caps)
 
 
-_MIN_REMAINING_TIERS_BUDGET_SHARE = 0.4  # fixed bug, 2026-11-30: the tiers after fairness
-    # (tier_A, sessions, alone-driving/chain-overage/idle or cost-aware's combined objective,
-    # tie-break) used to be floored only by the flat `_MIN_TIER_BUDGET` (1 second, shared across
-    # ALL of them) whenever both fairness variants spent their full
-    # `_FAIRNESS_VARIANT_BUDGET_SHARE`. Measured on the real week: once rule A's and H9's extra
-    # per-arc booleans made the fairness search slower, both variants started hitting that cap
-    # on every run (72s combined against a 60s total budget), and 1 second was not enough for
-    # even the first remaining tier to reach FEASIBLE -- `tiers_completed` stuck at 1 of 5 no
-    # matter the input. This floor is a share of the *whole* stage-1 budget rather than a fixed
-    # second count, so it scales with `solver_time_limit_seconds` instead of shrinking
-    # proportionally as the instructor raises that setting, and it is independent of how much
-    # the fairness variants actually spent -- those can still run up to their own 1.2x combined
-    # ceiling, but the remaining tiers are never left with less than this share to work with.
+_MIN_REMAINING_TIERS_BUDGET_SHARE = 0.55  # fixed bug, 2026-11-30, raised again 2026-12-08
+    # (instructor report): the tiers after fairness (tier_A, sessions, alone-driving/
+    # chain-overage/idle/mall-end/early-mall or cost-aware's combined objective, tie-break) used
+    # to be floored only by the flat `_MIN_TIER_BUDGET` (1 second, shared across ALL of them)
+    # whenever both fairness variants spent their full `_FAIRNESS_VARIANT_BUDGET_SHARE`. Measured
+    # on the real week: once rule A's and H9's extra per-arc booleans made the fairness search
+    # slower, both variants started hitting that cap on every run (72s combined against a 60s
+    # total budget), and 1 second was not enough for even the first remaining tier to reach
+    # FEASIBLE -- `tiers_completed` stuck at 1 of 5 no matter the input. This floor is a share of
+    # the *whole* stage-1 budget rather than a fixed second count, so it scales with
+    # `solver_time_limit_seconds` instead of shrinking proportionally as the instructor raises
+    # that setting, and it is independent of how much the fairness variants actually spent --
+    # those can still run up to their own 0.9x combined ceiling, but the remaining tiers are
+    # never left with less than this share to work with.
+    #
+    # Raised from 0.4 to 0.55 (2026-12-08, instructor report): adding `tier_early_mall` (item 4,
+    # 2026-12-06) brought the legacy-mode remaining-tier count from 6 to 7, and nobody re-checked
+    # `_reserve_caps`' own arithmetic against the new count -- with 7 tiers, `_reserve_caps`
+    # reserves `(n-1) * _MIN_PER_TIER_RESERVE_SECONDS` (minus the tie-break tier's own smaller
+    # fixed cap) for whatever comes after the first tier, i.e. 5*4.0 + 3.0 = 23.0s, against a
+    # pool of only 0.4*60 = 24.0s -- leaving tier_A exactly `_MIN_TIER_BUDGET` (1 second), not
+    # enough to even reach FEASIBLE on the real week's model (13,703 variables), and since
+    # `_run_tiers` cannot pin an unproven tier, the whole remaining-tier cascade stayed stuck at
+    # 0 completed no matter how much real time was available -- measured directly: a real-week
+    # solve finished in 177.8s (well under the ~5-minute target) with only 1 of 8 tiers
+    # completed, the fairness tier alone. 0.55 (pool 33.0s against the same 23.0s tail reserve)
+    # gives tier_A a real 10s floor instead; re-measure once a few more real weeks have run
+    # through this.
 
 _WALL_CLOCK_SAFETY_MULTIPLIER = 4.0  # layer 2 of SPEC §11's time budget: a secondary,
                                       # wall-clock cap set alongside the deterministic one, at
@@ -1540,6 +1555,21 @@ _WALL_CLOCK_SAFETY_MULTIPLIER = 4.0  # layer 2 of SPEC §11's time budget: a sec
                                       # real cut from 10x, but leaves enough margin over the
                                       # common case to keep ordinary tiers bounded by
                                       # deterministic time, not wall clock.
+
+_FAIRNESS_TIER_WALL_CLOCK_MULTIPLIER = 2.5  # added 2026-12-08 (instructor report): the
+    # fairness tier's own "best of two" comparison (`run_fairness_tier`'s unhinted and
+    # hinted variants) gets a tighter wall-clock cap than the generic
+    # `_WALL_CLOCK_SAFETY_MULTIPLIER`, computed off `fairness_budget` the same way -- on the
+    # real week, the unhinted variant hit the *generic* 4.0x cap (27s deterministic budget ->
+    # 108.03s wall, exactly 4x, status FEASIBLE not OPTIMAL) and the hinted variant took another
+    # 62.87s wall even though it reached OPTIMAL on its own -- together 171s of a 177.8s total
+    # solve, leaving only 4.1s for every tier after fairness. Capping this one tier's own wall
+    # time regardless of roster size stops it from ever eating the whole budget by itself. 2.5x
+    # (67.5s at the measured 27s budget) comfortably covers the hinted variant's own natural
+    # 62.87s-to-OPTIMAL completion time -- unaffected -- while cutting the unhinted variant's
+    # worst case by about a third; accepted cost: the unhinted variant may settle for FEASIBLE
+    # instead of OPTIMAL slightly more often, same trade-off already accepted for every other
+    # tier's own wall-clock safety net.
 
 _MUST_SCHEDULE_PROBE_SECONDS = 3.0  # a quick feasibility-only check (SPEC §6.2, 2026-12-06):
                                      # before relying on `must_schedule_hard_ids`'s hard
@@ -1903,7 +1933,10 @@ def _solve_stage1(
         )
         result = _run_tiers(
             model, fairness_tiers, fairness_budget,
-            wall_clock_cap=single_variant_wall_clock_cap if fast_single_variant else None,
+            wall_clock_cap=(
+                single_variant_wall_clock_cap if fast_single_variant
+                else fairness_budget * _FAIRNESS_TIER_WALL_CLOCK_MULTIPLIER
+            ),
         )
 
         winning: list[tuple[int, Candidate, int]] = []
@@ -1993,6 +2026,15 @@ def _solve_stage1(
         # from), or the fairness tier itself found nothing at all -- either way, there is no
         # winner's model worth spending the rest of the budget on.
         final_result = chosen.result
+        if chosen.result.tiers_completed == 0:
+            # Bug found 2026-12-08 (surfaced by tightening the fairness tier's own wall-clock
+            # cap, SPEC §11): when the fairness tier's CP-SAT call never reaches even FEASIBLE,
+            # `_run_tiers`' loop breaks before ever updating `worst_gap` off its initial 0.0 --
+            # so solve()'s final status ("FEASIBLE", since greedy's own schedule stands in)
+            # paired with a reported gap of exactly 0.0 claimed a proven result that was never
+            # proven at all. There's no real CP-SAT bound to report here, so the gap is reported
+            # as fully open (1.0) instead of a misleadingly precise 0.0.
+            final_result = dataclass_replace(final_result, worst_gap=1.0)
         winning, chain_resolved, nodes = chosen.winning, chosen.chain_resolved, chosen.nodes
     else:
         greedy_variants_time = (

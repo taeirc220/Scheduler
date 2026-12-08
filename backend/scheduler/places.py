@@ -15,6 +15,7 @@ import shutil
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 from scheduler.geo_quality import normalize
 
@@ -77,7 +78,15 @@ def _backup_before_overwrite(file: Path, backup_dir: str | Path | None) -> None:
     backup_dir = Path(backup_dir)
     backup_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    shutil.copy2(file, backup_dir / f"{file.stem}_{timestamp}{file.suffix}")
+    # A short random suffix (fixed bug, 2026-12-08): `datetime.now()`'s microsecond field can
+    # repeat across back-to-back calls -- Windows' own clock resolution is coarser than a
+    # microsecond in practice -- so several saves in quick succession (seen in
+    # test_save_places_prunes_old_backups_beyond_the_keep_limit, and plausible for a real burst
+    # of place edits) could collide on the same filename and silently overwrite each other,
+    # pruning backups that were never actually kept. The suffix only breaks ties; the timestamp
+    # prefix still sorts chronologically.
+    backup_name = f"{file.stem}_{timestamp}_{uuid4().hex[:8]}{file.suffix}"
+    shutil.copy2(file, backup_dir / backup_name)
     backups = sorted(backup_dir.glob(f"{file.stem}_*{file.suffix}"), key=lambda p: p.name)
     for stale in backups[:-PLACES_BACKUP_KEEP]:
         stale.unlink(missing_ok=True)
