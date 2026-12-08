@@ -26,15 +26,28 @@ scripts/             one-off tools: geocode_spike.py (ORS) and google_spike.py (
                      templates/manual_schedule_template.xlsx), compare_manual_schedule.py
                      (validates a filled manual schedule against validate(), compares it to
                      the system's own solve, and can rerun the solver with it as a search
-                     hint); need ORS_API_KEY / GOOGLE_MAPS_API_KEY in .env
+                     hint); generate_app_icon.py (regenerates windows/scheduler.ico); need
+                     ORS_API_KEY / GOOGLE_MAPS_API_KEY in .env
 templates/           fillable Excel templates with no real data, e.g.
                      manual_schedule_template.xlsx (see compare_manual_schedule.py)
-docs/                reports, e.g. the geocoding spike report
-frontend/            React + TypeScript (Vite), Hebrew RTL UI
+docs/                reports (e.g. the geocoding spike report), deploy-key.md (read-only
+                     SSH deploy key for the instructor's PC), user-guide.md (one-page Hebrew
+                     guide for the instructor himself)
+windows/             the instructor's installable PC build: start_scheduler.ps1 (launcher:
+                     already-running check, release-tag switch, reinstall/rebuild only on
+                     change, start the server hidden, open the browser), start_scheduler.vbs
+                     (what the desktop shortcut points at, so no console window ever shows),
+                     start_scheduler.bat (visible-console fallback entry point),
+                     setup_scheduler.ps1 (first-time install, run once by the developer -- not
+                     the instructor), scheduler.ico (desktop shortcut icon)
+frontend/            React + TypeScript (Vite), Hebrew RTL UI; `npm run build` output
+                     (frontend/dist) is served directly by the backend in production (see
+                     main.py's StaticFiles mount) -- there is no separate frontend server then
 tests/               pytest; fixtures in tests/fixtures/
 .github/workflows/   CI: ruff + pytest, frontend lint + build
 pyproject.toml       Python deps and ruff/pytest config (repo root)
 SPEC.md              requirements and milestones
+INSTALL.md           Hebrew install/update/release-tagging steps, for the developer
 ```
 
 Commands (Windows: `.\tasks.ps1 <task>`, same targets as the Makefile; use `make <task>` on Linux/macOS/CI):

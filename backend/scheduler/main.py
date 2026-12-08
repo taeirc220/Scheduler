@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Response, UploadFile
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
 from scheduler import export
@@ -2402,3 +2403,15 @@ def swap_lesson_students(index: int, body: SwapStudents) -> dict:
     lessons[index], lessons[body.other_index] = new_a, new_b
     _reject_if_invalid(_apply_edit(tuple(lessons)))
     return review()
+
+
+# Production mode (windows/start_scheduler.ps1): the built frontend is served by this same
+# process, so the instructor only ever starts one thing. Mounted last and at "/" so it never
+# shadows an /api/* route above. `html=True` serves frontend/dist/index.html both for "/" and
+# for any unknown sub-path (this is a single-page app with no client-side router -- see
+# INSTALL.md -- so there is no deep-link path that needs its own fallback). Silently absent in
+# dev (`.\tasks.ps1 dev` uses Vite on :5173 instead and never builds frontend/dist), so this
+# must not raise if the directory doesn't exist.
+_FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if _FRONTEND_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=_FRONTEND_DIST, html=True), name="frontend")
