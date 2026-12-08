@@ -1051,8 +1051,10 @@ def test_cp_sat_is_at_least_as_good_as_greedy_on_the_fixture():
 
 def test_forced_cutoff_returns_last_good_solution_not_a_crash(monkeypatch):
     """A later tier timing out (UNKNOWN) shouldn't lose the schedule the fairness tier already
-    found. Forces it deterministically via monkeypatch instead of needing a genuinely hard
-    model -- the real hard-week scenario this mirrors takes minutes to reproduce organically."""
+    found -- and (2026-12-08, instructor decision: never break the chain on one hard tier)
+    shouldn't stop every tier ranked below it from getting a real try either. Forces it
+    deterministically via monkeypatch instead of needing a genuinely hard model -- the real
+    hard-week scenario this mirrors takes minutes to reproduce organically."""
     student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
     student2 = _student("S2", [Window(0, 480, 540, (HOME,))])  # contested: same single slot
     locations = _locations({
@@ -1065,17 +1067,20 @@ def test_forced_cutoff_returns_last_good_solution_not_a_crash(monkeypatch):
     def fake_solve(self, model):
         calls["n"] += 1
         # Call 1: unhinted fairness tier. Call 2: hinted fairness tier. Call 3: the winner's
-        # alone-driving tier (SPEC §6.2's restructure runs tiers 2-4 once, on the winner only).
-        if calls["n"] == 3:  # force the winner's alone-driving tier to fail
+        # first remaining tier (tier_A).
+        if calls["n"] == 3:  # force tier_A to fail
             return cp_model.UNKNOWN
         return real_solve(self, model)
 
     monkeypatch.setattr(cp_model.CpSolver, "Solve", fake_solve)
     result = solve(_parsed(student1, student2), _settings(), _fixed_travel(0), locations)
 
-    assert result.tiers_completed == 1  # only the fairness tier ran; the rest never got a say
-    assert len(result.schedule.lessons) == 1  # that tier's own winner, unchanged (stage 2 may
-    assert len(result.unscheduled) == 1  # still re-time/upgrade it, never drop or add one)
+    # tier_A (1 of the 7 remaining legacy-mode tiers) is skipped, not fatal: fairness (1) plus
+    # every other remaining tier (6) still completes -- 7 of 8 total.
+    assert result.tiers_completed == 7
+    assert result.tiers_total == 8
+    assert len(result.schedule.lessons) == 1  # the contested slot's winner is unchanged
+    assert len(result.unscheduled) == 1
 
 
 def test_only_tier1_failure_falls_back_to_greedy(monkeypatch):
@@ -1207,8 +1212,8 @@ def test_forced_cutoff_is_deterministic(monkeypatch):
         def fake_solve(self, model):
             calls["n"] += 1
             # Call 1: unhinted fairness tier. Call 2: hinted fairness tier. Call 3: the
-            # winner's alone-driving tier. Call 4: the winner's chain-overage tier.
-            if calls["n"] == 4:  # force the winner's chain-overage tier to fail
+            # winner's tier_A. Call 4: the winner's tier_sessions.
+            if calls["n"] == 4:  # force tier_sessions to fail
                 return cp_model.UNKNOWN
             return real_solve(self, model)
         return fake_solve
@@ -1219,7 +1224,10 @@ def test_forced_cutoff_is_deterministic(monkeypatch):
     second = solve(_parsed(student1, student2), _settings(), _fixed_travel(5), locations)
 
     assert first.schedule == second.schedule
-    assert first.tiers_completed == second.tiers_completed == 2
+    # The exact count isn't the point (tier_sessions is skipped, not fatal, see
+    # test_forced_cutoff_returns_last_good_solution_not_a_crash) -- determinism is: both runs
+    # must count, and skip, exactly the same tiers.
+    assert first.tiers_completed == second.tiers_completed
 
 
 def test_hit_wall_clock_cap_true_when_wall_clock_was_the_binding_limit():

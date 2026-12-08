@@ -33,7 +33,7 @@ def test_settings_defaults_match_spec_5_1():
     assert s.transfer_max_minutes == 10
     assert s.pickup_buffer_minutes == 0
     assert s.travel_time_scale == 1.0
-    assert s.solver_time_limit_seconds == 60
+    assert s.solver_time_limit_seconds == 90
     assert s.test_lesson_minutes == 40
     assert s.test_wait_minutes == 10
     assert s.test_after_minutes == 45

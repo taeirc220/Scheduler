@@ -222,7 +222,12 @@ class Settings:
     # -- never a rule, just a visual flag for the instructor to notice a long alone-drive.
     long_solo_drive_minutes: int = 14
     travel_time_scale: float = 1.0
-    solver_time_limit_seconds: int = 60
+    # Raised from 60 to 90 (option D, instructor decision 2026-12-08): a real week (28 students)
+    # measured at 147.5s total wall-clock against a 60s budget here, well under the ~5-minute
+    # target -- moderately raising this gives the remaining-tiers pool (and tier2/tier3's own
+    # shares of it, see solver.py's `_TIER2_MAX_BUDGET_SHARE`) more real room without risking
+    # that target, since actual usage scales with the budget, not the worst-case wall-clock caps.
+    solver_time_limit_seconds: int = 90
     # Driving tests (SPEC §6.x, added 2026-11-11; timing redefined 2026-11-14): per-student
     # lesson time before the test, the wait between the last pre-test lesson and the test
     # itself, and the time from the test's start until the drop-off at the mall (covering the
@@ -466,10 +471,13 @@ class Unscheduled:
 class SolveResult:
     """The solver's output (SPEC §7): the schedule, its optimisation status and gap, and every
     unscheduled student (zero lessons) with a reason. `status` is "OPTIMAL" or "FEASIBLE".
-    `tiers_completed` is how many of stage 1's objective tiers were actually solved and locked
-    in, out of `tiers_total`; any tier beyond it was cut short by the time budget and never ran,
-    so the returned schedule reflects only the tiers that did (stage 2's DOUBLE-upgrade pass is
-    not counted here -- it's cheap enough to always complete). `tiers_total` varies by settings
+    `tiers_completed` is how many of stage 1's objective tiers actually reached a usable
+    (`OPTIMAL`/`FEASIBLE`) result, out of `tiers_total` (stage 2's DOUBLE-upgrade pass is not
+    counted here -- it's cheap enough to always complete). A tier that ran out of budget before
+    reaching even `FEASIBLE` is *skipped*, not fatal to the ones ranked below it (2026-12-08,
+    instructor decision) -- so `tiers_completed` counts successes, not the length of an
+    unbroken leading run; the returned schedule reflects every tier that did succeed, whatever
+    its position. `tiers_total` varies by settings
     (legacy vs. cost_aware have different tier counts, and "חובה לשבץ"/internal tests add a tier
     ahead of fairness only when at least one applies) -- fixed bug, 2026-11-30: the exported run
     details used to hardcode "out of 5", which could read as more or fewer tiers than this run

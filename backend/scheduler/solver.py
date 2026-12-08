@@ -1465,6 +1465,13 @@ _TIEBREAK_MAX_BUDGET = 3.0  # the final tie-break tier only breaks ties among al
                             # own optimum, so it never needs more than a few seconds even when a
                             # lot of budget is still unused
 
+_TIER2_MAX_BUDGET_SHARE = 0.35  # legacy mode only (option A, instructor decision 2026-12-08):
+                                 # a ceiling on alone-driving's own share of the remaining-tiers
+                                 # pool, so it can claim a lot but never nearly all of it -- see
+                                 # the real-week measurement at this tier's own use site.
+_TIER3_MAX_BUDGET_SHARE = 0.20  # same, for chain-overage -- ranked right after alone-driving,
+                                 # so it gets a smaller guaranteed slice, not an equal one.
+
 _FAIRNESS_VARIANT_BUDGET_SHARE = 0.45  # each stage-1 variant's fairness-only run may use at
                               # most this share of stage 1's total budget (SPEC §6.2's
                               # restructure, 2026-11-11; shrunk from 0.6 on 2026-12-06,
@@ -1646,6 +1653,7 @@ class _TierRunResult:
     all_optimal: bool
     worst_gap: float
     last_good_solver: cp_model.CpSolver | None
+    skipped_tier_indices: tuple[int, ...] = ()
 
 
 def _run_tiers(
@@ -1664,17 +1672,28 @@ def _run_tiers(
     structure of an already-known-feasible point from scratch on the next tier -- measured: this
     was why a later tier could fail to reach even FEASIBLE within a generous budget. `tiers` is
     `(objective, minimize, cap)`; `cap`, if given, additionally bounds that tier's own budget
-    share. If a tier is cut short without even reaching FEASIBLE, the last tier that *did*
-    succeed is kept (`tiers_completed` says how many ran, 0 if even the first tier found
-    nothing) -- never raises itself: whether "0 tiers completed" is fatal or has a fallback is
-    the caller's call, not this shared loop's (stage 1 has none; stage 2 falls back to stage
-    1's own schedule)."""
+    share.
+
+    A tier that doesn't even reach FEASIBLE within its own budget is *skipped*, not fatal to the
+    rest (instructor decision, 2026-12-08: a single hard tier -- e.g. alone-driving on a big real
+    week -- used to silently take every tier ranked below it down with it, since the old rule
+    kept only the last *contiguous* run of successes and stopped there). Skipping means: no hard
+    `objective <= / >=` constraint is added for it (there's nothing proven to pin), its hint is
+    left exactly as the last successful tier's own hint, and the next tier in line gets a real
+    try anyway, against every constraint the tiers that *did* succeed (whether before or after
+    this one) already locked in. `tiers_completed` counts every tier that produced a usable
+    result, in any order (not just a leading run); `skipped_tier_indices` names the rest, for
+    logging. `last_good_solver` is always the most recently *succeeded* tier, which is what the
+    caller extracts the final schedule from -- never raises itself: whether "0 tiers completed"
+    is fatal or has a fallback is the caller's call, not this shared loop's (stage 1 has none;
+    stage 2 falls back to stage 1's own schedule)."""
     deterministic_time_used = 0.0
     tiers_completed = 0
     possibly_nonreproducible = False
     all_optimal = True
     worst_gap = 0.0
     last_good_solver: cp_model.CpSolver | None = None
+    skipped_tier_indices: list[int] = []
 
     for tier_index, (objective, minimize, cap) in enumerate(tiers):
         remaining = max(_MIN_TIER_BUDGET, total_budget - deterministic_time_used)
@@ -1709,14 +1728,24 @@ def _run_tiers(
         )
         if _hit_wall_clock_cap(solver, remaining, wall_clock_cap=wall_clock_cap):
             possibly_nonreproducible = True
+        # Charged against the shared pool whether or not the tier actually succeeded: a tier
+        # that fails to even reach FEASIBLE still spent real deterministic work getting there
+        # (up to `remaining`), so the next tier must see a correspondingly smaller pool, not an
+        # inflated one that pretends this attempt was free.
+        deterministic_time_used += max(0.0, det_time)
 
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            break  # keep the last tier that succeeded (if any); the rest never ran
+            skipped_tier_indices.append(tier_index)
+            all_optimal = False  # no proven bound for this tier -- the overall ranking is
+                                  # missing a link, even if every tier that did run was OPTIMAL
+            logging.info(
+                "tier %d skipped: no feasible solution within its budget", tier_index,
+            )
+            continue  # keep the last good solution; try the rest anyway
 
         all_optimal = all_optimal and status == cp_model.OPTIMAL
         worst_gap = max(worst_gap, _tier_gap(solver, status))
-        deterministic_time_used += solver.deterministic_time
-        tiers_completed = tier_index + 1
+        tiers_completed += 1
         last_good_solver = solver
 
         if on_tier_done is not None:
@@ -1739,6 +1768,7 @@ def _run_tiers(
         deterministic_time_used=deterministic_time_used,
         possibly_nonreproducible=possibly_nonreproducible,
         all_optimal=all_optimal, worst_gap=worst_gap, last_good_solver=last_good_solver,
+        skipped_tier_indices=tuple(skipped_tier_indices),
     )
 
 
@@ -2084,7 +2114,27 @@ def _solve_stage1(
         # The tie-break tier is always last in `remaining_objectives` above -- identified by
         # position, not identity, since a degenerate (empty-sum) tier's value can just as well
         # be the plain int 0 as the real tie-break objective's own value could.
-        fixed_caps = (None,) * (len(remaining_objectives) - 1) + (_TIEBREAK_MAX_BUDGET,)
+        #
+        # tier2/tier3 own ceilings (option A, instructor decision 2026-12-08, legacy mode only):
+        # measured on a real week, tier2 (alone-driving) spent its *entire* dynamically-available
+        # share of the pool (22.56s of a 38.79s pool, ~58%) without even reaching OPTIMAL -- not a
+        # wall-clock overshoot, a genuinely hard sub-problem at that roster size. `_reserve_caps`
+        # only ever floors what's left for later tiers, it never ceilings an earlier one, so
+        # mall_end/early_mall/tiebreak were left with nothing (and, pre-skip-fix above, tier3
+        # never even got to try at all). Capping tier2 and tier3 themselves -- as a share of this
+        # same pool, so it scales with `solver_time_limit_seconds` like every other share here --
+        # stops either one from crowding out the rest, at the accepted cost of settling for
+        # FEASIBLE on them more often.
+        fixed_caps = (
+            (None,) * (len(remaining_objectives) - 1) + (_TIEBREAK_MAX_BUDGET,)
+            if settings.objective_mode == "cost_aware"
+            else (
+                None, None,
+                remaining_budget * _TIER2_MAX_BUDGET_SHARE,
+                remaining_budget * _TIER3_MAX_BUDGET_SHARE,
+                None, None, _TIEBREAK_MAX_BUDGET,
+            )
+        )
         caps = _reserve_caps(remaining_budget, fixed_caps, _MIN_PER_TIER_RESERVE_SECONDS)
         remaining_tiers = tuple(
             (objective, True, cap)
@@ -2094,6 +2144,11 @@ def _solve_stage1(
             chosen.model, remaining_tiers, remaining_budget, wrapped,
             wall_clock_cap=single_variant_wall_clock_cap if fast_single_variant else None,
         )
+        if rest.skipped_tier_indices:
+            logging.info(
+                "stage 1 remaining tiers skipped (no feasible solution within budget): %s",
+                list(rest.skipped_tier_indices),
+            )
         if rest.tiers_completed > 0:
             winning, chain_resolved = _extract_schedule(
                 rest.last_good_solver, chosen.nodes, chosen.pair_chain,
