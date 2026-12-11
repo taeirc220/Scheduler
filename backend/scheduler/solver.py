@@ -1683,6 +1683,18 @@ _FAIRNESS_TIER_WALL_CLOCK_MULTIPLIER = 2.5  # added 2026-12-08 (instructor repor
     # instead of OPTIMAL slightly more often, same trade-off already accepted for every other
     # tier's own wall-clock safety net.
 
+_TIER_A_WALL_CLOCK_MULTIPLIER = 6.0  # added 2026-12-11 (instructor report, real-week
+    # investigation): tier_A (minimise days with a long break beyond the target, stage 1's own
+    # "remaining tiers" phase) hit the generic `_WALL_CLOCK_SAFETY_MULTIPLIER` (4.0x) on a real
+    # week and settled for FEASIBLE rather than OPTIMAL -- but tier_A only ever affects
+    # day-placement/chaining quality (never who gets scheduled: the fairness tier ahead of it
+    # already proved OPTIMAL in that same run), so a looser cap for this one tier is low-risk.
+    # Deliberately *not* a change to the generic multiplier itself, which stays 4.0x for every
+    # other tier (tier_sessions, tier2, tier3, tier_mall_end, tier_early_mall, tier_tiebreak):
+    # raising that global cap would let *any* of them run up to 6x its own budget, which the
+    # same investigation flagged as risky given the real week already exceeded the ~5-minute
+    # wall-clock target even with 4x active.
+
 _MUST_SCHEDULE_PROBE_SECONDS = 3.0  # a quick feasibility-only check (SPEC §6.2, 2026-12-06):
                                      # before relying on `must_schedule_hard_ids`'s hard
                                      # constraints for the real tiered solve, probe whether the
@@ -1707,6 +1719,7 @@ _MUST_SCHEDULE_MAX_BUDGET = 8.0  # option (b)'s own capped budget (SPEC §6.2, 2
 
 def _configure_determinism(
     solver: cp_model.CpSolver, max_deterministic_time: float, wall_clock_cap: float | None = None,
+    multiplier: float | None = None,
 ) -> None:
     """Fixed seed and a single worker, plus a deterministic time limit (SPEC §11): CP-SAT's
     `max_deterministic_time` counts internal work, not wall-clock seconds, so a time-limited
@@ -1715,11 +1728,15 @@ def _configure_determinism(
     whichever of the two limits is hit first. `wall_clock_cap`, if given, additionally lowers
     that wall-clock limit below the multiplier's own result -- the deterministic budget itself
     is untouched, so this only ever makes the wall-clock safety net tighter, never the real
-    (reproducible) search shorter."""
+    (reproducible) search shorter. `multiplier`, if given, replaces `_WALL_CLOCK_SAFETY_
+    MULTIPLIER` for this call only (SPEC §11, 2026-12-11: one specific tier -- e.g. tier_A --
+    can be given a looser multiplier than every other tier without touching the generic one)."""
     solver.parameters.random_seed = 0
     solver.parameters.num_search_workers = 1
     solver.parameters.max_deterministic_time = max_deterministic_time
-    wall_time = max_deterministic_time * _WALL_CLOCK_SAFETY_MULTIPLIER
+    wall_time = max_deterministic_time * (
+        multiplier if multiplier is not None else _WALL_CLOCK_SAFETY_MULTIPLIER
+    )
     if wall_clock_cap is not None:
         wall_time = min(wall_time, wall_clock_cap)
     solver.parameters.max_time_in_seconds = wall_time
@@ -1844,15 +1861,20 @@ def _tier_gap(solver: cp_model.CpSolver, status) -> float:
 
 def _hit_wall_clock_cap(
     solver: cp_model.CpSolver, allocated_deterministic: float, wall_clock_cap: float | None = None,
+    multiplier: float | None = None,
 ) -> bool:
     """True if this tier's wall-clock safety net, not its deterministic budget, was what
-    actually stopped it (SPEC §11) -- a sign the result may not reproduce on a re-run."""
+    actually stopped it (SPEC §11) -- a sign the result may not reproduce on a re-run.
+    `multiplier` must match whatever `_configure_determinism` call actually configured this
+    solver, or this would misjudge a tier given a non-default multiplier (e.g. tier_A)."""
     try:
         wall_time = solver.wall_time
         deterministic_time = solver.deterministic_time
     except RuntimeError:
         return False  # no response to read from (e.g. Solve() itself was never really called)
-    wall_cap = allocated_deterministic * _WALL_CLOCK_SAFETY_MULTIPLIER
+    wall_cap = allocated_deterministic * (
+        multiplier if multiplier is not None else _WALL_CLOCK_SAFETY_MULTIPLIER
+    )
     if wall_clock_cap is not None:
         wall_cap = min(wall_cap, wall_clock_cap)
     return wall_time >= wall_cap * 0.99 and deterministic_time < allocated_deterministic * 0.99
@@ -1876,6 +1898,7 @@ def _run_tiers(
     total_budget: float,
     on_tier_done: Callable[[cp_model.CpSolver, int], None] | None = None,
     wall_clock_cap: float | None = None,
+    wall_clock_multipliers: dict[int, float] | None = None,
 ) -> _TierRunResult:
     """Lexicographic tier staging shared by stage 1 and stage 2: solve a tier, pin it to be at
     least as good as what it achieved, hint the next tier with this tier's *complete* solution
@@ -1886,7 +1909,10 @@ def _run_tiers(
     structure of an already-known-feasible point from scratch on the next tier -- measured: this
     was why a later tier could fail to reach even FEASIBLE within a generous budget. `tiers` is
     `(objective, minimize, cap)`; `cap`, if given, additionally bounds that tier's own budget
-    share.
+    share. `wall_clock_multipliers`, if given, maps a tier's own index in `tiers` to a
+    `_configure_determinism` multiplier override for that tier only (SPEC §11, added 2026-12-11:
+    tier_A gets its own looser multiplier in stage 1's "remaining tiers" phase) -- every other
+    tier keeps the generic `_WALL_CLOCK_SAFETY_MULTIPLIER`.
 
     A tier that doesn't even reach FEASIBLE within its own budget is *skipped*, not fatal to the
     rest (instructor decision, 2026-12-08: a single hard tier -- e.g. alone-driving on a big real
@@ -1913,9 +1939,14 @@ def _run_tiers(
         remaining = max(_MIN_TIER_BUDGET, total_budget - deterministic_time_used)
         if cap is not None:
             remaining = min(remaining, cap)
+        tier_multiplier = (
+            wall_clock_multipliers.get(tier_index) if wall_clock_multipliers else None
+        )
 
         solver = cp_model.CpSolver()
-        _configure_determinism(solver, remaining, wall_clock_cap=wall_clock_cap)
+        _configure_determinism(
+            solver, remaining, wall_clock_cap=wall_clock_cap, multiplier=tier_multiplier,
+        )
         if minimize:
             model.Minimize(objective)
         else:
@@ -1940,7 +1971,9 @@ def _run_tiers(
             tier_index, solver.StatusName(status), det_time, wall_time,
             time.monotonic() - _tier_t0,
         )
-        if _hit_wall_clock_cap(solver, remaining, wall_clock_cap=wall_clock_cap):
+        if _hit_wall_clock_cap(
+            solver, remaining, wall_clock_cap=wall_clock_cap, multiplier=tier_multiplier,
+        ):
             possibly_nonreproducible = True
         # Charged against the shared pool whether or not the tier actually succeeded: a tier
         # that fails to even reach FEASIBLE still spent real deterministic work getting there
@@ -2357,6 +2390,9 @@ def _solve_stage1(
         rest = _run_tiers(
             chosen.model, remaining_tiers, remaining_budget, wrapped,
             wall_clock_cap=single_variant_wall_clock_cap if fast_single_variant else None,
+            # tier_A is always `remaining_objectives`' own first entry, in both objective modes
+            # (SPEC §11, 2026-12-11) -- see `_TIER_A_WALL_CLOCK_MULTIPLIER`.
+            wall_clock_multipliers={0: _TIER_A_WALL_CLOCK_MULTIPLIER},
         )
         if rest.skipped_tier_indices:
             logging.info(

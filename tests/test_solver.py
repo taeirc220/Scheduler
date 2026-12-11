@@ -9,6 +9,7 @@ import time
 import zlib
 from collections import defaultdict
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from ortools.sat.python import cp_model
@@ -1331,6 +1332,46 @@ def test_hit_wall_clock_cap_false_when_deterministic_budget_was_exhausted_normal
         deterministic_time = 1.0
 
     assert not _hit_wall_clock_cap(_Stub(), allocated_deterministic=1.0)
+
+
+def test_hit_wall_clock_cap_uses_the_given_multiplier_not_the_generic_one():
+    # 4.0x (the generic multiplier) of 1.0s is 4.0s -- 3.99s counts as "at the cap" there, but
+    # not under a looser 6.0x multiplier (6.0s).
+    class _Stub:
+        wall_time = 3.99
+        deterministic_time = 0.5
+
+    assert _hit_wall_clock_cap(_Stub(), allocated_deterministic=1.0)
+    assert not _hit_wall_clock_cap(_Stub(), allocated_deterministic=1.0, multiplier=6.0)
+
+
+def test_configure_determinism_uses_the_given_multiplier_not_the_generic_one():
+    solver = cp_model.CpSolver()
+    scheduler.solver._configure_determinism(solver, 10.0, multiplier=6.0)
+    assert solver.parameters.max_time_in_seconds == pytest.approx(60.0)
+
+
+def test_run_tiers_applies_a_per_tier_wall_clock_multiplier():
+    """tier_A's own looser multiplier (SPEC §11) must reach the solver that actually runs that
+    tier, not just the generic one -- checked by capturing what `_configure_determinism` is
+    called with for each tier index."""
+    model = cp_model.CpModel()
+    a = model.NewIntVar(0, 1, "a")
+    b = model.NewIntVar(0, 1, "b")
+
+    seen_multipliers = []
+    real_configure = scheduler.solver._configure_determinism
+
+    def spy(solver, max_deterministic_time, wall_clock_cap=None, multiplier=None):
+        seen_multipliers.append(multiplier)
+        real_configure(solver, max_deterministic_time, wall_clock_cap, multiplier)
+
+    with mock.patch.object(scheduler.solver, "_configure_determinism", spy):
+        scheduler.solver._run_tiers(
+            model, ((a, False, None), (b, False, None)), total_budget=5.0,
+            wall_clock_multipliers={0: 6.0},
+        )
+    assert seen_multipliers == [6.0, None]
 
 
 def test_possibly_nonreproducible_flag_surfaces_from_a_tier_hitting_the_wall_clock_cap(
