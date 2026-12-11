@@ -19,6 +19,7 @@ from dataclasses import replace as dataclass_replace
 
 from ortools.sat.python import cp_model
 
+from scheduler.formatting import DAY_NAMES, LESSON_TYPE_LABELS, format_time
 from scheduler.models import (
     HAS_TEST_REASON,
     DrivingTest,
@@ -477,6 +478,85 @@ def _best_candidate_net_value(
     return best_net
 
 
+# Mirrors frontend/src/screens/RequestsScreen.tsx's own labels exactly (same duplication
+# pattern as export.py's _REASON_LABELS) -- used only in the `detail` text below, not shown
+# anywhere else in this module.
+_LESSON_TYPE_MODE_LABELS = {
+    LessonTypeMode.STANDARD_ONLY: "רק שיעור וחצי",
+    LessonTypeMode.TRANSITIONING: "מעבר לכפול",
+    LessonTypeMode.DOUBLE_ONLY: "רק שיעור כפול",
+}
+
+
+def _options_summary(options: "list[Option] | tuple[Option, ...]") -> str:
+    """Plain-Hebrew day+time list of a student's own merged availability (SPEC §7, added
+    2026-12-11, instructor report) -- purely descriptive formatting of data `Option`/
+    `merge_windows` already computed, no new scheduling logic. Used as the `detail` for
+    `OUTSIDE_WORKING_HOURS`/`WINDOW_TOO_SHORT` so the instructor sees exactly what the student
+    offered instead of just the generic reason label."""
+    return ", ".join(
+        f"{DAY_NAMES[o.day]} {format_time(o.start)}-{format_time(o.end)}"
+        for o in sorted(options, key=lambda o: (o.day, o.start))
+    )
+
+
+def _candidates_window_summary(candidates: list["Candidate"]) -> str:
+    """Same display as `_options_summary`, but from the real `Candidate`s that made it past
+    legality/duration/location checks and still failed only on working hours -- their own
+    `earliest_start`/`latest_start` + `duration` is the achievable window, grid-rounded, not the
+    raw submitted one. Deduplicated, since the same window can produce one candidate per lesson
+    type tried."""
+    seen: dict[tuple[int, int, int], None] = {}
+    for c in candidates:
+        seen.setdefault((c.day, c.earliest_start, c.latest_start + c.duration), None)
+    return ", ".join(
+        f"{DAY_NAMES[day]} {format_time(start)}-{format_time(end)}"
+        for day, start, end in sorted(seen)
+    )
+
+
+def _blocked_by_unknown_drive_time(
+    student_id: str, stage1_nodes: list["_Node"], lessons: list[Lesson], settings: Settings,
+    travel_minutes: TravelMinutes | None,
+) -> bool:
+    """SPEC §7 (added 2026-12-11, instructor report): true only if *every* one of this
+    student's own candidates is blocked by a missing travel-time pair (`drive_minutes`
+    returning `None` for the drive from that day's actual last scheduled lesson), and *none* of
+    them could instead stand alone on a day with nothing scheduled yet (which needs no drive
+    time at all, so can never be drive-time-blocked). Reuses the exact same per-day/last-lesson
+    pattern as `_best_candidate_net_value` above -- no new rule, just asking the existing data
+    a different question: NO_FREE_SLOT ("lost to a higher-value option") and DRIVE_TIME_UNKNOWN
+    ("blocked by missing data") are read identically by the solver itself; this is what tells
+    the instructor apart which one actually happened."""
+    if travel_minutes is None:
+        return False
+    by_day: dict[int, list[Lesson]] = defaultdict(list)
+    for lesson in lessons:
+        by_day[lesson.day].append(lesson)
+    for day_lessons in by_day.values():
+        day_lessons.sort(key=lambda lesson: lesson.start)
+
+    any_candidate = False
+    any_clear_option = False
+    any_blocked_option = False
+    for node in stage1_nodes:
+        if node.candidate.student_id != student_id:
+            continue
+        any_candidate = True
+        candidate = node.candidate
+        day_lessons = by_day.get(candidate.day, [])
+        if not day_lessons:
+            any_clear_option = True
+            continue
+        last = day_lessons[-1]
+        drive = drive_minutes(last.drop, candidate.pickup, travel_minutes, settings)
+        if drive is None:
+            any_blocked_option = True
+        else:
+            any_clear_option = True
+    return any_candidate and any_blocked_option and not any_clear_option
+
+
 def _unscheduled_reason_for_student(
     student: Student,
     settings: Settings,
@@ -489,9 +569,15 @@ def _unscheduled_reason_for_student(
 ) -> tuple[str, str]:
     """The most specific SPEC §7 (reason, detail) for a student with zero scheduled lessons,
     checked in the documented order, across both lesson types (the solver picks the type now,
-    so a student is only truly stuck if *neither* type could ever work). `detail` is only ever
-    non-empty for `PLACE_UNRESOLVED` (which place kind -- "mall" or "school")."""
+    so a student is only truly stuck if *neither* type could ever work). `detail` is a plain-
+    Hebrew elaboration built from data already computed for candidate generation (offered
+    windows, lesson-type mode) -- never a new scheduling decision (added 2026-12-11, instructor
+    report; previously only ever set for `PLACE_UNRESOLVED`)."""
     if has_model_candidate:
+        blocked_by_drive_time = _blocked_by_unknown_drive_time(
+            student.id, stage1_nodes or [], lessons or [], settings, travel_minutes,
+        )
+        congestion_detail = "החלון תפוס ע\"י שיעורים אחרים"
         if settings.objective_mode == "cost_aware":
             # SPEC §6.2, split 2026-11-17: NOT_WORTH_THE_COST only when even this student's own
             # best candidate's net value is non-positive -- a genuine value-vs-cost call. If the
@@ -503,9 +589,17 @@ def _unscheduled_reason_for_student(
                 fairness_boost_by_student,
             )
             if net_value > 0:
-                return "NO_FREE_SLOT", ""
+                if blocked_by_drive_time:
+                    return "DRIVE_TIME_UNKNOWN", ""
+                return "NO_FREE_SLOT", congestion_detail
             return "NOT_WORTH_THE_COST", ""
-        return "NO_FREE_SLOT", ""  # a schedulable candidate existed; it lost to higher-value ones
+        # A schedulable candidate existed; it lost to higher-value ones (real congestion) -- or,
+        # SPEC §7/§9 (2026-12-11), every one of this student's candidates was blocked by a
+        # travel-time pair the matrix call never resolved, which looks identical to the solver
+        # itself but is a data gap, not a capacity decision.
+        if blocked_by_drive_time:
+            return "DRIVE_TIME_UNKNOWN", ""
+        return "NO_FREE_SLOT", congestion_detail
 
     results = [
         _classify_option(option, lesson_type, settings, location_for, student)
@@ -518,7 +612,18 @@ def _unscheduled_reason_for_student(
         return "NO_AVAILABILITY", ""
     results = [r for r in results if r != _NO_LEGAL_PLACE]
     if all(r == "WINDOW_TOO_SHORT" for r in results):
-        return "WINDOW_TOO_SHORT", ""
+        lesson_types_tried = _lesson_types_for_student(
+            student, (LessonType.STANDARD, LessonType.DOUBLE),
+        )
+        type_label = (
+            "שני סוגי השיעור" if len(lesson_types_tried) > 1
+            else LESSON_TYPE_LABELS[lesson_types_tried[0].value]
+        )
+        mode_note = (
+            f" (שלב: {_LESSON_TYPE_MODE_LABELS[student.lesson_type_mode]})"
+            if student.lesson_type_mode != LessonTypeMode.STANDARD_ONLY else ""
+        )
+        return "WINDOW_TOO_SHORT", f"החלון קצר מדי ל{type_label}{mode_note}"
     results = [r for r in results if r != "WINDOW_TOO_SHORT"]
 
     real_candidates = [r for r in results if isinstance(r, Candidate)]
@@ -531,7 +636,7 @@ def _unscheduled_reason_for_student(
                     return code, r.split(":", 1)[1]
     # Every remaining option produced a real candidate (legal, long enough, verified), but none
     # reached the model (`has_model_candidate` is False): every one failed on working hours.
-    return "OUTSIDE_WORKING_HOURS", ""
+    return "OUTSIDE_WORKING_HOURS", f"זמין רק ב{_candidates_window_summary(real_candidates)}"
 
 
 @dataclass
@@ -2851,6 +2956,7 @@ def solve(
             status="OPTIMAL" if legacy_stage1_result.all_optimal and not legacy_used_floor
             else "FEASIBLE",
             objective_gap=legacy_stage1_result.worst_gap, driving_tests=driving_tests,
+            travel_minutes=travel_minutes,
         )
         _legacy_done = time.monotonic()
         logging.info(

@@ -951,6 +951,57 @@ def test_not_worth_the_cost_reason_when_best_option_has_non_positive_net_value()
     assert result.unscheduled[0].reason == "NOT_WORTH_THE_COST"
 
 
+def test_drive_time_unknown_reason_when_only_day_is_blocked_by_a_missing_pair():
+    """SPEC §7/§9 (2026-12-11, instructor report): a missing travel-time pair makes a real
+    candidate unusable in exactly the same way a lost auction would -- `travel_minutes`
+    returning `None` for the only transition that could ever connect these two same-day
+    candidates (`_travel_table`'s own missing-pair semantics). S1 is forced in via
+    must_schedule so S2 is reliably the one left over, not whichever the tie-break happens to
+    prefer."""
+    s1 = _student("S1", [Window(0, 480, 540, (HOME,))], must_schedule=True)  # 08:00-09:00
+    s2 = _student("S2", [Window(0, 540, 600, (HOME,))])  # 09:00-10:00, right after S1's
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    travel = _travel_table({})  # every pair missing, including HOME:S1 <-> HOME:S2
+    result = solve(_parsed(s1, s2), _settings(), travel, locations)
+    assert _reasons(result) == [("S2", "DRIVE_TIME_UNKNOWN")]
+
+
+def test_no_free_slot_detail_names_congestion():
+    # Same scenario as test_no_free_slot_reason, but checking the new instructor-facing detail
+    # text (SPEC §7, 2026-12-11) rather than just the reason code.
+    student1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    student2 = _student("S2", [Window(0, 480, 540, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    result = solve(_parsed(student1, student2), _settings(), _fixed_travel(0), locations)
+    assert len(result.unscheduled) == 1
+    assert "תפוס" in result.unscheduled[0].detail
+
+
+def test_outside_working_hours_detail_names_the_offered_window():
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    settings = _settings(working_hours={0: DayHours(0, 100)})  # latest_start before the window
+    result = solve(_parsed(student), settings, _fixed_travel(0), locations)
+    assert _reasons(result) == [("S1", "OUTSIDE_WORKING_HOURS")]
+    assert "08:00" in result.unscheduled[0].detail and "10:00" in result.unscheduled[0].detail
+
+
+def test_window_too_short_detail_names_the_lesson_type_and_stage():
+    student = _student(
+        "S1", [Window(0, 480, 530, (HOME,))],  # 50 min: fits STANDARD (60 is too long already,
+        lesson_type_mode=LessonTypeMode.DOUBLE_ONLY,  # so DOUBLE_ONLY is what actually matters
+    )
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    result = solve(_parsed(student), _settings(), _fixed_travel(0), locations)
+    assert _reasons(result) == [("S1", "WINDOW_TOO_SHORT")]
+    detail = result.unscheduled[0].detail
+    assert "כפול" in detail and "שלב" in detail
+
+
 def test_fully_scheduled_student_has_no_unscheduled_entry():
     student = _student("S1", [Window(0, 480, 600, (HOME,))])
     locations = _locations({("S1", HOME): _verified(HOME, ":S1")})

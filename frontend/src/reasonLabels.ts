@@ -7,6 +7,10 @@ const LABELS: Record<string, string> = {
   PLACE_UNRESOLVED: 'מקום (קניון או בית ספר) לא זוהה ברשימת המקומות',
   LOCATION_UNVERIFIED: 'מיקום לא אומת',
   OUTSIDE_WORKING_HOURS: 'כל האפשרויות יוצאות משעות העבודה',
+  // SPEC §7/§9 (added 2026-12-11, instructor report): looks identical to NO_FREE_SLOT to the
+  // solver itself (a real candidate existed but didn't win) -- split out because the actual
+  // cause here is a travel-time pair the matrix call never resolved, not real congestion.
+  DRIVE_TIME_UNKNOWN: 'זמן נסיעה לא ידוע לאפשרות הפנויה -- לא בהכרח חוסר מקום אמיתי',
   NO_FREE_SLOT: 'לא נשאר מקום פנוי בשעות שהגיש/ה',
   // SPEC §6.2 (2026-11-16): the cost-aware objective's own version of NO_FREE_SLOT -- a legal
   // slot existed, but its driving/waiting/lateness cost outweighed the lesson's own value.

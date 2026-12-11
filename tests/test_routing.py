@@ -27,6 +27,7 @@ from scheduler.routing import (
     geocode_home,
     geocode_place_text,
     internal_test_meeting_point_location,
+    missing_travel_pair_count,
     pin_is_in_service_area,
     resolve_home_location,
     resolve_mall_location,
@@ -439,6 +440,23 @@ def test_build_travel_minutes_returns_none_for_a_pair_outside_every_day():
     travel_minutes = build_travel_minutes(provider, week, candidates)
 
     assert travel_minutes(MALL, HOME_A) is None
+
+
+def test_missing_travel_pair_count_counts_only_none_values():
+    """SPEC §7/§9 (added 2026-12-11, instructor report): a pair the matrix call covered but
+    couldn't return a duration for -- not pairs never requested at all, which simply aren't in
+    `drive_times` yet."""
+    week = WeekRouting()
+    week.drive_times[("home:A", "home:B")] = 5.0
+    week.drive_times[("home:B", "home:A")] = None
+    week.drive_times[("home:A", "mall")] = None
+    assert missing_travel_pair_count(week) == 2
+
+
+def test_missing_travel_pair_count_is_zero_when_nothing_is_missing():
+    week = WeekRouting()
+    week.drive_times[("home:A", "home:B")] = 5.0
+    assert missing_travel_pair_count(week) == 0
 
 
 def test_build_travel_minutes_skips_the_call_when_everything_is_already_known():

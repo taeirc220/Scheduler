@@ -434,7 +434,12 @@ class ParseResult:
 # specific structural reason wins; NO_FREE_SLOT (legacy objective) or NOT_WORTH_THE_COST
 # (cost_aware objective, SPEC §6.2, added 2026-11-16) is the catch-all once every other one is
 # ruled out -- a real, otherwise-feasible candidate existed but lost, either to higher-value
-# lessons (legacy) or because its own cost outweighed its value (cost_aware).
+# lessons (legacy) or because its own cost outweighed its value (cost_aware). DRIVE_TIME_UNKNOWN
+# (added 2026-12-11, instructor report) is checked first among these last two: a candidate that
+# reached the model but whose only real placements all depend on a travel-time pair the matrix
+# call never resolved -- read identically to NO_FREE_SLOT by the solver itself (both look like
+# "the model had it, but it didn't win"), so this is what tells the instructor apart whether
+# that is really a missing-data problem rather than congestion.
 UNSCHEDULED_REASONS = (
     "NO_AVAILABILITY",
     "WINDOW_TOO_SHORT",
@@ -442,6 +447,7 @@ UNSCHEDULED_REASONS = (
     "PLACE_UNRESOLVED",
     "LOCATION_UNVERIFIED",
     "OUTSIDE_WORKING_HOURS",
+    "DRIVE_TIME_UNKNOWN",
     "NO_FREE_SLOT",
     "NOT_WORTH_THE_COST",
 )
@@ -459,8 +465,12 @@ REMOVED_TO_COMPACT_DAY_REASON = "REMOVED_TO_COMPACT_DAY"
 
 @dataclass(frozen=True)
 class Unscheduled:
-    """A student with zero scheduled lessons, with the reason (SPEC §7). `detail` is only ever
-    set for `PLACE_UNRESOLVED` -- which place kind, "mall" or "school"."""
+    """A student with zero scheduled lessons, with the reason (SPEC §7). `detail` is a plain-
+    Hebrew elaboration, built only from data already computed for candidate generation -- never
+    a new rule (added 2026-12-11, instructor report): which place kind ("mall"/"school") for
+    `PLACE_UNRESOLVED`; the offered window(s) for `OUTSIDE_WORKING_HOURS`; the lesson type and
+    stage for `WINDOW_TOO_SHORT`; a fixed congestion note for `NO_FREE_SLOT`. Empty for every
+    other reason, including `DRIVE_TIME_UNKNOWN` (the reason label itself says enough)."""
 
     student_id: str
     reason: str

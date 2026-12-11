@@ -266,6 +266,18 @@ def build_travel_minutes(
     return travel_minutes
 
 
+def missing_travel_pair_count(week: WeekRouting) -> int:
+    """How many of this week's needed travel-matrix pairs came back with no drive time at all
+    (SPEC §9/§7, added 2026-12-11, instructor report): a pair the matrix call covered, but the
+    provider couldn't return a duration for. `drive_minutes` turns each into a silent `None`,
+    indistinguishable from a real "too far to be worth it" -- which is exactly how a missing
+    pair can masquerade as `NO_FREE_SLOT` (now split out as `DRIVE_TIME_UNKNOWN`, SPEC §7).
+    Counts `week.drive_times`'s own `None` values, so it reflects only pairs this week's
+    candidates actually needed, not a theoretical worst case -- call only after
+    `build_travel_minutes` has run."""
+    return sum(1 for value in week.drive_times.values() if value is None)
+
+
 # --- Eager resolution with repair state (SPEC §8, H5) ---------------------------------------
 #
 # build_location_for() above resolves lazily, the first time a solve asks, and throws the

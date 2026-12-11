@@ -197,6 +197,12 @@ class Session:
     # that adds a lesson, or a partial re-solve, can reuse it with zero further provider calls
     # instead of re-geocoding. Tied to this week's parsed students -- cleared on a fresh upload.
     week_routing: WeekRouting | None = None
+    # How many of this week's needed travel-matrix pairs came back with no drive time at all
+    # (SPEC §9/§7, added 2026-12-11, instructor report): set right after the matrix call, before
+    # the solve itself runs, so the Review screen can show a Hebrew warning that some
+    # "DRIVE_TIME_UNKNOWN"/"NO_FREE_SLOT" results may really be missing data, not congestion.
+    # Reset to 0 on every fresh upload and every solve's own matrix call, like week_routing.
+    missing_travel_pairs: int = 0
     # Eager geocoding right after upload (SPEC §8, H5): every home's and every distinct school/
     # mall text's resolution, with repair state -- the detail week_routing's own location_for
     # doesn't expose. week_routing.location_for reads live from these same two dicts, so a
@@ -258,6 +264,7 @@ class Session:
         self.break_suggestions_cache_schedule = None
         self.schedule_outdated = False
         self.week_routing = None
+        self.missing_travel_pairs = 0
         self.home_resolutions = {}
         self.place_resolutions = {}
         self.geocoding_error = None

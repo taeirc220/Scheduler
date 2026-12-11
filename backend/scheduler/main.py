@@ -62,6 +62,7 @@ from scheduler.routing import (
     build_travel_minutes,
     geocode_home,
     geocode_place_text,
+    missing_travel_pair_count,
     pin_is_in_service_area,
     resolve_week,
     sync_week_coordinates,
@@ -1027,6 +1028,16 @@ def _prepare_week_and_travel(
         _t1 - _t0, _t2 - _t1, len(candidates), _t3 - _t2,
     )
     session.week_routing = week
+    session.missing_travel_pairs = missing_travel_pair_count(week)
+    if session.missing_travel_pairs:
+        # SPEC §7/§9 (2026-12-11, instructor report): logged here, before the solve itself
+        # runs, so a bad week is visible in the log even if nobody checks the Review screen's
+        # own warning (built from this same count) -- never the addresses/coordinates
+        # themselves (CLAUDE.md: no PII in logs), just the count.
+        logging.info(
+            "missing travel-time pairs: %d (some NO_FREE_SLOT/DRIVE_TIME_UNKNOWN results may "
+            "really be missing data, not congestion)", session.missing_travel_pairs,
+        )
     return week, travel_minutes, meeting_point
 
 
@@ -1628,6 +1639,7 @@ def review() -> dict:
             for s in _break_suggestions_for_result(result, settings, travel_minutes)
         ],
         "break_suggestion_undo_available": session.pre_break_suggestion_schedule is not None,
+        "missing_travel_pairs": session.missing_travel_pairs,
     }
 
 

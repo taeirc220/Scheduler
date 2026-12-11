@@ -1190,6 +1190,25 @@ class _FakeProviderNoTravel(_FakeProvider):
                             snapped_m=[None] * len(origins), elapsed_s=0.0)
 
 
+class _FakeProviderUnknownTravel(_FakeProvider):
+    """Every pair comes back with no duration at all (SPEC §7/§9, added 2026-12-11, instructor
+    report) -- the matrix call that genuinely can't resolve a drive time, not just a zero one."""
+
+    def matrix_rect(self, origins, destinations):
+        durations = [[None for _ in destinations] for _ in origins]
+        return MatrixResult(durations_s=durations, distances_m=None,
+                            snapped_m=[None] * len(origins), elapsed_s=0.0)
+
+
+def test_review_reports_missing_travel_pairs(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderUnknownTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    client.post("/api/solve")
+    _wait_for_solve()
+    assert client.get("/api/review").json()["missing_travel_pairs"] > 0
+
+
 def test_must_schedule_wins_a_shared_slot_through_the_full_solve_api(monkeypatch):
     """End-to-end: two students who both want the exact same single 60-minute slot (so only one
     can ever be scheduled). Marking the loser "חובה לשבץ" through the Requests screen's own

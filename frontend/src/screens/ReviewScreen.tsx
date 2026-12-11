@@ -689,6 +689,14 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
         </p>
       )}
 
+      {review.missing_travel_pairs > 0 && (
+        <p role="alert" className="banner banner-warning">
+          <WarningIcon />
+          זמן נסיעה לא ידוע עבור {review.missing_travel_pairs} צירופי מוצא-יעד -- ייתכן שחלק
+          מהשיבוצים שסומנו כ"אין מקום פנוי" הם בעצם חוסר במידע, לא חוסר מקום אמיתי.
+        </p>
+      )}
+
       {review.outdated && (
         <div className="banner banner-warning">
           <WarningIcon />

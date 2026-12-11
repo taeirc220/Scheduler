@@ -651,6 +651,7 @@ export interface ReviewData extends SolveResultSummary {
   week_metrics: WeekMetrics
   break_suggestions: BreakSuggestion[]
   break_suggestion_undo_available: boolean
+  missing_travel_pairs: number
 }
 
 // Plain-string error codes the edit endpoints raise directly (main.py), outside rules.validate()
