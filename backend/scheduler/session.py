@@ -203,6 +203,12 @@ class Session:
     # "DRIVE_TIME_UNKNOWN"/"NO_FREE_SLOT" results may really be missing data, not congestion.
     # Reset to 0 on every fresh upload and every solve's own matrix call, like week_routing.
     missing_travel_pairs: int = 0
+    # "What if" extension hints (SPEC §7/§9, added 2026-12-11, instructor report): students
+    # unscheduled only because a day's working hours stop short of their own offered window,
+    # who a real probe solve (against the current `solve_result.schedule`, locked as-is) found
+    # would fit if that day's hours were widened just enough for them. Computed once right
+    # after a successful solve, like `missing_travel_pairs`; cleared on every fresh upload/solve.
+    extension_hints: tuple = ()
     # Eager geocoding right after upload (SPEC §8, H5): every home's and every distinct school/
     # mall text's resolution, with repair state -- the detail week_routing's own location_for
     # doesn't expose. week_routing.location_for reads live from these same two dicts, so a
@@ -265,6 +271,7 @@ class Session:
         self.schedule_outdated = False
         self.week_routing = None
         self.missing_travel_pairs = 0
+        self.extension_hints = ()
         self.home_resolutions = {}
         self.place_resolutions = {}
         self.geocoding_error = None

@@ -652,6 +652,14 @@ export interface ReviewData extends SolveResultSummary {
   break_suggestions: BreakSuggestion[]
   break_suggestion_undo_available: boolean
   missing_travel_pairs: number
+  extension_hints: ExtensionHint[]
+}
+
+export interface ExtensionHint {
+  day: number
+  earliest_start: number
+  latest_end: number
+  student_ids: string[]
 }
 
 // Plain-string error codes the edit endpoints raise directly (main.py), outside rules.validate()

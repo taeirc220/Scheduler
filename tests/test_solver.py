@@ -1002,6 +1002,39 @@ def test_window_too_short_detail_names_the_lesson_type_and_stage():
     assert "כפול" in detail and "שלב" in detail
 
 
+def test_extension_hint_names_a_student_who_would_fit_if_hours_widened():
+    # S1 (08:00-09:00) fits the day's one hour of working hours; S2 only offers 10:00-11:00,
+    # entirely outside them -- but would chain cleanly right after S1 at zero travel time.
+    settings = _settings(working_hours={0: DayHours(8 * 60, 9 * 60)})
+    s1 = _student("S1", [Window(0, 8 * 60, 9 * 60, (HOME,))])
+    s2 = _student("S2", [Window(0, 10 * 60, 11 * 60, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    result = solve(_parsed(s1, s2), settings, _fixed_travel(0), locations)
+    assert _reasons(result) == [("S2", "OUTSIDE_WORKING_HOURS")]
+
+    hints = scheduler.solver.extension_hints(
+        result, _parsed(s1, s2), settings, _fixed_travel(0), locations,
+    )
+    assert len(hints) == 1
+    assert hints[0].day == 0
+    assert hints[0].student_ids == ("S2",)
+    assert hints[0].latest_end >= 11 * 60
+
+
+def test_extension_hint_empty_when_nothing_is_blocked_by_working_hours():
+    student = _student("S1", [])  # NO_AVAILABILITY, not OUTSIDE_WORKING_HOURS
+    settings = _settings()
+    result = solve(_parsed(student), settings, _fixed_travel(0), _locations({}))
+    assert _reasons(result) == [("S1", "NO_AVAILABILITY")]
+
+    hints = scheduler.solver.extension_hints(
+        result, _parsed(student), settings, _fixed_travel(0), _locations({}),
+    )
+    assert hints == []
+
+
 def test_fully_scheduled_student_has_no_unscheduled_entry():
     student = _student("S1", [Window(0, 480, 600, (HOME,))])
     locations = _locations({("S1", HOME): _verified(HOME, ":S1")})

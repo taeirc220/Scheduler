@@ -1725,6 +1725,115 @@ def _configure_determinism(
     solver.parameters.max_time_in_seconds = wall_time
 
 
+_EXTENSION_HINT_PROBE_SECONDS = 3.0  # same quick-feasibility budget as `_MUST_SCHEDULE_PROBE_
+                                      # SECONDS`, for the same reason: a handful of students
+                                      # against an already-locked schedule is a small model,
+                                      # cheap to prove feasible or infeasible this fast.
+
+
+@dataclass(frozen=True)
+class ExtensionHint:
+    """A "what if" hint (SPEC §7/§9, added 2026-12-11, instructor report): students who are
+    unscheduled only because a day's working hours (H6) stop short of their own offered window,
+    but a real probe solve -- the current schedule locked exactly as solved (H4), that day's
+    hours widened just enough, the rest of §6 (H1-H8) still fully enforced -- found a slot for.
+    Never auto-applied: the instructor decides whether to actually widen the day."""
+
+    day: int
+    earliest_start: int
+    latest_end: int
+    student_ids: tuple[str, ...]
+
+
+def extension_hints(
+    result: SolveResult,
+    parsed: ParseResult,
+    settings: Settings,
+    travel_minutes: TravelMinutes,
+    location_for: LocationFor,
+    driving_tests: tuple[DrivingTest, ...] = (),
+) -> list[ExtensionHint]:
+    """One `ExtensionHint` per working day that has `OUTSIDE_WORKING_HOURS` unscheduled
+    students (SPEC §7) who would provably fit if that day's hours were widened just enough for
+    them -- checked via `_build_stage1_model`, the same model stage 1 itself uses, never a new
+    rule. Cheap by construction: every already-scheduled lesson is locked exactly as solved
+    (H4), so each probe only ever decides the handful of candidates for that one day's targets."""
+    outside_hours_ids = frozenset(
+        u.student_id for u in result.unscheduled if u.reason == "OUTSIDE_WORKING_HOURS"
+    )
+    if not outside_hours_ids:
+        return []
+
+    by_day: dict[int, list[Candidate]] = defaultdict(list)
+    for student in parsed.students:
+        if student.id not in outside_hours_ids:
+            continue
+        for option in student.options:
+            for lesson_type in _lesson_types_for_student(
+                student, (LessonType.STANDARD, LessonType.DOUBLE),
+            ):
+                classified = _classify_option(
+                    option, lesson_type, settings, location_for, student,
+                )
+                if isinstance(classified, Candidate):
+                    by_day[classified.day].append(classified)
+
+    max_sessions_by_student = {s.id: s.max_sessions_per_week for s in parsed.students}
+    transitioning_ids = frozenset(
+        s.id for s in parsed.students if s.lesson_type_mode == LessonTypeMode.TRANSITIONING
+    )
+    test_session_counts = {
+        _test_sentinel_id(test): len(test.student_ids) for test in driving_tests
+    }
+
+    hints: list[ExtensionHint] = []
+    for day, day_candidates in sorted(by_day.items()):
+        current = settings.working_hours.get(day)
+        if current is None:
+            continue
+        extended_start = min([current.earliest_start] + [c.earliest_start for c in day_candidates])
+        extended_end = max(
+            [current.latest_end] + [c.latest_start + c.duration for c in day_candidates],
+        )
+        if extended_start == current.earliest_start and extended_end == current.latest_end:
+            continue  # already covered -- these students have some other blocker, not H6
+        extended_hours = dict(settings.working_hours)
+        extended_hours[day] = dataclass_replace(
+            current, earliest_start=extended_start, latest_end=extended_end,
+        )
+        extended_settings = dataclass_replace(settings, working_hours=extended_hours)
+        target_ids = frozenset(c.student_id for c in day_candidates)
+        extended_candidates = build_candidates(parsed, extended_settings, location_for)
+
+        def probe(
+            ids: frozenset[str], candidates: list[Candidate] = extended_candidates,
+            day_settings: Settings = extended_settings,
+        ) -> bool:
+            if not ids:
+                return False
+            model, *_ = _build_stage1_model(
+                candidates, day_settings, travel_minutes,
+                result.schedule.lessons, must_schedule_hard_ids=ids,
+                test_session_counts=test_session_counts,
+                max_sessions_by_student=max_sessions_by_student,
+                transitioning_student_ids=transitioning_ids,
+            )
+            probe_solver = cp_model.CpSolver()
+            _configure_determinism(probe_solver, _EXTENSION_HINT_PROBE_SECONDS)
+            status = probe_solver.Solve(model)
+            return status != cp_model.INFEASIBLE
+
+        fit_ids = target_ids if probe(target_ids) else frozenset(
+            sid for sid in target_ids if probe(frozenset({sid}))
+        )
+        if fit_ids:
+            hints.append(ExtensionHint(
+                day=day, earliest_start=extended_start, latest_end=extended_end,
+                student_ids=tuple(sorted(fit_ids)),
+            ))
+    return hints
+
+
 def _tier_gap(solver: cp_model.CpSolver, status) -> float:
     if status == cp_model.OPTIMAL:
         return 0.0

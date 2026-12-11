@@ -697,6 +697,14 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
         </p>
       )}
 
+      {review.extension_hints.map((hint) => (
+        <p key={hint.day} role="status" className="banner banner-info">
+          אם יום {DAY_LABELS[hint.day]} יוארך ל-{minutesToTimeInput(hint.earliest_start)}–
+          {minutesToTimeInput(hint.latest_end)}, אפשר לשבץ גם את:{' '}
+          {hint.student_ids.map((id) => studentLabel(id, studentNames[id])).join(', ')}.
+        </p>
+      ))}
+
       {review.outdated && (
         <div className="banner banner-warning">
           <WarningIcon />

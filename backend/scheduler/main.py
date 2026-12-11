@@ -92,6 +92,7 @@ from scheduler.solver import (
     build_candidates,
     build_internal_test_candidates,
     evaluate_break_removal,
+    extension_hints,
     internal_test_pickup_drop_locations,
     internal_test_pickup_place,
 )
@@ -1083,6 +1084,13 @@ def _run_solve(
             time.monotonic() - session.solve_started_at
             if session.solve_started_at is not None else None
         )
+        # "What if" hints (SPEC §7/§9, 2026-12-11, instructor report): a handful of small probe
+        # solves against the schedule just found, locked as-is -- cheap, so safe to run on every
+        # solve, not gated behind a separate button.
+        session.extension_hints = tuple(extension_hints(
+            session.solve_result, parsed, settings, travel_minutes, week.location_for,
+            driving_tests,
+        ))
     except GeoError as exc:
         session.solve_error = exc.category  # never the exception's own text (CLAUDE.md)
         session.solve_status = "error"
@@ -1640,6 +1648,15 @@ def review() -> dict:
         ],
         "break_suggestion_undo_available": session.pre_break_suggestion_schedule is not None,
         "missing_travel_pairs": session.missing_travel_pairs,
+        "extension_hints": [
+            {
+                "day": hint.day,
+                "earliest_start": hint.earliest_start,
+                "latest_end": hint.latest_end,
+                "student_ids": list(hint.student_ids),
+            }
+            for hint in session.extension_hints
+        ],
     }
 
 

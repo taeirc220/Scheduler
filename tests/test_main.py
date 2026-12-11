@@ -1209,6 +1209,17 @@ def test_review_reports_missing_travel_pairs(monkeypatch):
     assert client.get("/api/review").json()["missing_travel_pairs"] > 0
 
 
+def test_review_reports_extension_hints_key(monkeypatch):
+    """Plumbing only (the hint logic itself is unit-tested in test_solver.py): a solve with
+    nothing blocked by working hours reports an empty list, not a missing key."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    client.post("/api/solve")
+    _wait_for_solve()
+    assert client.get("/api/review").json()["extension_hints"] == []
+
+
 def test_must_schedule_wins_a_shared_slot_through_the_full_solve_api(monkeypatch):
     """End-to-end: two students who both want the exact same single 60-minute slot (so only one
     can ever be scheduled). Marking the loser "חובה לשבץ" through the Requests screen's own
