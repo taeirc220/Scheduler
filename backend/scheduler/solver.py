@@ -1851,6 +1851,42 @@ def extension_hints(
     return hints
 
 
+def fit_check(
+    result: SolveResult,
+    parsed: ParseResult,
+    settings: Settings,
+    travel_minutes: TravelMinutes,
+    location_for: LocationFor,
+    student_id: str,
+    driving_tests: tuple[DrivingTest, ...] = (),
+) -> bool:
+    """The real-week investigation's "fit-check" idea (SPEC §7, added 2026-12-11, instructor
+    report), for one unscheduled student: a probe solve, everything already scheduled locked
+    exactly as solved (H4) and this one student alone hard-constrained to be scheduled, every
+    other rule in §6 still enforced. True means a slot genuinely exists for them and the
+    schedule just didn't pick them (a competitive loss, not real congestion); False means no
+    slot exists even when nothing else competes for it."""
+    candidates = build_candidates(parsed, settings, location_for)
+    max_sessions_by_student = {s.id: s.max_sessions_per_week for s in parsed.students}
+    transitioning_ids = frozenset(
+        s.id for s in parsed.students if s.lesson_type_mode == LessonTypeMode.TRANSITIONING
+    )
+    test_session_counts = {
+        _test_sentinel_id(test): len(test.student_ids) for test in driving_tests
+    }
+    model, *_ = _build_stage1_model(
+        candidates, settings, travel_minutes, result.schedule.lessons,
+        must_schedule_hard_ids=frozenset({student_id}),
+        test_session_counts=test_session_counts,
+        max_sessions_by_student=max_sessions_by_student,
+        transitioning_student_ids=transitioning_ids,
+    )
+    probe_solver = cp_model.CpSolver()
+    _configure_determinism(probe_solver, _EXTENSION_HINT_PROBE_SECONDS)
+    status = probe_solver.Solve(model)
+    return status != cp_model.INFEASIBLE
+
+
 def _tier_gap(solver: cp_model.CpSolver, status) -> float:
     if status == cp_model.OPTIMAL:
         return 0.0

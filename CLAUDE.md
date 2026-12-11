@@ -26,8 +26,11 @@ scripts/             one-off tools: geocode_spike.py (ORS) and google_spike.py (
                      templates/manual_schedule_template.xlsx), compare_manual_schedule.py
                      (validates a filled manual schedule against validate(), compares it to
                      the system's own solve, and can rerun the solver with it as a search
-                     hint); generate_app_icon.py (regenerates windows/scheduler.ico); need
-                     ORS_API_KEY / GOOGLE_MAPS_API_KEY in .env
+                     hint), fit_check.py (CLI for GET /api/review/unscheduled/{id}/fit-check --
+                     against a live, already-solved session, probes whether an unscheduled
+                     student genuinely has no slot or just lost the auction); generate_app_icon.py
+                     (regenerates windows/scheduler.ico); need ORS_API_KEY / GOOGLE_MAPS_API_KEY
+                     in .env
 templates/           fillable Excel templates with no real data, e.g.
                      manual_schedule_template.xlsx (see compare_manual_schedule.py)
 docs/                reports (e.g. the geocoding spike report), deploy-key.md (read-only

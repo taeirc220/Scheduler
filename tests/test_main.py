@@ -1220,6 +1220,48 @@ def test_review_reports_extension_hints_key(monkeypatch):
     assert client.get("/api/review").json()["extension_hints"] == []
 
 
+def test_fit_check_endpoint_through_the_full_solve_api(monkeypatch):
+    """End-to-end: two students who both only ever want the exact same single slot, so the
+    loser has no slot even alone (fit_check must say so), plus the two read-only error cases."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=480, end=540, places=(Place.HOME,)),),
+                    home_address="address a"),
+            Student(id="S2", name="B", row=3,
+                    windows=(Window(day=0, start=480, end=540, places=(Place.HOME,)),),
+                    home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    winner = client.get("/api/review").json()["lessons"][0]["student_id"]
+    loser_id = "S2" if winner == "S1" else "S1"
+
+    body = client.get(f"/api/review/unscheduled/{loser_id}/fit-check").json()
+    assert body["fits"] is False
+    assert body["reason"]
+
+    assert client.get(f"/api/review/unscheduled/{winner}/fit-check").json() == {
+        "error": "STUDENT_NOT_UNSCHEDULED",
+    }
+
+    session.reset()
+    assert client.get(f"/api/review/unscheduled/{loser_id}/fit-check").json() == {
+        "error": "NO_SOLVE_RESULT",
+    }
+
+
 def test_must_schedule_wins_a_shared_slot_through_the_full_solve_api(monkeypatch):
     """End-to-end: two students who both want the exact same single 60-minute slot (so only one
     can ever be scheduled). Marking the loser "חובה לשבץ" through the Requests screen's own

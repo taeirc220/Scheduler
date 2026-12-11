@@ -93,6 +93,7 @@ from scheduler.solver import (
     build_internal_test_candidates,
     evaluate_break_removal,
     extension_hints,
+    fit_check,
     internal_test_pickup_drop_locations,
     internal_test_pickup_place,
 )
@@ -1658,6 +1659,37 @@ def review() -> dict:
             for hint in session.extension_hints
         ],
     }
+
+
+@app.get("/api/review/unscheduled/{student_id}/fit-check")
+def fit_check_unscheduled_student(student_id: str) -> dict:
+    """SPEC §7 (added 2026-12-11, instructor report): for one unscheduled student, a real probe
+    -- the current schedule locked exactly as solved (H4), that student alone hard-constrained
+    to be scheduled, every other rule in §6 still enforced -- to tell a genuine capacity dead
+    end (no slot exists even on its own) from a competitive loss (a slot exists; the schedule
+    just didn't pick them). Read-only: never changes the session or the displayed schedule.
+    `scripts/fit_check.py` is a thin CLI wrapper around this endpoint."""
+    if session.solve_result is None or session.parsed is None:
+        return {"error": "NO_SOLVE_RESULT"}
+    result = session.solve_result
+    existing = next((u for u in result.unscheduled if u.student_id == student_id), None)
+    if existing is None:
+        return {"error": "STUDENT_NOT_UNSCHEDULED"}
+    settings = Settings(working_hours=_effective_working_hours())
+    travel_minutes = (
+        session.week_routing.travel_minutes if session.week_routing
+        else (lambda origin, destination: None)
+    )
+    location_for = (
+        session.week_routing.location_for
+        if session.week_routing and session.week_routing.location_for
+        else (lambda student, place: None)
+    )
+    fits = fit_check(
+        result, _effective_parsed(), settings, travel_minutes, location_for, student_id,
+        tuple(session.driving_tests),
+    )
+    return {"fits": fits, "reason": existing.reason, "detail": existing.detail}
 
 
 @app.get("/api/export")

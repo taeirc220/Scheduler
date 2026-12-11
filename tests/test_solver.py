@@ -27,9 +27,12 @@ from scheduler.models import (
     Location,
     ParseResult,
     Place,
+    Schedule,
     Settings,
     Severity,
+    SolveResult,
     Student,
+    Unscheduled,
     Window,
     WorkingRange,
 )
@@ -1022,6 +1025,55 @@ def test_extension_hint_names_a_student_who_would_fit_if_hours_widened():
     assert hints[0].day == 0
     assert hints[0].student_ids == ("S2",)
     assert hints[0].latest_end >= 11 * 60
+
+
+def test_fit_check_true_when_a_slot_exists_but_was_never_picked():
+    # S1 is (fabricated as) the only locked lesson; S2's own window (10:00-11:00) is entirely
+    # free and conflicts with nothing -- fit_check must find it, regardless of why the real
+    # solve happened to leave S2 unscheduled.
+    s1 = _student("S1", [Window(0, 8 * 60, 9 * 60, (HOME,))])
+    s2 = _student("S2", [Window(0, 10 * 60, 11 * 60, (HOME,))])
+    settings = _settings()
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    locked = Lesson(
+        student_id="S1", day=0, start=8 * 60, end=9 * 60, lesson_type=LessonType.STANDARD,
+        pickup=_verified(HOME, ":S1"), drop=_verified(HOME, ":S1"), locked=True,
+    )
+    result = SolveResult(
+        schedule=Schedule(lessons=(locked,)), status="OPTIMAL", objective_gap=0.0,
+        unscheduled=(Unscheduled(student_id="S2", reason="NO_FREE_SLOT"),),
+    )
+
+    fits = scheduler.solver.fit_check(
+        result, _parsed(s1, s2), settings, _fixed_travel(0), locations, "S2",
+    )
+    assert fits is True
+
+
+def test_fit_check_false_when_no_slot_exists_even_alone():
+    # S1 (fabricated as locked) occupies the entire working day; S2's only window doesn't fit
+    # anywhere in it, and nothing else is competing -- a genuine capacity dead end.
+    settings = _settings(working_hours={0: DayHours(480, 540)})
+    s1 = _student("S1", [Window(0, 480, 540, (HOME,))])
+    s2 = _student("S2", [Window(0, 480, 540, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    locked = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_verified(HOME, ":S1"), drop=_verified(HOME, ":S1"), locked=True,
+    )
+    result = SolveResult(
+        schedule=Schedule(lessons=(locked,)), status="OPTIMAL", objective_gap=0.0,
+        unscheduled=(Unscheduled(student_id="S2", reason="NO_FREE_SLOT"),),
+    )
+
+    fits = scheduler.solver.fit_check(
+        result, _parsed(s1, s2), settings, _fixed_travel(0), locations, "S2",
+    )
+    assert fits is False
 
 
 def test_extension_hint_empty_when_nothing_is_blocked_by_working_hours():
