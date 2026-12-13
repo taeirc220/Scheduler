@@ -24,6 +24,8 @@ from scheduler.formatting import place_display as _place_display
 from scheduler.messages import build_student_message, whatsapp_link
 from scheduler.models import (
     DAY_HEADERS,
+    MANUALLY_REMOVED_REASON,
+    UNSCHEDULED_REASONS,
     DrivingTest,
     InternalTest,
     Lesson,
@@ -35,6 +37,7 @@ from scheduler.models import (
     Settings,
     SolveResult,
     Student,
+    Unscheduled,
 )
 from scheduler.places import PlaceEntry
 from scheduler.routing import INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME, HomeResolution
@@ -74,6 +77,10 @@ _REASON_LABELS = {
     "PLACE_UNRESOLVED": "מקום (קניון או בית ספר) לא זוהה ברשימת המקומות",
     "LOCATION_UNVERIFIED": "מיקום לא אומת",
     "OUTSIDE_WORKING_HOURS": "כל האפשרויות יוצאות משעות העבודה",
+    # SPEC §7 (added 2026-12-13, instructor report): OUTSIDE_WORKING_HOURS's own specialisation
+    # for a student whose only offered day(s) have no usable hours at all this week (blocked or
+    # simply not worked) -- never just a window narrower than the hours that are open.
+    "DAY_BLOCKED_OR_OFF": "היום הפנוי היחיד חסום או אינו יום עבודה השבוע",
     # SPEC §7/§9 (added 2026-12-11, instructor report): looks identical to NO_FREE_SLOT to the
     # solver itself (a real candidate existed but didn't win) -- split out because the actual
     # cause here is a travel-time pair the matrix call never resolved, not real congestion.
@@ -85,8 +92,34 @@ _REASON_LABELS = {
     # SPEC §8 (added 2026-11-30): set only by accepting a long-break suggestion on the Review
     # screen -- a manual removal, never a solver decision.
     "REMOVED_TO_COMPACT_DAY": "הוסר כדי לקבץ את היום",
+    # SPEC §7/§8 (added 2026-12-13, instructor report): every window the student submitted was
+    # turned off by the instructor on the Requests screen -- an intentional exclusion, not a
+    # scheduling failure (see its own group below, never counted among the real failures).
+    "MANUALLY_REMOVED": "הוצאו ידנית מהשיבוץ",
 }
 _DETAIL_LABELS = {"mall": "קניון", "school": "בית ספר"}
+
+# Short group-header labels (SPEC §7/§8, added 2026-12-13), a few words -- mirrors
+# frontend/src/reasonLabels.ts's own GROUP_LABELS exactly (same duplication pattern as
+# _REASON_LABELS above). Used only for the "לא שובצו" sheet's per-reason group headers.
+_GROUP_LABELS = {
+    "NO_AVAILABILITY": "לא הציעו זמינות כלל",
+    "WINDOW_TOO_SHORT": "החלון קצר מדי",
+    "ADDRESS_MISSING_OR_FAILED": "כתובת חסרה או לא אומתה",
+    "PLACE_UNRESOLVED": "מקום לא זוהה",
+    "LOCATION_UNVERIFIED": "מיקום לא אומת",
+    "DAY_BLOCKED_OR_OFF": "היום הפנוי היחיד חסום או אינו יום עבודה",
+    "OUTSIDE_WORKING_HOURS": "מחוץ לשעות העבודה",
+    "DRIVE_TIME_UNKNOWN": "זמן נסיעה לא ידוע",
+    "NO_FREE_SLOT": 'החלון תפוס ע"י שיעורים אחרים',
+    "NOT_WORTH_THE_COST": "הנסיעה לא הצדיקה את השיעור",
+    "REMOVED_TO_COMPACT_DAY": "הוסר כדי לקבץ את היום",
+    "MANUALLY_REMOVED": "הוצאו ידנית מהשיבוץ",
+}
+
+# Group display order (SPEC §7/§8): the solver's own cascade order, then the two reasons that
+# aren't part of it (a manual removal always last, as its own collapsed section).
+_GROUP_ORDER = (*UNSCHEDULED_REASONS, "REMOVED_TO_COMPACT_DAY", MANUALLY_REMOVED_REASON)
 
 _WEEKLY_HEADER = (
     "תאריך", "יום", "שעת התחלה", "שעת סיום", "תלמיד/ה", "סוג שיעור", "איסוף", "הורדה",
@@ -329,32 +362,86 @@ def _by_student_sheet(
 def _unscheduled_sheet(
     workbook: Workbook, result: SolveResult, students_by_id: dict[str, Student],
 ) -> None:
+    """Grouped by reason, with a count per group (SPEC §7/§8, redone 2026-12-13 -- same
+    grouping and wording as the Review screen's own unscheduled table). `MANUALLY_REMOVED`
+    (every window turned off on the Requests screen, main.py's own post-solve override) is an
+    intentional exclusion, not a real failure -- its own section at the bottom, collapsed by
+    default (an Excel outline group, not counted in the summary note or `failures` above it)."""
     sheet = workbook.create_sheet("לא שובצו")
-    _write_header(sheet, ("תלמיד/ה", "סיבה", "פירוט"))
     # SPEC §6.x: a driving-test student with no regular lessons is never a failure to list
     # here -- they're shown as "טסט השבוע" elsewhere (the weekly sheet's own row, and the
     # by-student sheet's note), not alongside a genuine scheduling problem.
-    failures = [item for item in result.unscheduled if item.reason != "HAS_TEST"]
-    if not failures:
+    all_items = [item for item in result.unscheduled if item.reason != "HAS_TEST"]
+    failures = [item for item in all_items if item.reason != MANUALLY_REMOVED_REASON]
+    manually_removed = [item for item in all_items if item.reason == MANUALLY_REMOVED_REASON]
+    if not failures and not manually_removed:
+        _write_header(sheet, ("תלמיד/ה", "סיבה", "פירוט"))
         sheet.append(("", "כל התלמידים שובצו", ""))
         return
-    name_and_reason: list[str] = []
-    for item in failures:
-        student = students_by_id.get(item.student_id)
-        name = student.name if student is not None else item.student_id
-        reason = _REASON_LABELS.get(item.reason, item.reason)
-        detail = _DETAIL_LABELS.get(item.detail, item.detail)
-        sheet.append((name, reason, detail))
-        name_and_reason.append(f"{name} ({reason})")
 
-    # SPEC §6.6: a prominent note above the header, naming everyone -- not just a row buried in
-    # the table below, which the instructor could otherwise miss.
-    names = ", ".join(name_and_reason)
-    sheet.insert_rows(1)
-    note_cell = sheet.cell(row=1, column=1, value=f"{len(failures)} תלמידים ללא שיעור: {names}")
+    def _name(item: Unscheduled) -> str:
+        student = students_by_id.get(item.student_id)
+        return student.name if student is not None else item.student_id
+
+    # Row 1 is reserved for the SPEC §6.6 summary note below, filled in last once every group's
+    # own row count is known -- written here as a placeholder, not via `_write_header` (which
+    # assumes it's writing the sheet's very first row) or `insert_rows` afterwards (which only
+    # shifts cell values, not row-level formatting such as the collapsed group's
+    # outlineLevel/hidden below, leaving them misaligned with the rows they were meant for).
+    header = ("תלמיד/ה", "סיבה", "פירוט")
+    sheet.append(("", "", ""))
+    sheet.append(header)
+    for cell in sheet[2]:
+        cell.font = Font(bold=True)
+    sheet.sheet_view.rightToLeft = True
+    sheet.freeze_panes = "A3"
+    for index, title in enumerate(header, start=1):
+        sheet.column_dimensions[sheet.cell(row=2, column=index).column_letter].width = max(
+            12, min(40, len(title) + 4),
+        )
+
+    by_reason: dict[str, list[Unscheduled]] = {}
+    for item in failures:
+        by_reason.setdefault(item.reason, []).append(item)
+
+    for reason in _GROUP_ORDER:
+        items = by_reason.get(reason)
+        if not items:
+            continue
+        group_header = sheet.cell(
+            row=sheet.max_row + 1, column=1,
+            value=f"{_GROUP_LABELS.get(reason, reason)} ({len(items)})",
+        )
+        group_header.font = Font(bold=True)
+        for item in items:
+            detail = _DETAIL_LABELS.get(item.detail, item.detail)
+            sheet.append((_name(item), _REASON_LABELS.get(item.reason, item.reason), detail))
+
+    if manually_removed:
+        group_header = sheet.cell(
+            row=sheet.max_row + 1, column=1,
+            value=f"{_GROUP_LABELS[MANUALLY_REMOVED_REASON]} ({len(manually_removed)})",
+        )
+        group_header.font = Font(bold=True, italic=True)
+        for item in manually_removed:
+            sheet.append((_name(item), _REASON_LABELS[MANUALLY_REMOVED_REASON], ""))
+            sheet.row_dimensions[sheet.max_row].outlineLevel = 1
+            sheet.row_dimensions[sheet.max_row].hidden = True
+        sheet.sheet_properties.outlinePr.summaryBelow = False
+
+    # SPEC §6.6: a prominent note naming everyone -- not just a row buried in the table below,
+    # which the instructor could otherwise miss. Never counts manually-removed students (SPEC
+    # §8): an intentional exclusion, not a scheduling failure.
+    name_and_reason = [
+        f"{_name(item)} ({_REASON_LABELS.get(item.reason, item.reason)})" for item in failures
+    ]
+    note_text = (
+        f"{len(failures)} תלמידים ללא שיעור: {', '.join(name_and_reason)}" if failures
+        else "כל התלמידים שובצו"
+    )
+    note_cell = sheet.cell(row=1, column=1, value=note_text)
     note_cell.font = Font(bold=True)
     sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=3)
-    sheet.freeze_panes = "A3"
 
 
 def _messages_sheet(

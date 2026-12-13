@@ -62,8 +62,11 @@ def _rows(sheet, skip_header=True):
 
 def _unscheduled_failure_rows(sheet):
     """Like `_rows`, but for "לא שובצו" when it has real failures: row 1 is the SPEC §6.6
-    summary note, row 2 the header, data from row 3."""
-    return list(sheet.iter_rows(values_only=True))[2:]
+    summary note, row 2 the header, then (SPEC §7/§8, redone 2026-12-13) one bold group-header
+    row per reason (only column 1 set) followed by its own data rows -- group headers are
+    filtered out here since most callers only care about the per-student rows."""
+    rows = list(sheet.iter_rows(values_only=True))[2:]
+    return [row for row in rows if row[1] is not None]
 
 
 def _basic_export(
@@ -330,6 +333,49 @@ def test_unscheduled_sheet_has_no_summary_note_when_everyone_is_scheduled():
     sheets = _basic_export([], [_student("S1", "דנה", [])])
     sheet = sheets["לא שובצו"]
     assert sheet.cell(row=1, column=1).value == "תלמיד/ה"  # the ordinary header, not a note
+
+
+def test_unscheduled_sheet_groups_by_reason_with_a_count_per_group():
+    # SPEC §7/§8 (redone 2026-12-13): grouped by reason, a bold header naming the group and its
+    # count, in the solver's own cascade order.
+    students = [_student(f"S{i}", f"student{i}", []) for i in range(1, 4)]
+    unscheduled = [
+        Unscheduled(student_id="S1", reason="NO_FREE_SLOT"),
+        Unscheduled(student_id="S2", reason="NO_FREE_SLOT"),
+        Unscheduled(student_id="S3", reason="OUTSIDE_WORKING_HOURS"),
+    ]
+    sheets = _basic_export([], students, unscheduled=unscheduled)
+    rows = list(sheets["לא שובצו"].iter_rows(values_only=True))[2:]
+    # OUTSIDE_WORKING_HOURS is checked before NO_FREE_SLOT in the solver's own cascade order
+    # (SPEC §7) -- groups follow that order too, regardless of each group's own size.
+    assert rows[0][0] == "מחוץ לשעות העבודה (1)"
+    assert rows[0][1] is None
+    assert rows[1][0] == "student3"
+    assert rows[2][0] == 'החלון תפוס ע"י שיעורים אחרים (2)'
+    assert rows[3][0] == "student1" and rows[4][0] == "student2"
+
+
+def test_unscheduled_sheet_puts_manually_removed_in_its_own_collapsed_group():
+    # SPEC §7/§8 (added 2026-12-13): an intentional exclusion (every window turned off on the
+    # Requests screen), not a real failure -- its own section, never counted in the summary
+    # note or among the real failures above it, collapsed by default (Excel outline group).
+    students = [_student("S1", "דנה", []), _student("S2", "יוסי", [])]
+    unscheduled = [
+        Unscheduled(student_id="S1", reason="NO_AVAILABILITY"),
+        Unscheduled(student_id="S2", reason="MANUALLY_REMOVED"),
+    ]
+    sheets = _basic_export([], students, unscheduled=unscheduled)
+    sheet = sheets["לא שובצו"]
+    note_cell = sheet.cell(row=1, column=1)
+    assert "1" in note_cell.value and "דנה" in note_cell.value and "יוסי" not in note_cell.value
+    rows = list(sheet.iter_rows(values_only=True))[2:]
+    removed_header_row = next(
+        r for r, row in enumerate(rows, start=3) if row[0] == "הוצאו ידנית מהשיבוץ (1)"
+    )
+    assert sheet.cell(row=removed_header_row, column=1).font.italic is True
+    student_row = removed_header_row + 1
+    assert sheet.cell(row=student_row, column=1).value == "יוסי"
+    assert sheet.row_dimensions[student_row].hidden is True
 
 
 # --- place display (not just the type) -----------------------------------------------------------

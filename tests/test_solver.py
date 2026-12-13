@@ -994,6 +994,43 @@ def test_outside_working_hours_detail_names_the_offered_window():
     assert "08:00" in result.unscheduled[0].detail and "10:00" in result.unscheduled[0].detail
 
 
+def test_day_blocked_or_off_reason_when_the_only_offered_day_is_not_worked_at_all():
+    # SPEC §7 (added 2026-12-13, instructor report): the student's only window is on a day with
+    # no working hours entry at all (e.g. Friday, not enabled this week) -- a specialisation of
+    # OUTSIDE_WORKING_HOURS, told apart since the fix is different (confirm the day, not widen
+    # hours that are already open).
+    student = _student("S1", [Window(5, 480, 600, (HOME,))])  # Friday
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    settings = _settings(working_hours={0: DayHours(0, 24 * 60)})  # no entry for day 5
+    result = solve(_parsed(student), settings, _fixed_travel(0), locations)
+    assert _reasons(result) == [("S1", "DAY_BLOCKED_OR_OFF")]
+    detail = result.unscheduled[0].detail
+    assert "שישי" in detail and "אינו יום עבודה" in detail
+
+
+def test_day_blocked_or_off_reason_when_the_only_offered_day_is_entirely_blocked():
+    # Same specialisation, but the day is worked in general -- the instructor just blocked out
+    # its entire span this week (§5.1's blocked ranges), not merely a narrower pair of hours.
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    blocked = (WorkingRange(0, 24 * 60),)
+    settings = _settings(working_hours={0: DayHours(0, 24 * 60, blocked=blocked)})
+    result = solve(_parsed(student), settings, _fixed_travel(0), locations)
+    assert _reasons(result) == [("S1", "DAY_BLOCKED_OR_OFF")]
+    detail = result.unscheduled[0].detail
+    assert "ראשון" in detail and "חסום" in detail
+
+
+def test_outside_working_hours_reason_stays_generic_when_the_day_is_open_but_narrow():
+    # Not DAY_BLOCKED_OR_OFF: the day itself is open and unblocked, the window just misses the
+    # narrower hours that are actually offered -- the ordinary case stays untouched.
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    settings = _settings(working_hours={0: DayHours(0, 100)})
+    result = solve(_parsed(student), settings, _fixed_travel(0), locations)
+    assert _reasons(result) == [("S1", "OUTSIDE_WORKING_HOURS")]
+
+
 def test_window_too_short_detail_names_the_lesson_type_and_stage():
     student = _student(
         "S1", [Window(0, 480, 530, (HOME,))],  # 50 min: fits STANDARD (60 is too long already,

@@ -461,6 +461,13 @@ UNSCHEDULED_REASONS = (
     "ADDRESS_MISSING_OR_FAILED",
     "PLACE_UNRESOLVED",
     "LOCATION_UNVERIFIED",
+    # DAY_BLOCKED_OR_OFF (added 2026-12-13, instructor report): a specialisation of
+    # OUTSIDE_WORKING_HOURS, checked at the same point -- every one of the student's real
+    # candidates failed on working hours specifically because their only day(s) are either not
+    # worked this week (off) or entirely blocked out (blocked_ranges), not merely a window that
+    # misses narrower-than-offered hours. Told apart because the fix is different (confirm the
+    # day/unblock it, not just widen hours).
+    "DAY_BLOCKED_OR_OFF",
     "OUTSIDE_WORKING_HOURS",
     "DRIVE_TIME_UNKNOWN",
     "NO_FREE_SLOT",
@@ -476,6 +483,15 @@ HAS_TEST_REASON = "HAS_TEST"
 # suggestion (SPEC §8, added 2026-11-30) -- a manual removal, never something the solver itself
 # decides, so it's deliberately excluded from UNSCHEDULED_REASONS above.
 REMOVED_TO_COMPACT_DAY_REASON = "REMOVED_TO_COMPACT_DAY"
+
+# Also not part of the cascade, and not a solver decision at all (added 2026-12-13, instructor
+# report): main.py overrides the solver's own NO_AVAILABILITY to this, after the fact, only
+# when the instructor turned off *every* window a student submitted on the Requests screen
+# (session.disabled_windows) -- an intentional exclusion (e.g. the student already got a lesson
+# outside the system this week), not a scheduling failure. Shown in its own collapsed group,
+# never counted in the Review screen's failure banner/count (SPEC §7/§8). `NO_AVAILABILITY`
+# itself stays reserved for a student who truly submitted zero windows.
+MANUALLY_REMOVED_REASON = "MANUALLY_REMOVED"
 
 
 @dataclass(frozen=True)

@@ -1226,6 +1226,55 @@ def test_review_reports_extension_hints_key(monkeypatch):
     assert review["extension_hints_status"] == "done"
 
 
+def test_manually_disabling_every_window_reclassifies_no_availability(monkeypatch):
+    """SPEC §7/§8 (added 2026-12-13, instructor report): turning off every window a student
+    submitted on the Requests screen is an intentional exclusion, not a scheduling failure --
+    the solver itself only ever sees the already-filtered `_effective_parsed()`, so main.py
+    overrides its own NO_AVAILABILITY after the fact, by student ID, using the raw (pre-
+    disable) `session.parsed` plus `session.disabled_windows`."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    assert client.post(
+        "/api/requests/S2/windows/0/toggle", json={"enabled": False},
+    ).status_code == 200
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    review = client.get("/api/review").json()
+    by_student = {item["student_id"]: item for item in review["unscheduled"]}
+    assert by_student["S2"]["reason"] == "MANUALLY_REMOVED"
+    assert "S2" not in {lesson["student_id"] for lesson in review["lessons"]}
+
+
+def test_a_student_with_no_submitted_windows_keeps_no_availability(monkeypatch):
+    """The other half of the same split: a student who never offered a window at all (nothing
+    to turn off) must stay NO_AVAILABILITY, not be mistaken for a manual exclusion."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address a"),
+            Student(id="S2", name="B", row=3, windows=(), home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    review = client.get("/api/review").json()
+    by_student = {item["student_id"]: item for item in review["unscheduled"]}
+    assert by_student["S2"]["reason"] == "NO_AVAILABILITY"
+
+
 def test_extension_hint_apply_widens_hours_and_resolves(monkeypatch):
     """End-to-end: S2 only offers a window entirely after the day's working hours end -- the
     real trial resolve behind extension_hints finds widening the day lets S2 in too, and

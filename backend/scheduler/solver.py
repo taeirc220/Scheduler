@@ -557,6 +557,26 @@ def _blocked_by_unknown_drive_time(
     return any_candidate and any_blocked_option and not any_clear_option
 
 
+def _day_closure_note(day: int, settings: Settings) -> str | None:
+    """SPEC §7 (added 2026-12-13, instructor report): why `day` has no usable working hours at
+    all this week, for `DAY_BLOCKED_OR_OFF`'s detail -- `None` if the day is open at all (even
+    narrowly; that's the ordinary OUTSIDE_WORKING_HOURS case, not this one). Two distinct
+    causes, since the fix differs: the day simply isn't worked this week at all (Saturday
+    always, or Friday when not enabled) vs. a worked day whose entire span the instructor
+    blocked out for this run (§5.1's blocked ranges) -- told apart by probing every grid point
+    in the day's own span, same probe style as `_allowed_domain`."""
+    hours = settings.hours_for(day)
+    if hours is None:
+        return "שאינו יום עבודה השבוע"
+    step = settings.time_step_minutes
+    if all(
+        any(b.start < v + step and v < b.end for b in hours.blocked)
+        for v in range(hours.earliest_start, hours.latest_end, step)
+    ):
+        return "שחסום השבוע"
+    return None
+
+
 def _unscheduled_reason_for_student(
     student: Student,
     settings: Settings,
@@ -636,6 +656,19 @@ def _unscheduled_reason_for_student(
                     return code, r.split(":", 1)[1]
     # Every remaining option produced a real candidate (legal, long enough, verified), but none
     # reached the model (`has_model_candidate` is False): every one failed on working hours.
+    # DAY_BLOCKED_OR_OFF (added 2026-12-13): a specialisation of the above, only when every one
+    # of this student's own candidate days has no usable hours at all this week (not merely a
+    # window narrower than the hours that are open) -- told apart since the fix is different.
+    days = {c.day for c in real_candidates}
+    closure_notes = {day: note for day in days if (note := _day_closure_note(day, settings))}
+    if days and len(closure_notes) == len(days):
+        if len(closure_notes) == 1:
+            (day, note), = closure_notes.items()
+            return "DAY_BLOCKED_OR_OFF", f"זמין רק ביום {DAY_NAMES[day]}, {note}"
+        joined = " וגם ".join(
+            f"יום {DAY_NAMES[day]} ({closure_notes[day]})" for day in sorted(closure_notes)
+        )
+        return "DAY_BLOCKED_OR_OFF", f"זמין רק ב{joined}"
     return "OUTSIDE_WORKING_HOURS", f"זמין רק ב{_candidates_window_summary(real_candidates)}"
 
 

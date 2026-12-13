@@ -26,6 +26,7 @@ import {
   type ReviewLesson,
   type SolveStatus,
   type StudentRequest,
+  type UnscheduledItem,
 } from '../api'
 import {
   CheckIcon, ClockIcon, LinkIcon, LockIcon, MoveIcon, SwapIcon, TrashIcon, UnlockIcon,
@@ -33,7 +34,7 @@ import {
 } from '../Icon'
 import { DAY_LABELS, LESSON_TYPE_LABELS, PLACE_LABELS, drivingTestLabel, minutesToTimeInput, studentLabel, timeInputToMinutes } from '../labels'
 import ProgressBar from '../ProgressBar'
-import { reasonLabel } from '../reasonLabels'
+import { groupLabel } from '../reasonLabels'
 import { ruleIssueLabel } from '../ruleIssueLabels'
 import { solveErrorMessage } from '../solveErrorLabels'
 import StudentName from '../StudentName'
@@ -815,11 +816,24 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
 
   // SPEC §6.x: a driving-test student with no regular lessons isn't a scheduling failure --
   // named in the tests section instead, never counted here (SPEC §6.6's banner included).
+  // SPEC §7/§8 (added 2026-12-13, instructor report): MANUALLY_REMOVED (every window turned
+  // off on the Requests screen) is an intentional exclusion, not a failure -- shown in its own
+  // collapsed group below instead, never counted in the banner or this list.
   // "חובה לשבץ" (SPEC §6.2) failures surface first -- the forced student the instructor most
   // needs to notice and act on, not buried in an alphabetical/solve-order list.
   const failures = [...review.unscheduled]
-    .filter((item) => item.reason !== 'HAS_TEST')
+    .filter((item) => item.reason !== 'HAS_TEST' && item.reason !== 'MANUALLY_REMOVED')
     .sort((a, b) => Number(b.must_schedule) - Number(a.must_schedule))
+  const manuallyRemoved = review.unscheduled.filter((item) => item.reason === 'MANUALLY_REMOVED')
+  // Grouped by reason (SPEC §7/§8, added 2026-12-13), cascade order preserved since `failures`
+  // is already in solve order -- must-schedule students stay first within their own group too,
+  // since they were already sorted first above.
+  const failureGroups: { reason: string; items: UnscheduledItem[] }[] = []
+  for (const item of failures) {
+    const group = failureGroups.find((g) => g.reason === item.reason)
+    if (group) group.items.push(item)
+    else failureGroups.push({ reason: item.reason, items: [item] })
+  }
 
   return (
     <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -954,14 +968,15 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
       )}
 
       {failures.length > 0 && (
-        <div className="banner banner-danger">
-          <WarningIcon />
-          <div>
-            <strong>{failures.length} תלמידים ללא שיעור השבוע: </strong>
-            {failures
-              .map((item) => `${studentLabel(item.student_id, studentNames[item.student_id])} (${reasonLabel(item.reason)})`)
-              .join(', ')}
-          </div>
+        <div
+          className="banner banner-danger"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <WarningIcon />
+            <strong>{failures.length} תלמידים ללא שיעור השבוע</strong>
+          </span>
+          <a href="#unscheduled-list">לרשימה המלאה ↓</a>
         </div>
       )}
 
@@ -1074,30 +1089,65 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
           )
         })}
 
-      {failures.length > 0 && (
-        <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <h3 style={{ fontSize: 16, fontWeight: 700 }}>תלמידים ללא שיעור ({failures.length})</h3>
-          <ul style={{ margin: 0, paddingInlineStart: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {failures.map((item) => (
-              <li key={item.student_id}>
-                {item.must_schedule && (
-                  <strong style={{ color: 'var(--color-danger)' }}>⚠ חובה לשבץ -- לא שובץ: </strong>
-                )}
-                <StudentName id={item.student_id} names={studentNames} /> --{' '}
-                {reasonLabel(item.reason)}
-                {item.detail && ` (${item.detail})`}
-                <br />
-                <AddLessonForm
-                  studentId={item.student_id}
-                  student={studentsById[item.student_id]}
-                  studentNames={studentNames}
-                  dayOrder={dayOrder}
-                  disabled={resolving}
-                  onChanged={setReview}
-                />
-              </li>
-            ))}
-          </ul>
+      {(failures.length > 0 || manuallyRemoved.length > 0) && (
+        <section id="unscheduled-list" className="card" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+          <h3 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>תלמידים ללא שיעור ({failures.length})</h3>
+          {failureGroups.map((group) => (
+            <div key={group.reason} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <h4 style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>
+                {groupLabel(group.reason)} ({group.items.length})
+              </h4>
+              <table className="app-table">
+                <thead>
+                  <tr>
+                    <th>תלמיד/ה</th>
+                    <th>פירוט</th>
+                    <th>הוספת שיעור</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {group.items.map((item) => (
+                    <tr
+                      key={item.student_id}
+                      style={item.must_schedule ? { background: 'var(--color-danger-tint)' } : undefined}
+                    >
+                      <td>
+                        {item.must_schedule && (
+                          <strong style={{ color: 'var(--color-danger)' }}>⚠ חובה לשבץ -- </strong>
+                        )}
+                        <StudentName id={item.student_id} names={studentNames} />
+                      </td>
+                      <td>{item.detail || '--'}</td>
+                      <td>
+                        <AddLessonForm
+                          studentId={item.student_id}
+                          student={studentsById[item.student_id]}
+                          studentNames={studentNames}
+                          dayOrder={dayOrder}
+                          disabled={resolving}
+                          onChanged={setReview}
+                        />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ))}
+          {manuallyRemoved.length > 0 && (
+            <details>
+              <summary style={{ cursor: 'pointer', fontWeight: 700, fontSize: 14 }}>
+                {groupLabel('MANUALLY_REMOVED')} ({manuallyRemoved.length})
+              </summary>
+              <ul style={{ margin: '8px 0 0', paddingInlineStart: 20 }}>
+                {manuallyRemoved.map((item) => (
+                  <li key={item.student_id}>
+                    <StudentName id={item.student_id} names={studentNames} />
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
         </section>
       )}
     </section>

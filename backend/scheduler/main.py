@@ -26,6 +26,7 @@ from scheduler.lesson_type_prefs import save_lesson_type_modes
 from scheduler.messages import build_student_message, whatsapp_link
 from scheduler.models import (
     DAY_HEADERS,
+    MANUALLY_REMOVED_REASON,
     REMOVED_TO_COMPACT_DAY_REASON,
     DayHours,
     DrivingTest,
@@ -880,6 +881,21 @@ def _effective_parsed() -> ParseResult:
     return ParseResult(students=students, issues=session.parsed.issues)
 
 
+def _manually_removed_student_ids() -> set[str]:
+    """SPEC §7/§8 (added 2026-12-13, instructor report): a student counts as manually removed
+    from this week's scheduling only if the instructor turned off *every* window they
+    submitted on the Requests screen -- not simply a student who never submitted one (that
+    stays `NO_AVAILABILITY`). Reads `session.parsed` (raw, pre-disable), not
+    `_effective_parsed()`, since the latter has already dropped the disabled windows entirely."""
+    if session.parsed is None:
+        return set()
+    return {
+        s.id for s in session.parsed.students
+        if s.windows
+        and all((s.id, index) in session.disabled_windows for index in range(len(s.windows)))
+    }
+
+
 def _schedule_has_rule_violations(
     schedule: Schedule, parsed: ParseResult, settings: Settings,
     travel_minutes: TravelMinutes | None, driving_tests: tuple[DrivingTest, ...] = (),
@@ -1117,6 +1133,22 @@ def _run_solve(
             time.monotonic() - session.solve_started_at
             if session.solve_started_at is not None else None
         )
+        # SPEC §7/§8 (added 2026-12-13, instructor report): a student the instructor manually
+        # excluded (every window turned off on the Requests screen) is an intentional decision,
+        # not a scheduling failure -- override the solver's own NO_AVAILABILITY after the fact
+        # (the solver itself only ever sees the already-filtered `_effective_parsed()`, so it
+        # can't tell "submitted nothing" from "turned everything off" apart on its own).
+        manually_removed = _manually_removed_student_ids()
+        if manually_removed:
+            session.solve_result = replace(
+                session.solve_result,
+                unscheduled=tuple(
+                    replace(item, reason=MANUALLY_REMOVED_REASON, detail="")
+                    if item.student_id in manually_removed and item.reason == "NO_AVAILABILITY"
+                    else item
+                    for item in session.solve_result.unscheduled
+                ),
+            )
         # "What if" hints (SPEC §7/§9, redone 2026-12-13): a handful of real trial resolves
         # (widened day hours, a lesson-type switch) against the actual input -- `solve_status`
         # is already "done" above, so the Review screen shows the real schedule immediately and
