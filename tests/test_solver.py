@@ -1152,10 +1152,11 @@ def test_extension_hint_empty_when_nothing_is_blocked_by_working_hours():
     assert hints == []
 
 
-def test_extension_hint_skipped_when_the_baseline_solve_already_took_too_long():
-    # A safety net (SPEC §11): each trial is a full, unshortened solve -- on a roster expensive
-    # enough that the real solve's own deterministic time already exceeds the cap, hints are
-    # skipped outright rather than multiplying that cost by every trial tried.
+def test_extension_hint_calls_on_hint_as_soon_as_each_one_is_found():
+    # SPEC §9 (added 2026-12-13, real-week report): each trial is now a quick, hinted
+    # stage-1-only re-solve (no more baseline-deterministic-time skip, since the cost no longer
+    # scales with the real solve's own roster size) -- `on_hint` fires per hint, not only once
+    # every trial has run, so a caller can show hints progressively.
     settings = _settings(working_hours={0: DayHours(8 * 60, 9 * 60)})
     s1 = _student("S1", [Window(0, 8 * 60, 9 * 60, (HOME,))])
     s2 = _student("S2", [Window(0, 10 * 60, 11 * 60, (HOME,))])
@@ -1164,17 +1165,15 @@ def test_extension_hint_skipped_when_the_baseline_solve_already_took_too_long():
     })
     result = solve(_parsed(s1, s2), settings, _fixed_travel(0), locations)
     assert _reasons(result) == [("S2", "OUTSIDE_WORKING_HOURS")]
-    expensive_result = dataclasses.replace(
-        result,
-        deterministic_time_used=(
-            scheduler.solver._EXTENSION_HINT_MAX_BASELINE_DETERMINISTIC_SECONDS + 1.0
-        ),
-    )
 
+    seen = []
     hints = scheduler.solver.extension_hints(
-        expensive_result, _parsed(s1, s2), settings, _fixed_travel(0), locations,
+        result, _parsed(s1, s2), settings, _fixed_travel(0), locations,
+        on_hint=seen.append,
     )
-    assert hints == []
+    assert seen == list(hints)
+    assert len(hints) == 1
+    assert hints[0].newly_scheduled == ("S2",)
 
 
 def test_fully_scheduled_student_has_no_unscheduled_entry():

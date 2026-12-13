@@ -1755,16 +1755,18 @@ _EXTENSION_HINT_DAY_FLOOR = 7 * 60  # 07:00 -- instructor decision (2026-12-13, 
 _EXTENSION_HINT_DAY_CEILING = 20 * 60  # 20:00 -- same decision, for the end of the day.
 _MAX_EXTENSION_HINTS = 3  # "show the best few" (2026-12-13, real-week report) -- ranked by how
                            # many students a trial resolve actually added, most first.
-_EXTENSION_HINT_MAX_BASELINE_DETERMINISTIC_SECONDS = 20.0  # safety net (2026-12-13): each trial
-    # is a full, unshortened solve() call against the real input, so its own cost scales with
-    # roster size the same way the real solve's did -- fine for a small real week (the
-    # instructor's own report: this feature's whole premise, "solves in under a minute," and
-    # up to ~15 trials at that speed is still a short wait), but a much bigger roster (e.g. the
-    # 25-student test fixture, which alone can take 90+ wall-clock seconds for *one* tier) would
-    # multiply that by every trial tried, unboundedly. Skipping hints entirely once the real
-    # solve's own deterministic time already exceeds this is the same kind of layered safety net
-    # already used elsewhere (SPEC §11) -- better to show no hints on a big roster than to turn
-    # every solve into a many-minutes-longer one.
+_EXTENSION_HINT_TRIAL_WALL_CLOCK_CAP_SECONDS = 8.0  # Redone 2026-12-13 (real-week report): the
+    # first version ran each trial as a full, unshortened `solve()` call, gated behind a
+    # baseline-deterministic-time safety net -- harmless on the small real week this feature was
+    # designed around, but a real Sun-Thu week's own solve routinely takes 3-8 minutes, so that
+    # gate ended up skipping hints almost every time they'd actually matter. Each trial is now a
+    # single, *hinted* stage-1-only re-solve, warm-started from the real schedule already shown
+    # (`single_variant_hint`) and capped at this many wall-clock seconds per CP-SAT call
+    # (`single_variant_wall_clock_cap`) regardless of roster size -- the warm start means most
+    # tiers converge near-instantly anyway, this is just the ceiling. No baseline-time gate is
+    # needed any more: the cost no longer scales with the real solve's own roster size, only with
+    # how many trials there are, which `_MAX_EXTENSION_HINTS`-many widened-hours/type-switch
+    # candidates already bounds on its own.
 
 
 @dataclass(frozen=True)
@@ -1795,6 +1797,7 @@ def extension_hints(
     internal_tests: tuple[InternalTest, ...] = (),
     internal_test_meeting_point: Location | None = None,
     fairness_boost_by_student: dict[str, float] | None = None,
+    on_hint: Callable[[ExtensionHint], None] | None = None,
 ) -> list[ExtensionHint]:
     """"What if" hints (SPEC §7/§9, redone 2026-12-13, real-week report): the first version only
     ever considered `OUTSIDE_WORKING_HOURS` students and only ever widened a day's hours exactly
@@ -1805,19 +1808,17 @@ def extension_hints(
     switch at all. This version tries a handful of concrete changes -- each day's hours widened
     just enough for that day's unscheduled students (clamped to `_EXTENSION_HINT_DAY_FLOOR`/
     `_EXTENSION_HINT_DAY_CEILING`), and each DOUBLE_ONLY/TRANSITIONING unscheduled student
-    switched to STANDARD for this week only -- and evaluates each with a real `solve()` call
-    against the actual input, keeping only the ones that actually schedule at least one more
-    student than today's real result. Never a new rule: every trial is a full, ordinary solve,
-    same as the real one, just with one input changed."""
+    switched to STANDARD for this week only -- and evaluates each with a real, but quick and
+    hinted, stage-1-only re-solve against the actual input (warm-started from `result`'s own
+    schedule, capped at `_EXTENSION_HINT_TRIAL_WALL_CLOCK_CAP_SECONDS` -- see that constant),
+    keeping only the ones that actually schedule at least one more student than today's real
+    result. Never a new rule: every trial is a real resolve, just a short, hinted one, with one
+    input changed. `on_hint`, if given, fires as soon as each hint is found (not just once at
+    the end) -- the caller (`main._run_solve`) uses this to let the Review screen show hints
+    progressively while the rest keep computing in the background, instead of an all-or-nothing
+    wait for every trial to finish."""
     unscheduled_ids = frozenset(u.student_id for u in result.unscheduled)
     if not unscheduled_ids:
-        return []
-    if result.deterministic_time_used > _EXTENSION_HINT_MAX_BASELINE_DETERMINISTIC_SECONDS:
-        logging.info(
-            "extension_hints skipped: baseline deterministic time %.1fs exceeds the %.1fs "
-            "safety cap for this roster size",
-            result.deterministic_time_used, _EXTENSION_HINT_MAX_BASELINE_DETERMINISTIC_SECONDS,
-        )
         return []
     baseline_ids = frozenset(lesson.student_id for lesson in result.schedule.lessons)
     students_by_id = {s.id: s for s in parsed.students}
@@ -1871,15 +1872,21 @@ def extension_hints(
             trial_parsed, trial_settings, travel_minutes, location_for,
             driving_tests=driving_tests, fairness_boost_by_student=fairness_boost_by_student,
             internal_tests=internal_tests, internal_test_meeting_point=internal_test_meeting_point,
+            single_variant_hint=tuple(result.schedule.lessons),
+            single_variant_wall_clock_cap=_EXTENSION_HINT_TRIAL_WALL_CLOCK_CAP_SECONDS,
+            stage1_only=True,
         )
         newly_scheduled = tuple(sorted(
             {lesson.student_id for lesson in trial_result.schedule.lessons} - baseline_ids
         ))
         if newly_scheduled:
-            hints.append(ExtensionHint(
+            hint = ExtensionHint(
                 kind=kind, day=day, earliest_start=earliest_start, latest_end=latest_end,
                 student_id=student_id, newly_scheduled=newly_scheduled,
-            ))
+            )
+            hints.append(hint)
+            if on_hint is not None:
+                on_hint(hint)
 
     hints.sort(key=lambda h: len(h.newly_scheduled), reverse=True)
     return hints[:_MAX_EXTENSION_HINTS]
@@ -2144,6 +2151,7 @@ def _solve_stage1(
     single_variant_hint: tuple[Lesson, ...] | None = None,
     single_variant_floor: int | None = None,
     single_variant_wall_clock_cap: float | None = None,
+    skip_remaining_tiers: bool = False,
     driving_tests: tuple[DrivingTest, ...] = (),
     internal_tests: tuple[InternalTest, ...] = (),
     internal_test_meeting_point: Location | None = None,
@@ -2163,7 +2171,10 @@ def _solve_stage1(
     five tiers, so the loser's tiers 2-4 were pure waste that starved the winner's own tiers 2-4
     of budget (measured: neither variant ever got past tier 1 within a 60s-per-variant budget).
     `on_tier_done` only fires for tiers after the fairness split, since a mid-fairness-tier
-    checkpoint can't yet say which variant will win."""
+    checkpoint can't yet say which variant will win. `skip_remaining_tiers` (added 2026-12-13,
+    for `solve()`'s `stage1_only`) stops right after the fairness tier -- only meaningful
+    together with `single_variant_hint`, since otherwise there's no single winner yet to stop
+    on."""
     # Local import: greedy.py imports from this module (build_candidates etc.), so importing it
     # back at module level would be circular -- deferred here instead.
     from scheduler.greedy import greedy_solve
@@ -2368,10 +2379,13 @@ def _solve_stage1(
         chosen = hinted if hinted_score > unhinted_score else unhinted
 
     _t6 = time.monotonic()
-    if chosen.used_greedy_floor or chosen.result.tiers_completed == 0:
-        # Either greedy's own schedule stands as-is (no CP-SAT fairness solution to continue
-        # from), or the fairness tier itself found nothing at all -- either way, there is no
-        # winner's model worth spending the rest of the budget on.
+    if skip_remaining_tiers or chosen.used_greedy_floor or chosen.result.tiers_completed == 0:
+        # Either the caller only wants the fairness tier's own result (extension_hints' quick
+        # trials, SPEC §9, added 2026-12-13: one capped CP-SAT call is enough to know who a
+        # change would newly schedule, without spending six more tiers refining a result that
+        # gets thrown away either way), greedy's own schedule stands as-is (no CP-SAT fairness
+        # solution to continue from), or the fairness tier itself found nothing at all -- either
+        # way, there is no winner's model worth spending the rest of the budget on.
         final_result = chosen.result
         if chosen.result.tiers_completed == 0:
             # Bug found 2026-12-08 (surfaced by tightening the fairness tier's own wall-clock
@@ -2494,17 +2508,18 @@ def _solve_stage1(
             worst_gap=max(chosen.result.worst_gap, rest.worst_gap),
             last_good_solver=rest.last_good_solver if rest.tiers_completed > 0 else None,
         )
+    skipped_rest = (
+        skip_remaining_tiers or chosen.used_greedy_floor or chosen.result.tiers_completed == 0
+    )
     _t7 = time.monotonic()
     logging.info(
         "stage 1 remaining tiers (winner only): %.1fs, %d tiers",
-        _t7 - _t6, 0 if chosen.used_greedy_floor or chosen.result.tiers_completed == 0
-        else rest.tiers_completed,
+        _t7 - _t6, 0 if skipped_rest else rest.tiers_completed,
     )
 
     # Report the total work across both fairness runs plus the winner's continuation -- that's
     # the real cost of this fix, and the caller (solve()'s `deterministic_time_used`) should
     # reflect it.
-    skipped_rest = chosen.used_greedy_floor or chosen.result.tiers_completed == 0
     greedy_variants_time = (
         0.0 if fast_single_variant
         else unhinted.result.deterministic_time_used + hinted.result.deterministic_time_used
@@ -2774,6 +2789,19 @@ def _solve_stage2(
             if chained:
                 leg_terms = []
                 for combo, p_option, c_option in combos:
+                    # Same-place handover, re-found 2026-12-13 (the test fixture's own flaky
+                    # H2_CHAIN_AT_SAME_PLACE, intermittent only because option re-pick is a
+                    # genuine CP-SAT decision): stage 1's `chain_ok = False` guard (2026-11-30)
+                    # only ever ruled this out for the exact candidate pair it fixed the chain
+                    # on -- option re-pick can still swap either side to a sibling whose place
+                    # happens to coincide with the other's, and nothing here stopped the model
+                    # from picking that free (0-minute) combo for an already-chained pair, which
+                    # is exactly the handover `_is_handover`/H2_CHAIN_AT_SAME_PLACE forbids.
+                    # Forced off here the same way stage 1 forces `chain_ok = False`.
+                    if p_option.drop.key == c_option.pickup.key:
+                        if not isinstance(combo, int):
+                            model.Add(combo == 0)
+                        continue
                     leg = _chain_leg(p_option, c_option, settings, travel_minutes)
                     if leg is None:
                         leg = settings.transfer_max_minutes + 1  # forces this combo off below
@@ -3065,6 +3093,8 @@ def solve(
     driving_tests: tuple[DrivingTest, ...] = (),
     fairness_boost_by_student: dict[str, float] | None = None,
     single_variant_hint: tuple[Lesson, ...] | None = None,
+    single_variant_wall_clock_cap: float | None = None,
+    stage1_only: bool = False,
     internal_tests: tuple[InternalTest, ...] = (),
     internal_test_meeting_point: Location | None = None,
     reflow_sink: dict | None = None,
@@ -3099,7 +3129,15 @@ def solve(
     `single_variant_hint`, when given directly (bypassing the above), is for
     `repair_cost_aware_result`'s own short, bounded re-solves: stage 1 warm-starts from it and
     runs no legacy solve of its own at all -- the repair pass already compares its own
-    before/after score, so it needs neither a floor nor a safety net here."""
+    before/after score, so it needs neither a floor nor a safety net here.
+
+    `single_variant_wall_clock_cap` and `stage1_only` (added 2026-12-13, for `extension_hints`'
+    quick "what if" trials): only meaningful together with `single_variant_hint`. The cap bounds
+    every stage 1 tier's own real wall-clock time (not just a deterministic-time budget share,
+    which a warm-started tier can still spend in full trying to prove optimality); `stage1_only`
+    skips stage 2 entirely and returns stage 1's own schedule verbatim -- a trial only needs to
+    know who gets newly scheduled, which stage 1 alone already decides (stage 2 only upgrades/
+    re-times what stage 1 already picked, never adds or drops a student)."""
     parsed = _parsed_without_test_followups(parsed, driving_tests)
     students_by_id = {s.id: s for s in parsed.students}
 
@@ -3243,7 +3281,9 @@ def solve(
         stage1_result, winning, chain_resolved, stage1_nodes, used_greedy_floor = _solve_stage1(
             parsed, settings, travel_minutes, location_for, all_locked,
             on_tier_done=stage1_checkpoint, fairness_boost_by_student=fairness_boost_by_student,
-            single_variant_hint=single_variant_hint, driving_tests=driving_tests,
+            single_variant_hint=single_variant_hint,
+            single_variant_wall_clock_cap=single_variant_wall_clock_cap,
+            skip_remaining_tiers=stage1_only, driving_tests=driving_tests,
             internal_tests=internal_tests, internal_test_meeting_point=internal_test_meeting_point,
         )
         if stage1_result.tiers_completed == 0 and not winning:
@@ -3253,12 +3293,17 @@ def solve(
             raise RuntimeError("stage 1 (fairness tier) found no schedule at all")
 
         _stage1_done = time.monotonic()
-        lessons, stage2_nonreproducible = _solve_stage2(
-            winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
-            students_by_id, fairness_boost_by_student,
-            time_budget_seconds=settings.solver_time_limit_seconds
-            - stage1_result.deterministic_time_used,
-        )
+        if stage1_only:
+            locked_indices = {idx for idx, node in enumerate(stage1_nodes) if node.locked}
+            lessons = _lessons_from_stage1(winning, chain_resolved, locked_indices)
+            stage2_nonreproducible = False
+        else:
+            lessons, stage2_nonreproducible = _solve_stage2(
+                winning, chain_resolved, stage1_nodes, settings, travel_minutes, location_for,
+                students_by_id, fairness_boost_by_student,
+                time_budget_seconds=settings.solver_time_limit_seconds
+                - stage1_result.deterministic_time_used,
+            )
         lessons = [lesson for lesson in lessons if lesson.lesson_type != LessonType.TEST]
         _stage2_done = time.monotonic()
         logging.info(

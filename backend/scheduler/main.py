@@ -1120,11 +1120,25 @@ def _run_solve(
         # "What if" hints (SPEC §7/§9, redone 2026-12-13): a handful of real trial resolves
         # (widened day hours, a lesson-type switch) against the actual input -- `solve_status`
         # is already "done" above, so the Review screen shows the real schedule immediately and
-        # these just fill in a little later, in this same background thread.
-        session.extension_hints = tuple(extension_hints(
-            session.solve_result, parsed, settings, travel_minutes, week.location_for,
-            driving_tests, internal_tests, meeting_point, fairness_boost_by_student,
-        ))
+        # these just fill in a little later, in this same background thread. `extension_hints_
+        # status` lets it show a "מחפש הצעות לשיפור..." note while that keeps running, and each
+        # hint is appended to `session.extension_hints` as its own trial finishes (`on_hint`),
+        # not only once every trial is done -- a slow trial no longer hides an earlier one's
+        # already-found hint. A failure here must never flip the already-"done" solve to
+        # "error" -- the real schedule is valid and shown either way; hints are a bonus.
+        session.extension_hints_status = "computing"
+        try:
+            session.extension_hints = tuple(extension_hints(
+                session.solve_result, parsed, settings, travel_minutes, week.location_for,
+                driving_tests, internal_tests, meeting_point, fairness_boost_by_student,
+                on_hint=lambda hint: setattr(
+                    session, "extension_hints", (*session.extension_hints, hint),
+                ),
+            ))
+        except Exception:
+            logging.exception("extension_hints failed unexpectedly")
+        finally:
+            session.extension_hints_status = "done"
     except GeoError as exc:
         session.solve_error = exc.category  # never the exception's own text (CLAUDE.md)
         session.solve_status = "error"
@@ -1162,6 +1176,8 @@ def _start_solve_thread(locked_lessons: tuple[Lesson, ...] = (),
     session.solve_started_at = time.monotonic()
     session.solve_wall_seconds = None
     session.schedule_outdated = False  # a fresh solve, against current inputs, starts here
+    session.extension_hints = ()
+    session.extension_hints_status = "idle"
     session.solve_thread = threading.Thread(
         target=_run_solve,
         args=(parsed, settings, places, locked_lessons, week_routing, driving_tests,
@@ -1694,6 +1710,7 @@ def review() -> dict:
             }
             for hint in session.extension_hints
         ],
+        "extension_hints_status": session.extension_hints_status,
     }
 
 

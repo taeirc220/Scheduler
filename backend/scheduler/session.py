@@ -215,6 +215,13 @@ class Session:
     # would fit if that day's hours were widened just enough for them. Computed once right
     # after a successful solve, like `missing_travel_pairs`; cleared on every fresh upload/solve.
     extension_hints: tuple = ()
+    # "computing"/"done" (SPEC §9, added 2026-12-13): the real solve already shows `solve_status
+    # == "done"` before this starts (hints are found in the same background thread, after)-- this
+    # is just so the Review screen can show "מחפש הצעות לשיפור..." while they're still being
+    # searched, instead of a silent empty list that looks like "there are none." `extension_hints`
+    # itself fills in progressively (each hint appended as its own trial finishes), not only once
+    # every trial is done.
+    extension_hints_status: str = "idle"
     # Eager geocoding right after upload (SPEC §8, H5): every home's and every distinct school/
     # mall text's resolution, with repair state -- the detail week_routing's own location_for
     # doesn't expose. week_routing.location_for reads live from these same two dicts, so a
@@ -279,6 +286,7 @@ class Session:
         self.week_routing = None
         self.missing_travel_pairs = 0
         self.extension_hints = ()
+        self.extension_hints_status = "idle"
         self.home_resolutions = {}
         self.place_resolutions = {}
         self.geocoding_error = None

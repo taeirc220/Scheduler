@@ -645,6 +645,19 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
     })
   }, [])
 
+  // "What if" hints keep computing in the background after the real solve is already shown
+  // (SPEC §9, added 2026-12-13) -- poll while still "computing" so a hint appears as soon as its
+  // own trial finishes, instead of only on the next unrelated refresh.
+  useEffect(() => {
+    if (review?.extension_hints_status !== 'computing') return undefined
+    const timer = setInterval(() => {
+      getReview().then((result) => {
+        if (!isError(result)) setReview(result)
+      })
+    }, 1500)
+    return () => clearInterval(timer)
+  }, [review?.extension_hints_status])
+
   async function handleResolve() {
     if (anyActionRunning) return // no double-click: a run is already in flight
     setResolving(true)
@@ -889,6 +902,13 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
           <WarningIcon />
           זמן נסיעה לא ידוע עבור {review.missing_travel_pairs} צירופי מוצא-יעד -- ייתכן שחלק
           מהשיבוצים שסומנו כ"אין מקום פנוי" הם בעצם חוסר במידע, לא חוסר מקום אמיתי.
+        </p>
+      )}
+
+      {review.extension_hints_status === 'computing' && (
+        <p role="status" style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, color: 'var(--color-text-muted)' }}>
+          <ClockIcon />
+          מחפש הצעות לשיפור...
         </p>
       )}
 

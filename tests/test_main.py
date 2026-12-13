@@ -1211,13 +1211,19 @@ def test_review_reports_missing_travel_pairs(monkeypatch):
 
 def test_review_reports_extension_hints_key(monkeypatch):
     """Plumbing only (the hint logic itself is unit-tested in test_solver.py): a solve with
-    nothing blocked by working hours reports an empty list, not a missing key."""
+    nothing blocked by working hours reports an empty list, not a missing key. SPEC §9 (added
+    2026-12-13): `extension_hints_status` must settle at "done" once the background thread
+    finishes computing them (`solve_status` itself turns "done" before that, see
+    `test_extension_hint_apply_widens_hours_and_resolves`'s own `solve_thread.join`)."""
     monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
     monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
     _set_minimal_ready_session()
     client.post("/api/solve")
     _wait_for_solve()
-    assert client.get("/api/review").json()["extension_hints"] == []
+    session.solve_thread.join(timeout=30)
+    review = client.get("/api/review").json()
+    assert review["extension_hints"] == []
+    assert review["extension_hints_status"] == "done"
 
 
 def test_extension_hint_apply_widens_hours_and_resolves(monkeypatch):

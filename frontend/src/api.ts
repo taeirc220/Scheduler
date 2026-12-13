@@ -665,6 +665,7 @@ export interface ReviewData extends SolveResultSummary {
   break_suggestion_undo_available: boolean
   missing_travel_pairs: number
   extension_hints: ExtensionHint[]
+  extension_hints_status: 'idle' | 'computing' | 'done'
 }
 
 export interface ExtensionHint {
