@@ -404,20 +404,49 @@ function ResolvedRow({ title, detail, onReopen }: {
   )
 }
 
+const MEETING_POINT_KEY = '__meeting_point__'
+
+interface WizardItem {
+  kind: 'place' | 'home'
+  key: string // place text (or MEETING_POINT_KEY), or student_id
+}
+
+function itemKeyOf(item: WizardItem): string {
+  return `${item.kind}:${item.key}`
+}
+
+function isItemResolved(item: WizardItem, status: LocationsStatus): boolean {
+  if (item.kind === 'home') {
+    const home = status.students.find((s) => s.student_id === item.key)?.home
+    return home === null || home === undefined || !homeNeedsRepair(home)
+  }
+  if (item.key === MEETING_POINT_KEY) return status.meeting_point?.status === 'verified'
+  for (const student of status.students) {
+    for (const place of student.places) {
+      if (place.text === item.key) return place.status === 'verified'
+    }
+  }
+  return true
+}
+
 interface LocationsRepairProps {
   onStatus?: (status: LocationsStatus) => void
   studentNames: Record<string, string>
 }
 
+/** A step-by-step wizard (SPEC §2/§8 redesign, 2026-12-13, instructor report): one item (a
+ * place, or a student's home) at a time, centred, instead of one long list -- places first
+ * (fixed once, rarely appear again), then student homes. Confirming, skipping, or choosing an
+ * already-resolved item's "שינוי" all advance automatically; "הקודם" goes back. The item order
+ * is captured once, in `itemsRef`, the same stability reason the old list-based version's
+ * "seen" sets existed for -- `status` itself only reflects the *current* state, which shrinks
+ * as items get fixed and would make the step count drift as the instructor works through it. */
 function LocationsRepair({ onStatus, studentNames }: LocationsRepairProps) {
   const [status, setStatus] = useState<LocationsStatus | null>(null)
   const [loadError, setLoadError] = useState('')
-  // SPEC's redesign: the progress line ("2 מתוך 3 טופלו") and the places/students split both
-  // need a *stable* list of what originally needed attention, captured once -- `status` itself
-  // only ever reflects the *current* state, which shrinks as items get fixed and would make
-  // both the denominator and the section membership drift as the instructor works through them.
-  const seenHomeIds = useRef<Set<string>>(new Set())
-  const seenPlaceTexts = useRef<Set<string>>(new Set())
+  const itemsRef = useRef<WizardItem[]>([])
+  const seenKeysRef = useRef<Set<string>>(new Set())
+  const [stepIndex, setStepIndex] = useState(0)
   const [reopened, setReopened] = useState<Set<string>>(new Set())
 
   useEffect(() => {
@@ -434,9 +463,21 @@ function LocationsRepair({ onStatus, studentNames }: LocationsRepairProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  function handleUpdated(updated: LocationsStatus) {
+  function handleUpdated(item: WizardItem, updated: LocationsStatus) {
+    const wasResolved = status !== null && isItemResolved(item, status)
     setStatus(updated)
     onStatus?.(updated)
+    if (!wasResolved && isItemResolved(item, updated)) {
+      setStepIndex((i) => Math.min(i + 1, itemsRef.current.length))
+    }
+  }
+
+  function goNext() {
+    setStepIndex((i) => Math.min(i + 1, itemsRef.current.length))
+  }
+
+  function goBack() {
+    setStepIndex((i) => Math.max(i - 1, 0))
   }
 
   function reopen(key: string) {
@@ -455,31 +496,37 @@ function LocationsRepair({ onStatus, studentNames }: LocationsRepairProps) {
     return null
   }
 
-  // Every unresolved place text right now, deduped across students (SPEC's redesign: "place
-  // items separated from student homes, since they're fixed once and rarely appear" -- the old
-  // per-student rendering showed the same unresolved school once per student referencing it).
+  // Every place text right now, deduped across students (the old per-student rendering showed
+  // the same unresolved school once per student referencing it).
   const placesByText = new Map<string, PlaceStatus>()
   for (const student of status.students) {
     for (const place of student.places) placesByText.set(place.text, place)
   }
-  const MEETING_POINT_KEY = '__meeting_point__'
   if (status.meeting_point) placesByText.set(MEETING_POINT_KEY, status.meeting_point)
 
-  const unresolvedHomeIds = new Set(
-    status.students.filter((s) => homeNeedsRepair(s.home)).map((s) => s.student_id),
-  )
-  const unresolvedPlaceTexts = new Set(
-    [...placesByText.entries()].filter(([, p]) => p.status !== 'verified').map(([key]) => key),
-  )
+  // Grow the stable item order with anything that currently needs attention and wasn't seen
+  // before -- covers the very first load and (rare) a place/home that newly needs attention
+  // later. Places first, then homes, matching the order they were first discovered within each
+  // group (a later re-render never reorders an already-placed item).
+  for (const [key, place] of placesByText) {
+    if (place.status === 'verified') continue
+    const item: WizardItem = { kind: 'place', key }
+    if (!seenKeysRef.current.has(itemKeyOf(item))) {
+      seenKeysRef.current.add(itemKeyOf(item))
+      itemsRef.current.push(item)
+    }
+  }
+  for (const student of status.students) {
+    if (!homeNeedsRepair(student.home)) continue
+    const item: WizardItem = { kind: 'home', key: student.student_id }
+    if (!seenKeysRef.current.has(itemKeyOf(item))) {
+      seenKeysRef.current.add(itemKeyOf(item))
+      itemsRef.current.push(item)
+    }
+  }
 
-  // Grow the "ever seen" sets with anything currently unresolved that wasn't seen before --
-  // covers both the very first load and (rare) a place/home that newly needs attention later.
-  for (const id of unresolvedHomeIds) seenHomeIds.current.add(id)
-  for (const key of unresolvedPlaceTexts) seenPlaceTexts.current.add(key)
-
-  const total = seenHomeIds.current.size + seenPlaceTexts.current.size
-  const remaining = unresolvedHomeIds.size + unresolvedPlaceTexts.size
-  const done = total - remaining
+  const items = itemsRef.current
+  const total = items.length
 
   if (total === 0) {
     return (
@@ -492,85 +539,94 @@ function LocationsRepair({ onStatus, studentNames }: LocationsRepairProps) {
 
   const studentsById = new Map(status.students.map((s) => [s.student_id, s]))
 
+  function itemTitle(item: WizardItem): string {
+    if (item.kind === 'home') return studentNames[item.key] ?? item.key
+    if (item.key === MEETING_POINT_KEY) return 'נקודת מפגש לטסט פנימי'
+    return placesByText.get(item.key)?.text ?? item.key
+  }
+
+  if (stepIndex >= total) {
+    const fixed = items.filter((item) => isItemResolved(item, status))
+    const notFixed = items.filter((item) => !isItemResolved(item, status))
+    return (
+      <section style={{ display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 560, margin: '0 auto' }}>
+        <h3 style={{ fontSize: 16, fontWeight: 700, textAlign: 'center' }}>סיכום בדיקת כתובות ומקומות</h3>
+        {fixed.length > 0 && (
+          <p className="banner banner-success">
+            <CheckIcon /> {fixed.length} פריטים אומתו: {fixed.map(itemTitle).join(', ')}
+          </p>
+        )}
+        {notFixed.length > 0 && (
+          <p className="banner banner-warning">
+            <WarningIcon /> {notFixed.length} פריטים לא טופלו: {notFixed.map(itemTitle).join(', ')}
+          </p>
+        )}
+        <button type="button" className="btn btn-text btn-sm" style={{ margin: '0 auto' }} onClick={() => setStepIndex(0)}>
+          חזרה לבדיקה
+        </button>
+      </section>
+    )
+  }
+
+  const current = items[stepIndex]
+  const resolved = isItemResolved(current, status)
+  const showReopened = reopened.has(itemKeyOf(current))
+
   return (
-    <section style={{ display: 'flex', flexDirection: 'column', gap: 32 }}>
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 20, maxWidth: 560, margin: '0 auto' }}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
           <h3 style={{ fontSize: 16, fontWeight: 700 }}>בדיקת כתובות ומקומות</h3>
           <span style={{ fontSize: 14, fontWeight: 600, color: 'var(--color-text-muted)' }}>
-            {done} מתוך {total} טופלו
+            {stepIndex + 1} מתוך {total}
           </span>
         </div>
         <div style={{ height: 8, borderRadius: 999, background: 'var(--color-border)', overflow: 'hidden' }}>
           <div
             style={{
-              width: `${total ? (done / total) * 100 : 0}%`, height: '100%',
+              width: `${((stepIndex + 1) / total) * 100}%`, height: '100%',
               background: 'var(--color-success)', transition: 'width 0.2s',
             }}
           />
         </div>
       </div>
 
-      {seenPlaceTexts.current.size > 0 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <h4 className="field-label" style={{ margin: 0, fontSize: 13 }}>
-            מקומות קבועים (בתי ספר, קניון) — {seenPlaceTexts.current.size}
-          </h4>
-          {[...seenPlaceTexts.current].map((key) => {
-            const place = placesByText.get(key)
-            if (!place) return null
-            const label = key === MEETING_POINT_KEY ? 'נקודת מפגש לטסט פנימי' : undefined
-            const resolved = place.status === 'verified'
-            if (resolved && !reopened.has(key)) {
-              return (
-                <ResolvedRow
-                  key={key}
-                  title={label ?? place.text}
-                  detail={label ? place.text : (place.kind === 'SCHOOL' ? 'בית ספר' : 'קניון')}
-                  onReopen={() => reopen(key)}
-                />
-              )
-            }
-            return (
-              <div key={key} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {label && <h5 style={{ margin: 0, fontSize: 15 }}>{label}</h5>}
-                <PlaceRepair place={place} onUpdated={handleUpdated} label={label} />
-              </div>
-            )
-          })}
-        </div>
+      <h4 style={{ margin: 0, fontSize: 17, textAlign: 'center' }}>
+        {current.kind === 'home'
+          ? <StudentName id={current.key} names={studentNames} />
+          : itemTitle(current)}
+      </h4>
+
+      {resolved && !showReopened ? (
+        <ResolvedRow
+          title={itemTitle(current)}
+          detail={current.kind === 'home'
+            ? homeDisplayAddress(studentsById.get(current.key)!.home!)
+            : (current.key === MEETING_POINT_KEY
+              ? placesByText.get(current.key)!.text
+              : (placesByText.get(current.key)!.kind === 'SCHOOL' ? 'בית ספר' : 'קניון'))}
+          onReopen={() => reopen(itemKeyOf(current))}
+        />
+      ) : current.kind === 'home' ? (
+        <HomeRepair
+          studentId={current.key} home={studentsById.get(current.key)!.home!}
+          onUpdated={(updated) => handleUpdated(current, updated)}
+        />
+      ) : (
+        <PlaceRepair
+          place={placesByText.get(current.key)!} onUpdated={(updated) => handleUpdated(current, updated)}
+          label={current.key === MEETING_POINT_KEY ? 'נקודת מפגש לטסט פנימי' : undefined}
+        />
       )}
 
-      {seenHomeIds.current.size > 0 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <h4 className="field-label" style={{ margin: 0, fontSize: 13 }}>
-            כתובות בית של תלמידים — {seenHomeIds.current.size}
-          </h4>
-          {[...seenHomeIds.current].map((studentId) => {
-            const home = studentsById.get(studentId)?.home
-            if (!home) return null
-            const resolved = HOME_OK_STATUSES.includes(home.status)
-            if (resolved && !reopened.has(studentId)) {
-              return (
-                <ResolvedRow
-                  key={studentId}
-                  title={studentNames[studentId] ?? studentId}
-                  detail={homeDisplayAddress(home)}
-                  onReopen={() => reopen(studentId)}
-                />
-              )
-            }
-            return (
-              <div key={studentId} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <h5 style={{ margin: 0, fontSize: 15 }}>
-                  <StudentName id={studentId} names={studentNames} />
-                </h5>
-                <HomeRepair studentId={studentId} home={home} onUpdated={handleUpdated} />
-              </div>
-            )
-          })}
-        </div>
-      )}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <button type="button" className="btn btn-secondary btn-sm" disabled={stepIndex === 0} onClick={goBack}>
+          הקודם
+        </button>
+        <button type="button" className="btn btn-text btn-sm" onClick={goNext}>
+          {resolved ? 'הבא' : 'דלג לעת עתה'}
+        </button>
+      </div>
     </section>
   )
 }

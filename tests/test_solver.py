@@ -1006,7 +1006,7 @@ def test_window_too_short_detail_names_the_lesson_type_and_stage():
     assert "כפול" in detail and "שלב" in detail
 
 
-def test_extension_hint_names_a_student_who_would_fit_if_hours_widened():
+def test_extension_hint_names_a_student_a_real_trial_resolve_actually_adds():
     # S1 (08:00-09:00) fits the day's one hour of working hours; S2 only offers 10:00-11:00,
     # entirely outside them -- but would chain cleanly right after S1 at zero travel time.
     settings = _settings(working_hours={0: DayHours(8 * 60, 9 * 60)})
@@ -1022,9 +1022,73 @@ def test_extension_hint_names_a_student_who_would_fit_if_hours_widened():
         result, _parsed(s1, s2), settings, _fixed_travel(0), locations,
     )
     assert len(hints) == 1
+    assert hints[0].kind == "later_end"
     assert hints[0].day == 0
-    assert hints[0].student_ids == ("S2",)
+    assert hints[0].newly_scheduled == ("S2",)
     assert hints[0].latest_end >= 11 * 60
+    assert hints[0].earliest_start == 8 * 60  # the start bound is untouched by this trial
+
+
+def test_extension_hint_offers_an_earlier_start_as_its_own_separate_trial():
+    # Symmetric case: S2 only offers 07:00-08:00, before the day's 08:00 start (and still within
+    # the 07:00 floor) -- a separate "earlier_start" trial, never combined with "later_end".
+    settings = _settings(working_hours={0: DayHours(8 * 60, 9 * 60)})
+    s1 = _student("S1", [Window(0, 8 * 60, 9 * 60, (HOME,))])
+    s2 = _student("S2", [Window(0, 7 * 60, 8 * 60, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    result = solve(_parsed(s1, s2), settings, _fixed_travel(0), locations)
+    assert _reasons(result) == [("S2", "OUTSIDE_WORKING_HOURS")]
+
+    hints = scheduler.solver.extension_hints(
+        result, _parsed(s1, s2), settings, _fixed_travel(0), locations,
+    )
+    assert len(hints) == 1
+    assert hints[0].kind == "earlier_start"
+    assert hints[0].day == 0
+    assert hints[0].newly_scheduled == ("S2",)
+    assert hints[0].earliest_start <= 7 * 60
+    assert hints[0].latest_end == 9 * 60  # the end bound is untouched by this trial
+
+
+def test_extension_hint_day_widening_never_goes_past_the_07_to_20_clamp():
+    # S2 only offers 05:00-06:00 -- earlier than the 07:00 floor, so the trial clamps to 07:00
+    # and S2 still isn't scheduled (the hint is dropped, not reported with a false promise).
+    settings = _settings(working_hours={0: DayHours(8 * 60, 9 * 60)})
+    s1 = _student("S1", [Window(0, 8 * 60, 9 * 60, (HOME,))])
+    s2 = _student("S2", [Window(0, 5 * 60, 6 * 60, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    result = solve(_parsed(s1, s2), settings, _fixed_travel(0), locations)
+    assert _reasons(result) == [("S2", "OUTSIDE_WORKING_HOURS")]
+
+    hints = scheduler.solver.extension_hints(
+        result, _parsed(s1, s2), settings, _fixed_travel(0), locations,
+    )
+    assert hints == []
+
+
+def test_extension_hint_switches_a_double_only_student_to_standard_for_this_week():
+    # S1's only window is 70 minutes -- too short for DOUBLE (80 min) but enough for STANDARD
+    # (60 min). DOUBLE_ONLY leaves them WINDOW_TOO_SHORT; the trial switches them to
+    # STANDARD_ONLY for this resolve only and finds they fit.
+    settings = _settings()
+    s1 = _student(
+        "S1", [Window(0, 480, 550, (HOME,))], lesson_type_mode=LessonTypeMode.DOUBLE_ONLY,
+    )
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    result = solve(_parsed(s1), settings, _fixed_travel(0), locations)
+    assert _reasons(result) == [("S1", "WINDOW_TOO_SHORT")]
+
+    hints = scheduler.solver.extension_hints(
+        result, _parsed(s1), settings, _fixed_travel(0), locations,
+    )
+    assert len(hints) == 1
+    assert hints[0].kind == "lesson_type_switch"
+    assert hints[0].student_id == "S1"
+    assert hints[0].newly_scheduled == ("S1",)
 
 
 def test_fit_check_true_when_a_slot_exists_but_was_never_picked():
@@ -1084,6 +1148,31 @@ def test_extension_hint_empty_when_nothing_is_blocked_by_working_hours():
 
     hints = scheduler.solver.extension_hints(
         result, _parsed(student), settings, _fixed_travel(0), _locations({}),
+    )
+    assert hints == []
+
+
+def test_extension_hint_skipped_when_the_baseline_solve_already_took_too_long():
+    # A safety net (SPEC §11): each trial is a full, unshortened solve -- on a roster expensive
+    # enough that the real solve's own deterministic time already exceeds the cap, hints are
+    # skipped outright rather than multiplying that cost by every trial tried.
+    settings = _settings(working_hours={0: DayHours(8 * 60, 9 * 60)})
+    s1 = _student("S1", [Window(0, 8 * 60, 9 * 60, (HOME,))])
+    s2 = _student("S2", [Window(0, 10 * 60, 11 * 60, (HOME,))])
+    locations = _locations({
+        ("S1", HOME): _verified(HOME, ":S1"), ("S2", HOME): _verified(HOME, ":S2"),
+    })
+    result = solve(_parsed(s1, s2), settings, _fixed_travel(0), locations)
+    assert _reasons(result) == [("S2", "OUTSIDE_WORKING_HOURS")]
+    expensive_result = dataclasses.replace(
+        result,
+        deterministic_time_used=(
+            scheduler.solver._EXTENSION_HINT_MAX_BASELINE_DETERMINISTIC_SECONDS + 1.0
+        ),
+    )
+
+    hints = scheduler.solver.extension_hints(
+        expensive_result, _parsed(s1, s2), settings, _fixed_travel(0), locations,
     )
     assert hints == []
 

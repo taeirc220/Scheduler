@@ -124,6 +124,12 @@ class Session:
     lesson_type_modes: dict[str, LessonTypeMode] = field(
         default_factory=lambda: load_lesson_type_modes(LESSON_TYPE_MODES_FILE),
     )
+    # A "what if" extension hint's lesson-type switch, applied (SPEC §7/§9, added 2026-12-13):
+    # unlike lesson_type_modes above, this is this week's own override only -- never saved to
+    # LESSON_TYPE_MODES_FILE, never remembered next week. Takes priority over lesson_type_modes
+    # in main.py's _effective_parsed(). Session-only like must_schedule_students above -- starts
+    # empty each week, cleared by reset().
+    lesson_type_week_overrides: dict[str, LessonTypeMode] = field(default_factory=dict)
     # Cross-week fairness rotation state (SPEC §6.2, added 2026-11-16): like
     # lesson_type_modes above, loaded at startup, saved on every change, and NOT cleared by
     # reset() -- it tracks missed weeks across uploads, not this week's own input.
@@ -249,6 +255,7 @@ class Session:
         self.validation_acknowledged = False
         self.disabled_windows = set()
         self.must_schedule_students = set()
+        self.lesson_type_week_overrides = {}
         self.max_sessions_per_week = {}
         self.blocked_ranges = {}
         self.working_hours_confirmed = False

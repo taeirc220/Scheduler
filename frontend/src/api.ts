@@ -558,6 +558,11 @@ export function getSolveStatus(): Promise<SolveStatus> {
   return fetch('/api/solve/status').then(asJson<SolveStatus>)
 }
 
+export function applyExtensionHint(index: number): Promise<ApiResult<SolveStatus>> {
+  return fetch(`/api/review/extension-hints/${index}/apply`, { method: 'POST' })
+    .then(asJsonOrError<SolveStatus>)
+}
+
 // --- Review (SPEC §2 step 6, §8) --------------------------------------------------------------
 
 export interface ReviewLesson {
@@ -656,10 +661,12 @@ export interface ReviewData extends SolveResultSummary {
 }
 
 export interface ExtensionHint {
-  day: number
-  earliest_start: number
-  latest_end: number
-  student_ids: string[]
+  kind: 'earlier_start' | 'later_end' | 'lesson_type_switch'
+  day: number | null
+  earliest_start: number | null
+  latest_end: number | null
+  student_id: string | null
+  newly_scheduled: string[]
 }
 
 // Plain-string error codes the edit endpoints raise directly (main.py), outside rules.validate()

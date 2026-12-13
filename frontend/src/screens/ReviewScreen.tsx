@@ -3,6 +3,7 @@ import { useEffect } from 'react'
 import {
   acceptBreakSuggestion,
   addLesson,
+  applyExtensionHint,
   changeLessonType,
   deleteLesson,
   exportWorkbook,
@@ -17,6 +18,7 @@ import {
   undoBreakSuggestion,
   type BreakSuggestion,
   type DrivingTest,
+  type ExtensionHint,
   type ReviewData,
   type ReviewLesson,
   type SolveStatus,
@@ -465,6 +467,18 @@ function AddLessonForm({
   )
 }
 
+function extensionHintText(hint: ExtensionHint, studentNames: Record<string, string>): string {
+  const names = hint.newly_scheduled.map((id) => studentLabel(id, studentNames[id])).join(', ')
+  if (hint.kind === 'lesson_type_switch' && hint.student_id !== null) {
+    return `שיעור וחצי במקום שיעור כפול ל${studentLabel(hint.student_id, studentNames[hint.student_id])} ` +
+      `השבוע יכניס גם את ${names}.`
+  }
+  if (hint.day === null || hint.earliest_start === null || hint.latest_end === null) return ''
+  return hint.kind === 'later_end'
+    ? `הארכת יום ${DAY_LABELS[hint.day]} עד ${minutesToTimeInput(hint.latest_end)} תכניס לסידור גם את ${names}.`
+    : `הקדמת תחילת יום ${DAY_LABELS[hint.day]} ל-${minutesToTimeInput(hint.earliest_start)} תכניס לסידור גם את ${names}.`
+}
+
 function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps) {
   const studentsById: Record<string, StudentRequest> = Object.fromEntries(
     students.map((s) => [s.id, s]),
@@ -524,6 +538,48 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
                   .join(', ')}`
               : 'השיבוץ מחדש הסתיים בהצלחה.',
           )
+        }
+      } else if (status.status === 'timeout') {
+        setActionError('השיבוץ מחדש נמשך זמן רב מהצפוי ונעצר. השיבוץ הקודם נשאר בתוקף.')
+      } else {
+        setActionError(
+          status.error ? solveErrorMessage(status.error) : 'תקלה בשיבוץ מחדש. השיבוץ הקודם נשאר בתוקף.',
+        )
+      }
+    } catch {
+      setActionError('תקלת תקשורת עם השרת')
+    } finally {
+      setResolving(false)
+      setResolveStatus(null)
+    }
+  }
+
+  async function handleApplyExtensionHint(index: number) {
+    if (anyActionRunning) return
+    setResolving(true)
+    setActionError('')
+    setResolveNotice('')
+    setResolveStatus(null)
+    try {
+      const started = await applyExtensionHint(index)
+      if (isError(started)) {
+        setActionError(started.error)
+        return
+      }
+      let status = started
+      setResolveStatus(status)
+      while (status.status === 'running') {
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        status = await getSolveStatus()
+        setResolveStatus(status)
+      }
+      if (status.status === 'done') {
+        const result = await getReview()
+        if (isError(result)) {
+          setActionError(result.error)
+        } else {
+          setReview(result)
+          setResolveNotice('השינוי הוחל והשיבוץ מחדש הסתיים בהצלחה.')
         }
       } else if (status.status === 'timeout') {
         setActionError('השיבוץ מחדש נמשך זמן רב מהצפוי ונעצר. השיבוץ הקודם נשאר בתוקף.')
@@ -697,12 +753,19 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
         </p>
       )}
 
-      {review.extension_hints.map((hint) => (
-        <p key={hint.day} role="status" className="banner banner-info">
-          אם יום {DAY_LABELS[hint.day]} יוארך ל-{minutesToTimeInput(hint.earliest_start)}–
-          {minutesToTimeInput(hint.latest_end)}, אפשר לשבץ גם את:{' '}
-          {hint.student_ids.map((id) => studentLabel(id, studentNames[id])).join(', ')}.
-        </p>
+      {review.extension_hints.map((hint, index) => (
+        <div
+          key={index} role="status" className="banner banner-info"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}
+        >
+          <span>{extensionHintText(hint, studentNames)}</span>
+          <button
+            type="button" className="btn btn-secondary btn-sm" disabled={anyActionRunning}
+            onClick={() => void handleApplyExtensionHint(index)}
+          >
+            החל ושבץ מחדש
+          </button>
+        </div>
       ))}
 
       {review.outdated && (

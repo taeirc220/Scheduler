@@ -1220,6 +1220,50 @@ def test_review_reports_extension_hints_key(monkeypatch):
     assert client.get("/api/review").json()["extension_hints"] == []
 
 
+def test_extension_hint_apply_widens_hours_and_resolves(monkeypatch):
+    """End-to-end: S2 only offers a window entirely after the day's working hours end -- the
+    real trial resolve behind extension_hints finds widening the day lets S2 in too, and
+    applying that hint actually widens the session's own hours and re-solves with both in."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=480, end=540, places=(Place.HOME,)),),
+                    home_address="address a"),
+            Student(id="S2", name="B", row=3,
+                    windows=(Window(day=0, start=600, end=660, places=(Place.HOME,)),),
+                    home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(480, 540)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    session.solve_thread.join(timeout=30)  # extension_hints runs after solve_status="done"
+    hints = client.get("/api/review").json()["extension_hints"]
+    assert len(hints) == 1
+    assert hints[0]["newly_scheduled"] == ["S2"]
+
+    client.post("/api/review/extension-hints/0/apply")
+    _wait_for_solve()
+    session.solve_thread.join(timeout=30)
+    after = client.get("/api/review").json()
+    assert {lesson["student_id"] for lesson in after["lessons"]} == {"S1", "S2"}
+    assert session.default_working_hours[0].end >= 660
+
+
+def test_extension_hint_apply_rejects_an_out_of_range_index():
+    session.reset()
+    assert client.post("/api/review/extension-hints/0/apply").status_code == 404
+
+
 def test_fit_check_endpoint_through_the_full_solve_api(monkeypatch):
     """End-to-end: two students who both only ever want the exact same single slot, so the
     loser has no slot even alone (fit_check must say so), plus the two read-only error cases."""

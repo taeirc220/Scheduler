@@ -852,10 +852,13 @@ def remove_internal_test(index: int) -> dict:
 def _effective_parsed() -> ParseResult:
     """This week's parsed students with any instructor-disabled window removed (SPEC §2) --
     a disabled window never reaches candidate generation, same as if never offered -- and each
-    student's `lesson_type_mode` (SPEC §5.1/§6.3) applied from the session. Also merges in any
-    walk-in driving-test students (SPEC §6.5, 2026-11-25) -- never part of the uploaded roster
-    itself (session.parsed), so every other caller that reads session.parsed.students directly
-    (the Requests screen's own list, the fairness rotation) stays roster-only, unaffected."""
+    student's `lesson_type_mode` (SPEC §5.1/§6.3) applied from the session:
+    `lesson_type_week_overrides` (a "what if" extension hint's lesson-type switch, SPEC §7/§9,
+    this week only) takes priority over `lesson_type_modes` (the weeks-long saved stage). Also
+    merges in any walk-in driving-test students (SPEC §6.5, 2026-11-25) -- never part of the
+    uploaded roster itself (session.parsed), so every other caller that reads session.parsed
+    .students directly (the Requests screen's own list, the fairness rotation) stays
+    roster-only, unaffected."""
     students = [
         replace(
             s,
@@ -863,7 +866,9 @@ def _effective_parsed() -> ParseResult:
                 w for index, w in enumerate(s.windows)
                 if (s.id, index) not in session.disabled_windows
             ),
-            lesson_type_mode=session.lesson_type_modes.get(s.id, LessonTypeMode.STANDARD_ONLY),
+            lesson_type_mode=session.lesson_type_week_overrides.get(
+                s.id, session.lesson_type_modes.get(s.id, LessonTypeMode.STANDARD_ONLY),
+            ),
             must_schedule=s.id in session.must_schedule_students,
             max_sessions_per_week=session.max_sessions_per_week.get(s.id, 1),
         )
@@ -1085,12 +1090,13 @@ def _run_solve(
             time.monotonic() - session.solve_started_at
             if session.solve_started_at is not None else None
         )
-        # "What if" hints (SPEC §7/§9, 2026-12-11, instructor report): a handful of small probe
-        # solves against the schedule just found, locked as-is -- cheap, so safe to run on every
-        # solve, not gated behind a separate button.
+        # "What if" hints (SPEC §7/§9, redone 2026-12-13): a handful of real trial resolves
+        # (widened day hours, a lesson-type switch) against the actual input -- `solve_status`
+        # is already "done" above, so the Review screen shows the real schedule immediately and
+        # these just fill in a little later, in this same background thread.
         session.extension_hints = tuple(extension_hints(
             session.solve_result, parsed, settings, travel_minutes, week.location_for,
-            driving_tests,
+            driving_tests, internal_tests, meeting_point, fairness_boost_by_student,
         ))
     except GeoError as exc:
         session.solve_error = exc.category  # never the exception's own text (CLAUDE.md)
@@ -1651,14 +1657,42 @@ def review() -> dict:
         "missing_travel_pairs": session.missing_travel_pairs,
         "extension_hints": [
             {
+                "kind": hint.kind,
                 "day": hint.day,
                 "earliest_start": hint.earliest_start,
                 "latest_end": hint.latest_end,
-                "student_ids": list(hint.student_ids),
+                "student_id": hint.student_id,
+                "newly_scheduled": list(hint.newly_scheduled),
             }
             for hint in session.extension_hints
         ],
     }
+
+
+@app.post("/api/review/extension-hints/{index}/apply")
+def apply_extension_hint(index: int) -> dict:
+    """SPEC §7/§9 (added 2026-12-13): one-click "החל ושבץ מחדש" for a "what if" hint -- applies
+    the exact change that hint's own trial resolve used (a day's widened hours, confirmed on
+    the spot since the instructor just chose it; or a lesson-type switch for this week only,
+    `lesson_type_week_overrides`) and starts a real solve with it, through the same gates and
+    background job `start_solve()` already uses. The stale hint list is cleared immediately --
+    it described the *previous* schedule's gaps, not whatever this new solve finds."""
+    if not 0 <= index < len(session.extension_hints):
+        raise HTTPException(status_code=404, detail="HINT_NOT_FOUND")
+    hint = session.extension_hints[index]
+    session.extension_hints = ()
+    if hint.kind == "lesson_type_switch":
+        session.lesson_type_week_overrides[hint.student_id] = LessonTypeMode.STANDARD_ONLY
+    elif hint.day == 5:  # Friday has its own toggle/hours, not default_working_hours
+        session.friday_enabled = True
+        session.friday_hours = WorkingRange(hint.earliest_start, hint.latest_end)
+        session.working_hours_confirmed = True
+    else:
+        session.default_working_hours[hint.day] = WorkingRange(
+            hint.earliest_start, hint.latest_end,
+        )
+        session.working_hours_confirmed = True
+    return start_solve()
 
 
 @app.get("/api/review/unscheduled/{student_id}/fit-check")

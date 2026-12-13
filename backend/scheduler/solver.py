@@ -1748,18 +1748,41 @@ _EXTENSION_HINT_PROBE_SECONDS = 3.0  # same quick-feasibility budget as `_MUST_S
                                       # cheap to prove feasible or infeasible this fast.
 
 
+_EXTENSION_HINT_DAY_FLOOR = 7 * 60  # 07:00 -- instructor decision (2026-12-13, real-week
+                                     # report): a widening hint never proposes starting the day
+                                     # earlier than this, however early an unscheduled student's
+                                     # own window reaches.
+_EXTENSION_HINT_DAY_CEILING = 20 * 60  # 20:00 -- same decision, for the end of the day.
+_MAX_EXTENSION_HINTS = 3  # "show the best few" (2026-12-13, real-week report) -- ranked by how
+                           # many students a trial resolve actually added, most first.
+_EXTENSION_HINT_MAX_BASELINE_DETERMINISTIC_SECONDS = 20.0  # safety net (2026-12-13): each trial
+    # is a full, unshortened solve() call against the real input, so its own cost scales with
+    # roster size the same way the real solve's did -- fine for a small real week (the
+    # instructor's own report: this feature's whole premise, "solves in under a minute," and
+    # up to ~15 trials at that speed is still a short wait), but a much bigger roster (e.g. the
+    # 25-student test fixture, which alone can take 90+ wall-clock seconds for *one* tier) would
+    # multiply that by every trial tried, unboundedly. Skipping hints entirely once the real
+    # solve's own deterministic time already exceeds this is the same kind of layered safety net
+    # already used elsewhere (SPEC §11) -- better to show no hints on a big roster than to turn
+    # every solve into a many-minutes-longer one.
+
+
 @dataclass(frozen=True)
 class ExtensionHint:
-    """A "what if" hint (SPEC §7/§9, added 2026-12-11, instructor report): students who are
-    unscheduled only because a day's working hours (H6) stop short of their own offered window,
-    but a real probe solve -- the current schedule locked exactly as solved (H4), that day's
-    hours widened just enough, the rest of §6 (H1-H8) still fully enforced -- found a slot for.
-    Never auto-applied: the instructor decides whether to actually widen the day."""
+    """A "what if" hint (SPEC §7/§9, added 2026-12-11, redone 2026-12-13 after the first real
+    multi-day week showed the original version far too narrow -- see `extension_hints`).
+    `kind` is `"earlier_start"`/`"later_end"` (that one day's own hours widened to `earliest_
+    start`/`latest_end`) or `"lesson_type_switch"` (`student_id`'s stage switched to STANDARD
+    for this week only). `newly_scheduled` is who the trial resolve actually added versus the
+    real schedule -- never a theoretical "might fit", since this hint *is* a real resolve.
+    Never auto-applied: the instructor decides, one click, via the Review screen."""
 
-    day: int
-    earliest_start: int
-    latest_end: int
-    student_ids: tuple[str, ...]
+    kind: str
+    newly_scheduled: tuple[str, ...]
+    day: int | None = None
+    earliest_start: int | None = None
+    latest_end: int | None = None
+    student_id: str | None = None
 
 
 def extension_hints(
@@ -1769,86 +1792,97 @@ def extension_hints(
     travel_minutes: TravelMinutes,
     location_for: LocationFor,
     driving_tests: tuple[DrivingTest, ...] = (),
+    internal_tests: tuple[InternalTest, ...] = (),
+    internal_test_meeting_point: Location | None = None,
+    fairness_boost_by_student: dict[str, float] | None = None,
 ) -> list[ExtensionHint]:
-    """One `ExtensionHint` per working day that has `OUTSIDE_WORKING_HOURS` unscheduled
-    students (SPEC §7) who would provably fit if that day's hours were widened just enough for
-    them -- checked via `_build_stage1_model`, the same model stage 1 itself uses, never a new
-    rule. Cheap by construction: every already-scheduled lesson is locked exactly as solved
-    (H4), so each probe only ever decides the handful of candidates for that one day's targets."""
-    outside_hours_ids = frozenset(
-        u.student_id for u in result.unscheduled if u.reason == "OUTSIDE_WORKING_HOURS"
-    )
-    if not outside_hours_ids:
+    """"What if" hints (SPEC §7/§9, redone 2026-12-13, real-week report): the first version only
+    ever considered `OUTSIDE_WORKING_HOURS` students and only ever widened a day's hours exactly
+    to their own window, checked by a cheap probe -- on a real multi-day week it found nothing,
+    because most of that week's unscheduled students were classified under other reasons (the
+    probe approach can't tell whether widening hours frees up room *indirectly*, only whether a
+    student's own candidate directly needs it) and the probe never considered the lesson-type
+    switch at all. This version tries a handful of concrete changes -- each day's hours widened
+    just enough for that day's unscheduled students (clamped to `_EXTENSION_HINT_DAY_FLOOR`/
+    `_EXTENSION_HINT_DAY_CEILING`), and each DOUBLE_ONLY/TRANSITIONING unscheduled student
+    switched to STANDARD for this week only -- and evaluates each with a real `solve()` call
+    against the actual input, keeping only the ones that actually schedule at least one more
+    student than today's real result. Never a new rule: every trial is a full, ordinary solve,
+    same as the real one, just with one input changed."""
+    unscheduled_ids = frozenset(u.student_id for u in result.unscheduled)
+    if not unscheduled_ids:
         return []
+    if result.deterministic_time_used > _EXTENSION_HINT_MAX_BASELINE_DETERMINISTIC_SECONDS:
+        logging.info(
+            "extension_hints skipped: baseline deterministic time %.1fs exceeds the %.1fs "
+            "safety cap for this roster size",
+            result.deterministic_time_used, _EXTENSION_HINT_MAX_BASELINE_DETERMINISTIC_SECONDS,
+        )
+        return []
+    baseline_ids = frozenset(lesson.student_id for lesson in result.schedule.lessons)
+    students_by_id = {s.id: s for s in parsed.students}
 
-    by_day: dict[int, list[Candidate]] = defaultdict(list)
-    for student in parsed.students:
-        if student.id not in outside_hours_ids:
+    trials: list[tuple[str, int | None, int | None, int | None, str | None, ParseResult,
+                       Settings]] = []
+    for day, hours in sorted(settings.working_hours.items()):
+        earlier_wanted = [
+            w.start for sid in unscheduled_ids for w in students_by_id[sid].windows
+            if w.day == day and w.start < hours.earliest_start
+        ]
+        later_wanted = [
+            w.end for sid in unscheduled_ids for w in students_by_id[sid].windows
+            if w.day == day and w.end > hours.latest_end
+        ]
+        if earlier_wanted:
+            new_start = max(_EXTENSION_HINT_DAY_FLOOR, min(earlier_wanted))
+            if new_start < hours.earliest_start:
+                widened = dict(settings.working_hours)
+                widened[day] = dataclass_replace(hours, earliest_start=new_start)
+                trials.append((
+                    "earlier_start", day, new_start, hours.latest_end, None, parsed,
+                    dataclass_replace(settings, working_hours=widened),
+                ))
+        if later_wanted:
+            new_end = min(_EXTENSION_HINT_DAY_CEILING, max(later_wanted))
+            if new_end > hours.latest_end:
+                widened = dict(settings.working_hours)
+                widened[day] = dataclass_replace(hours, latest_end=new_end)
+                trials.append((
+                    "later_end", day, hours.earliest_start, new_end, None, parsed,
+                    dataclass_replace(settings, working_hours=widened),
+                ))
+
+    for sid in sorted(unscheduled_ids):
+        student = students_by_id.get(sid)
+        if student is None or student.lesson_type_mode == LessonTypeMode.STANDARD_ONLY:
             continue
-        for option in student.options:
-            for lesson_type in _lesson_types_for_student(
-                student, (LessonType.STANDARD, LessonType.DOUBLE),
-            ):
-                classified = _classify_option(
-                    option, lesson_type, settings, location_for, student,
-                )
-                if isinstance(classified, Candidate):
-                    by_day[classified.day].append(classified)
-
-    max_sessions_by_student = {s.id: s.max_sessions_per_week for s in parsed.students}
-    transitioning_ids = frozenset(
-        s.id for s in parsed.students if s.lesson_type_mode == LessonTypeMode.TRANSITIONING
-    )
-    test_session_counts = {
-        _test_sentinel_id(test): len(test.student_ids) for test in driving_tests
-    }
+        switched_students = [
+            dataclass_replace(s, lesson_type_mode=LessonTypeMode.STANDARD_ONLY) if s.id == sid
+            else s for s in parsed.students
+        ]
+        trials.append((
+            "lesson_type_switch", None, None, None, sid,
+            dataclass_replace(parsed, students=switched_students), settings,
+        ))
 
     hints: list[ExtensionHint] = []
-    for day, day_candidates in sorted(by_day.items()):
-        current = settings.working_hours.get(day)
-        if current is None:
-            continue
-        extended_start = min([current.earliest_start] + [c.earliest_start for c in day_candidates])
-        extended_end = max(
-            [current.latest_end] + [c.latest_start + c.duration for c in day_candidates],
+    for kind, day, earliest_start, latest_end, student_id, trial_parsed, trial_settings in trials:
+        trial_result = solve(
+            trial_parsed, trial_settings, travel_minutes, location_for,
+            driving_tests=driving_tests, fairness_boost_by_student=fairness_boost_by_student,
+            internal_tests=internal_tests, internal_test_meeting_point=internal_test_meeting_point,
         )
-        if extended_start == current.earliest_start and extended_end == current.latest_end:
-            continue  # already covered -- these students have some other blocker, not H6
-        extended_hours = dict(settings.working_hours)
-        extended_hours[day] = dataclass_replace(
-            current, earliest_start=extended_start, latest_end=extended_end,
-        )
-        extended_settings = dataclass_replace(settings, working_hours=extended_hours)
-        target_ids = frozenset(c.student_id for c in day_candidates)
-        extended_candidates = build_candidates(parsed, extended_settings, location_for)
-
-        def probe(
-            ids: frozenset[str], candidates: list[Candidate] = extended_candidates,
-            day_settings: Settings = extended_settings,
-        ) -> bool:
-            if not ids:
-                return False
-            model, *_ = _build_stage1_model(
-                candidates, day_settings, travel_minutes,
-                result.schedule.lessons, must_schedule_hard_ids=ids,
-                test_session_counts=test_session_counts,
-                max_sessions_by_student=max_sessions_by_student,
-                transitioning_student_ids=transitioning_ids,
-            )
-            probe_solver = cp_model.CpSolver()
-            _configure_determinism(probe_solver, _EXTENSION_HINT_PROBE_SECONDS)
-            status = probe_solver.Solve(model)
-            return status != cp_model.INFEASIBLE
-
-        fit_ids = target_ids if probe(target_ids) else frozenset(
-            sid for sid in target_ids if probe(frozenset({sid}))
-        )
-        if fit_ids:
+        newly_scheduled = tuple(sorted(
+            {lesson.student_id for lesson in trial_result.schedule.lessons} - baseline_ids
+        ))
+        if newly_scheduled:
             hints.append(ExtensionHint(
-                day=day, earliest_start=extended_start, latest_end=extended_end,
-                student_ids=tuple(sorted(fit_ids)),
+                kind=kind, day=day, earliest_start=earliest_start, latest_end=latest_end,
+                student_id=student_id, newly_scheduled=newly_scheduled,
             ))
-    return hints
+
+    hints.sort(key=lambda h: len(h.newly_scheduled), reverse=True)
+    return hints[:_MAX_EXTENSION_HINTS]
 
 
 def fit_check(
