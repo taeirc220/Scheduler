@@ -107,7 +107,7 @@ def test_validation_response_never_echoes_student_names_or_addresses():
     }
     for issue in body["issues"]:
         assert set(issue) == {
-            "severity", "code", "row", "column", "student_id", "detail", "dropped",
+            "severity", "code", "row", "column", "student_id", "detail", "dropped", "day",
         }
 
 
@@ -957,7 +957,7 @@ def test_review_after_a_solve_lists_lessons_and_unscheduled_and_is_not_partial(m
     lesson = body["lessons"][0]
     assert set(lesson) == {
         "student_id", "day", "start", "end", "lesson_type", "pickup", "drop",
-        "pickup_label", "drop_label", "chained", "locked",
+        "pickup_label", "drop_label", "chained", "locked", "override_codes",
         "transfer_kind", "chained_drive_minutes", "solo_drive_minutes", "solo_drive_is_long",
         "internal_test_start", "internal_test_meeting_point_label",
     }
@@ -1511,7 +1511,7 @@ def test_move_into_a_back_to_back_slot_with_no_legal_chain_is_rejected(monkeypat
         "/api/review/lessons/1/move", json={"day": first["day"], "start": first["end"]},
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 409  # overridable -- needs confirmation, not blocked outright
     codes = {issue["code"] for issue in response.json()["detail"]}
     assert "H2_GAP_TOO_SHORT" in codes
     assert client.get("/api/review").json()["lessons"] == lessons  # untouched
@@ -1525,7 +1525,7 @@ def test_move_outside_every_window_and_working_hour_is_rejected_and_leaves_the_s
 
     response = client.post("/api/review/lessons/0/move", json={"day": 5, "start": 1000})
 
-    assert response.status_code == 422
+    assert response.status_code == 409  # overridable -- needs confirmation, not blocked outright
     assert response.json()["detail"]  # at least one Issue explaining why
     assert client.get("/api/review").json()["lessons"] == before  # untouched
 
@@ -1570,13 +1570,15 @@ def test_move_into_a_disabled_window_is_rejected_even_though_a_raw_window_would_
     # is now disabled) but not the narrow one (ends 08:45).
     response = client.post("/api/review/lessons/0/move", json={"day": 0, "start": 480})
 
-    assert response.status_code == 422
+    assert response.status_code == 409  # overridable -- needs confirmation, not blocked outright
     assert any(issue["code"] == "H1_WINDOW" for issue in response.json()["detail"])
 
 
 def test_moving_a_lesson_past_the_h7_daily_session_cap_is_blocked():
-    """SPEC §6.1 H7 (added 2026-11-25): a manual edit that would push a day over the 8-session
-    hard cap is rejected with a plain Hebrew-labelled code, same as any other hard rule."""
+    """SPEC §6.1 H7 (added 2026-11-25, overridable per the 2026-12-13 manual-edit-overrides
+    change): a manual edit that would push a day over the 8-session cap needs the instructor's
+    confirmation, with a plain Hebrew-labelled code explaining why, and is not applied
+    unconfirmed."""
     session.reset()
     session.places = {}
     students = [
@@ -1616,9 +1618,9 @@ def test_moving_a_lesson_past_the_h7_daily_session_cap_is_blocked():
     # Move S8's lesson onto day 0 too -- 9 sessions that day, over the 8-session hard cap.
     response = client.post("/api/review/lessons/8/move", json={"day": 0, "start": 900})
 
-    assert response.status_code == 422
+    assert response.status_code == 409  # overridable -- needs confirmation, not blocked outright
     assert any(issue["code"] == "H7_TOO_MANY_SESSIONS" for issue in response.json()["detail"])
-    # Rejected outright -- the schedule is unchanged, not partially applied.
+    # Not confirmed -- the schedule is unchanged, not partially applied.
     assert len(client.get("/api/review").json()["lessons"]) == 9
 
 
@@ -2116,6 +2118,197 @@ def test_add_lesson_without_a_solve_result_is_400():
     assert response.status_code == 400
 
 
+# --- Manual-edit overrides (SPEC §6.1/§8, added 2026-12-13) -----------------------------------
+
+
+def test_overlap_is_rejected_outright_with_a_readable_reason_even_when_confirmed(monkeypatch):
+    # H2_OVERLAP can never be overridden (the one car can't be in two places) -- 422 both with
+    # and without confirm_override, and the issue's own code is the readable H2_OVERLAP, not a
+    # bare "Unprocessable Entity".
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    client.post("/api/solve")
+    _wait_for_solve()
+    lessons = client.get("/api/review").json()["lessons"]
+    assert len(lessons) == 2
+    first, second = lessons
+    second_index = 1
+
+    for confirm_override in (False, True):
+        response = client.post(
+            f"/api/review/lessons/{second_index}/move",
+            json={
+                "day": first["day"], "start": first["start"],
+                "confirm_override": confirm_override,
+            },
+        )
+        assert response.status_code == 422
+        codes = {issue["code"] for issue in response.json()["detail"]}
+        assert "H2_OVERLAP" in codes
+
+    # never applied -- still the original, non-overlapping schedule
+    unchanged = client.get("/api/review").json()["lessons"]
+    assert {(entry["day"], entry["start"]) for entry in unchanged} == {
+        (first["day"], first["start"]), (second["day"], second["start"]),
+    }
+
+
+def _solve_one_student_wide_window(monkeypatch, window_end=700, working_hours_end=600):
+    """One student, window wider than the day's working hours -- room to move a lesson outside
+    working hours while still fitting the window (isolates H6 from H1), SPEC §6.1/§8."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=480, end=window_end, places=(Place.HOME,)),),
+                    home_address="address a"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(480, working_hours_end)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+    client.post("/api/solve")
+    _wait_for_solve()
+
+
+def test_move_outside_working_hours_needs_confirmation_then_applies_with_an_override(monkeypatch):
+    _solve_one_student_wide_window(monkeypatch, window_end=700, working_hours_end=600)
+    lessons = client.get("/api/review").json()["lessons"]
+    assert len(lessons) == 1
+    index = 0
+
+    # 620-680 fits the student's own window (480-700) but not working hours (480-600).
+    rejected = client.post(
+        f"/api/review/lessons/{index}/move", json={"day": 0, "start": 620},
+    )
+    assert rejected.status_code == 409
+    codes = {issue["code"] for issue in rejected.json()["detail"]}
+    assert codes == {"H6_OUTSIDE_HOURS"}
+    assert client.get("/api/review").json()["lessons"][0]["start"] == 480  # not applied yet
+
+    confirmed = client.post(
+        f"/api/review/lessons/{index}/move",
+        json={"day": 0, "start": 620, "confirm_override": True},
+    )
+    assert confirmed.status_code == 200
+    lesson = confirmed.json()["lessons"][0]
+    assert (lesson["day"], lesson["start"]) == (0, 620)
+    assert lesson["locked"] is True
+    assert lesson["override_codes"] == ["H6_OUTSIDE_HOURS"]
+
+
+def test_move_outside_the_students_window_needs_confirmation_then_applies_with_an_override(
+    monkeypatch,
+):
+    # Window 480-540 (exactly one STANDARD lesson) but working hours wide open all day --
+    # isolates H1_WINDOW from H6.
+    _solve_one_student_wide_window(monkeypatch, window_end=540, working_hours_end=1440)
+    lessons = client.get("/api/review").json()["lessons"]
+    index = 0
+    assert (lessons[0]["day"], lessons[0]["start"]) == (0, 480)
+
+    rejected = client.post(f"/api/review/lessons/{index}/move", json={"day": 0, "start": 600})
+    assert rejected.status_code == 409
+    codes = {issue["code"] for issue in rejected.json()["detail"]}
+    assert codes == {"H1_WINDOW"}
+
+    confirmed = client.post(
+        f"/api/review/lessons/{index}/move",
+        json={"day": 0, "start": 600, "confirm_override": True},
+    )
+    assert confirmed.status_code == 200
+    lesson = confirmed.json()["lessons"][0]
+    assert (lesson["day"], lesson["start"]) == (0, 600)
+    assert lesson["override_codes"] == ["H1_WINDOW"]
+
+
+def test_move_into_too_short_a_travel_gap_needs_confirmation_then_applies_with_an_override(
+    monkeypatch,
+):
+    # A 15-minute transfer everywhere (over transfer_max_minutes, 10) means two back-to-back
+    # lessons can never legally chain -- moving one to start exactly when the other ends leaves
+    # an unchained, zero-minute gap, far short of the real 15-minute drive (H2_GAP_TOO_SHORT).
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderOverTransferMax())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=0, end=1440, places=(Place.HOME,)),),
+                    home_address="address a"),
+            Student(id="S2", name="B", row=3,
+                    windows=(Window(day=0, start=0, end=1440, places=(Place.HOME,)),),
+                    home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 1440)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+    client.post("/api/solve")
+    _wait_for_solve()
+
+    lessons = client.get("/api/review").json()["lessons"]
+    assert len(lessons) == 2
+    first, second = sorted(lessons, key=lambda lesson: lesson["start"])
+    second_index = next(
+        i for i, lesson in enumerate(client.get("/api/review").json()["lessons"])
+        if lesson["student_id"] == second["student_id"]
+    )
+
+    rejected = client.post(
+        f"/api/review/lessons/{second_index}/move",
+        json={"day": 0, "start": first["end"]},  # back-to-back with `first`, gap 0
+    )
+    assert rejected.status_code == 409
+    codes = {issue["code"] for issue in rejected.json()["detail"]}
+    assert "H2_GAP_TOO_SHORT" in codes
+
+    confirmed = client.post(
+        f"/api/review/lessons/{second_index}/move",
+        json={"day": 0, "start": first["end"], "confirm_override": True},
+    )
+    assert confirmed.status_code == 200
+    moved = next(
+        lesson for lesson in confirmed.json()["lessons"]
+        if lesson["student_id"] == second["student_id"]
+    )
+    assert moved["start"] == first["end"]
+    assert moved["chained"] is False  # still unchained -- the leg is just confirmed, not free
+    assert "H2_GAP_TOO_SHORT" in moved["override_codes"]
+
+
+def test_a_confirmed_override_survives_a_resolve_and_the_final_validate_gate(monkeypatch):
+    _solve_one_student_wide_window(monkeypatch, window_end=700, working_hours_end=600)
+    index = 0
+    confirmed = client.post(
+        f"/api/review/lessons/{index}/move",
+        json={"day": 0, "start": 620, "confirm_override": True},
+    )
+    assert confirmed.status_code == 200
+
+    # A partial re-solve (SPEC §8) holds locked lessons exactly (H4) -- the override must not be
+    # the kind of H6 violation `_split_locked_lessons_by_hours` auto-unlocks, since the
+    # instructor already confirmed it, not narrowed the hours out from under it.
+    resolve_response = client.post("/api/review/resolve")
+    assert resolve_response.status_code == 200
+    status = _wait_for_solve()
+    assert status["status"] == "done"  # the final validate() gate didn't block it either
+
+    lesson = client.get("/api/review").json()["lessons"][0]
+    assert (lesson["day"], lesson["start"]) == (0, 620)
+    assert lesson["override_codes"] == ["H6_OUTSIDE_HOURS"]
+    assert lesson["locked"] is True
+
+
 # --- Change type (SPEC §8) --------------------------------------------------------------------
 
 
@@ -2153,7 +2346,10 @@ def test_change_type_recomputes_duration_and_drop_place(monkeypatch):
     # the other way, to DOUBLE, with the mall now known.
     assert (before["lesson_type"], before["drop"]) == ("STANDARD", "HOME")
 
-    response = client.post("/api/review/lessons/0/type", json={"lesson_type": "DOUBLE"})
+    response = client.post(
+        "/api/review/lessons/0/type",
+        json={"lesson_type": "DOUBLE", "confirm_override": True},
+    )
 
     assert response.status_code == 200
     after = response.json()["lessons"][0]

@@ -13,12 +13,15 @@ import {
   isError,
   lockLesson,
   moveLesson,
+  needsConfirmation,
   resolvePartial,
   swapLessons,
   undoBreakSuggestion,
   type BreakSuggestion,
   type DrivingTest,
+  type EditOutcome,
   type ExtensionHint,
+  type Issue,
   type ReviewData,
   type ReviewLesson,
   type SolveStatus,
@@ -72,6 +75,41 @@ function canSwap(
 
 const LESSON_TYPES = Object.keys(LESSON_TYPE_LABELS)
 const PLACES = Object.keys(PLACE_LABELS)
+
+// Lesson-length minutes (domain cheat sheet, CLAUDE.md) -- used only to pick a default add-row
+// option that's actually long enough, never sent to the server (the server derives its own
+// duration from lesson_type the same way).
+const LESSON_TYPE_MINUTES: Record<string, number> = { STANDARD: 60, DOUBLE: 80, INTERNAL_TEST: 100 }
+
+/** A short, plain-Hebrew reason list for a rejected or not-yet-confirmed edit (SPEC §6.1/§8,
+ * added 2026-12-13): one line per issue, each a code's own label plus its detail when there is
+ * one. Shown next to the row's own button, not in a top-of-page banner. */
+function issuesMessage(issues: Issue[]): string {
+  return issues
+    .map((issue) => `${ruleIssueLabel(issue.code)}${issue.detail ? ` (${issue.detail})` : ''}`)
+    .join('; ')
+}
+
+/** The student's first feasible option this week (SPEC §8, added 2026-12-13): the earliest
+ * working day (in `dayOrder`, working days first) with an enabled window long enough for
+ * `lessonType` and offering at least one pickup place -- that window's own start and first
+ * place. `null` if nothing fits (falls back to the old Sunday/08:00 default). A best-effort
+ * pick, not a guarantee: the server's own validate() still decides for real. */
+function firstFeasibleAddOption(
+  student: StudentRequest | undefined, lessonType: string, dayOrder: number[],
+): { day: number; start: string; pickup: string } | null {
+  if (!student) return null
+  const duration = LESSON_TYPE_MINUTES[lessonType] ?? 60
+  for (const day of dayOrder) {
+    const windows = student.windows
+      .filter((w) => w.enabled && w.day === day && w.end - w.start >= duration && w.places.length > 0)
+      .sort((a, b) => a.start - b.start)
+    if (windows.length > 0) {
+      return { day, start: minutesToTimeInput(windows[0].start), pickup: windows[0].places[0] }
+    }
+  }
+  return null
+}
 
 interface IndexedLesson {
   lesson: ReviewLesson
@@ -231,7 +269,6 @@ function LessonRow({
   disabled,
   onSelect,
   onChanged,
-  onError,
 }: {
   entry: IndexedLesson
   allLessons: IndexedLesson[]
@@ -241,23 +278,49 @@ function LessonRow({
   disabled: boolean
   onSelect: () => void
   onChanged: (review: ReviewData) => void
-  onError: (message: string) => void
 }) {
   const { lesson, index } = entry
   const [busy, setBusy] = useState(false)
   const [moveDay, setMoveDay] = useState(lesson.day)
   const [moveStart, setMoveStart] = useState(minutesToTimeInput(lesson.start))
   const [swapWith, setSwapWith] = useState('')
+  const [rowMessage, setRowMessage] = useState('')
+  const [pendingConfirm, setPendingConfirm] = useState<(() => void) | null>(null)
   const actionsDisabled = busy || disabled
 
+  // For lock/delete, which can never need an override confirmation (SPEC §6.1/§8).
   async function run(action: () => ReturnType<typeof getReview>) {
     setBusy(true)
-    onError('')
+    setRowMessage('')
+    setPendingConfirm(null)
     const result = await action()
     if (isError(result)) {
-      onError(result.error)
+      setRowMessage(result.error)
     } else {
       onChanged(result)
+    }
+    setBusy(false)
+  }
+
+  // For move/swap/type-change, which can (SPEC §6.1/§8, added 2026-12-13): a 409 means the
+  // edit broke an overridable rule and needs "לבצע בכל זאת" before it's applied.
+  async function runOverridable(
+    action: (confirmOverride: boolean) => Promise<EditOutcome<ReviewData>>,
+    confirmOverride = false,
+  ) {
+    setBusy(true)
+    if (!confirmOverride) setRowMessage('')
+    const result = await action(confirmOverride)
+    if (needsConfirmation(result)) {
+      setRowMessage(issuesMessage(result.issues))
+      setPendingConfirm(() => () => void runOverridable(action, true))
+    } else if (isError(result)) {
+      setRowMessage(result.error)
+      setPendingConfirm(null)
+    } else {
+      onChanged(result)
+      setRowMessage('')
+      setPendingConfirm(null)
     }
     setBusy(false)
   }
@@ -282,6 +345,14 @@ function LessonRow({
           {lesson.locked && (
             <span title="שיעור נעול" style={{ marginInlineStart: 6, color: 'var(--color-text-muted)' }}>
               <LockIcon size={13} />
+            </span>
+          )}
+          {lesson.override_codes.length > 0 && (
+            <span
+              title={`שובץ ידנית בחריגה: ${lesson.override_codes.map(ruleIssueLabel).join('; ')}`}
+              style={{ marginInlineStart: 6, color: 'var(--color-danger)' }}
+            >
+              <WarningIcon size={13} />
             </span>
           )}
         </td>
@@ -313,7 +384,10 @@ function LessonRow({
                 <select
                   value={lesson.lesson_type}
                   disabled={actionsDisabled}
-                  onChange={(event) => void run(() => changeLessonType(index, event.target.value))}
+                  onChange={(event) => {
+                    const lessonType = event.target.value
+                    void runOverridable((confirm) => changeLessonType(index, lessonType, confirm))
+                  }}
                 >
                   {LESSON_TYPES.map((t) => (
                     <option key={t} value={t}>{LESSON_TYPE_LABELS[t]}</option>
@@ -348,7 +422,9 @@ function LessonRow({
                   />
                   <button
                     type="button" className="btn btn-secondary btn-sm" disabled={actionsDisabled}
-                    onClick={() => void run(() => moveLesson(index, moveDay, timeInputToMinutes(moveStart)))}
+                    onClick={() => void runOverridable(
+                      (confirm) => moveLesson(index, moveDay, timeInputToMinutes(moveStart), confirm),
+                    )}
                   >
                     <MoveIcon size={14} />
                     הזז
@@ -378,7 +454,9 @@ function LessonRow({
                     <button
                       type="button" className="btn btn-secondary btn-sm"
                       disabled={actionsDisabled || swapWith === ''}
-                      onClick={() => void run(() => swapLessons(index, Number(swapWith)))}
+                      onClick={() => void runOverridable(
+                        (confirm) => swapLessons(index, Number(swapWith), confirm),
+                      )}
                     >
                       <SwapIcon size={14} />
                       החלף
@@ -395,6 +473,23 @@ function LessonRow({
                 מחק שיעור
               </button>
             </div>
+
+            {rowMessage && (
+              <div
+                role="alert"
+                style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}
+              >
+                <span style={{ color: 'var(--color-danger)', fontSize: 13 }}>{rowMessage}</span>
+                {pendingConfirm && (
+                  <button
+                    type="button" className="btn btn-secondary btn-sm" disabled={actionsDisabled}
+                    onClick={pendingConfirm}
+                  >
+                    לבצע בכל זאת
+                  </button>
+                )}
+              </div>
+            )}
           </td>
         </tr>
       )}
@@ -404,65 +499,98 @@ function LessonRow({
 
 function AddLessonForm({
   studentId,
+  student,
   studentNames,
+  dayOrder,
   disabled,
   onChanged,
-  onError,
 }: {
   studentId: string
+  student: StudentRequest | undefined
   studentNames: Record<string, string>
+  dayOrder: number[]
   disabled: boolean
   onChanged: (review: ReviewData) => void
-  onError: (message: string) => void
 }) {
   const [lessonType, setLessonType] = useState(LESSON_TYPES[0])
-  const [day, setDay] = useState(0)
-  const [start, setStart] = useState('08:00')
-  const [pickup, setPickup] = useState(PLACES[0])
+  // The student's own first feasible option this week (SPEC §8, added 2026-12-13) -- day,
+  // start and pickup place all come from their own windows, not Sunday/08:00. Computed once at
+  // mount (by then `dayOrder` has almost always already loaded, since the unscheduled list only
+  // renders after the review itself has); a later manual change is never overwritten.
+  const [defaultOption] = useState(() => firstFeasibleAddOption(student, lessonType, dayOrder))
+  const [day, setDay] = useState(defaultOption?.day ?? 0)
+  const [start, setStart] = useState(defaultOption?.start ?? '08:00')
+  const [pickup, setPickup] = useState(defaultOption?.pickup ?? PLACES[0])
   const [busy, setBusy] = useState(false)
+  const [rowMessage, setRowMessage] = useState('')
+  const [pendingConfirm, setPendingConfirm] = useState<(() => void) | null>(null)
 
-  async function handleAdd() {
+  async function handleAdd(confirmOverride = false) {
     setBusy(true)
-    onError('')
+    if (!confirmOverride) setRowMessage('')
     const result = await addLesson({
       student_id: studentId, lesson_type: lessonType, day, start: timeInputToMinutes(start),
-      pickup,
+      pickup, confirm_override: confirmOverride,
     })
-    if (isError(result)) {
-      onError(result.error)
+    if (needsConfirmation(result)) {
+      setRowMessage(issuesMessage(result.issues))
+      setPendingConfirm(() => () => void handleAdd(true))
+    } else if (isError(result)) {
+      setRowMessage(result.error)
+      setPendingConfirm(null)
     } else {
       onChanged(result)
+      setRowMessage('')
+      setPendingConfirm(null)
     }
     setBusy(false)
   }
 
   return (
-    <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-      <select value={lessonType} onChange={(event) => setLessonType(event.target.value)}>
-        {LESSON_TYPES.map((t) => (
-          <option key={t} value={t}>
-            {LESSON_TYPE_LABELS[t]}
-          </option>
-        ))}
-      </select>
-      <select value={day} onChange={(event) => setDay(Number(event.target.value))}>
-        {DAY_LABELS.map((label, d) => (
-          <option key={d} value={d}>
-            {label}
-          </option>
-        ))}
-      </select>
-      <input type="time" dir="ltr" value={start} onChange={(event) => setStart(event.target.value)} />
-      <select value={pickup} onChange={(event) => setPickup(event.target.value)}>
-        {PLACES.map((p) => (
-          <option key={p} value={p}>
-            {PLACE_LABELS[p]}
-          </option>
-        ))}
-      </select>
-      <button type="button" className="btn btn-secondary btn-sm" disabled={busy || disabled} onClick={() => void handleAdd()}>
-        הוסף שיעור ל<StudentName id={studentId} names={studentNames} showId />
-      </button>
+    <span style={{ display: 'inline-flex', flexDirection: 'column', gap: 6 }}>
+      <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+        <select value={lessonType} onChange={(event) => setLessonType(event.target.value)}>
+          {LESSON_TYPES.map((t) => (
+            <option key={t} value={t}>
+              {LESSON_TYPE_LABELS[t]}
+            </option>
+          ))}
+        </select>
+        <select value={day} onChange={(event) => setDay(Number(event.target.value))}>
+          {dayOrder.map((d) => (
+            <option key={d} value={d}>
+              {DAY_LABELS[d]}
+            </option>
+          ))}
+        </select>
+        <input type="time" dir="ltr" value={start} onChange={(event) => setStart(event.target.value)} />
+        <select value={pickup} onChange={(event) => setPickup(event.target.value)}>
+          {PLACES.map((p) => (
+            <option key={p} value={p}>
+              {PLACE_LABELS[p]}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button" className="btn btn-secondary btn-sm" disabled={busy || disabled}
+          onClick={() => void handleAdd()}
+        >
+          הוסף שיעור ל<StudentName id={studentId} names={studentNames} />
+        </button>
+      </span>
+      {rowMessage && (
+        <span role="alert" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span style={{ color: 'var(--color-danger)', fontSize: 13 }}>{rowMessage}</span>
+          {pendingConfirm && (
+            <button
+              type="button" className="btn btn-secondary btn-sm" disabled={busy || disabled}
+              onClick={pendingConfirm}
+            >
+              לבצע בכל זאת
+            </button>
+          )}
+        </span>
+      )}
     </span>
   )
 }
@@ -492,6 +620,11 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState('')
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
+  // Working days first in the day selector (SPEC §8, added 2026-12-13) -- every day 0-5, the
+  // ones this run actually works ordered first (as confirmed on the Working Hours step), the
+  // rest after. Starts as every day in its plain order and narrows once working hours load, so
+  // the add-lesson form is still usable even if that fetch is slow or fails.
+  const [dayOrder, setDayOrder] = useState<number[]>(DAY_LABELS.map((_, d) => d))
   const anyActionRunning = resolving || exporting
 
   useEffect(() => {
@@ -504,6 +637,12 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
         }
       })
       .catch(() => setLoadError('תקלת תקשורת עם השרת'))
+    getWorkingHours().then((result) => {
+      if (isError(result)) return
+      const workingDays = Object.keys(result.working_hours).map(Number).sort((a, b) => a - b)
+      const restOfWeek = DAY_LABELS.map((_, d) => d).filter((d) => !workingDays.includes(d))
+      setDayOrder([...workingDays, ...restOfWeek])
+    })
   }, [])
 
   async function handleResolve() {
@@ -901,7 +1040,6 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
                             current === row.entry.index ? null : row.entry.index
                           ))}
                           onChanged={setReview}
-                          onError={setActionError}
                         />
                       ) : (
                         <TestBlockRow test={row.test} />
@@ -925,16 +1063,17 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
                 {item.must_schedule && (
                   <strong style={{ color: 'var(--color-danger)' }}>⚠ חובה לשבץ -- לא שובץ: </strong>
                 )}
-                <StudentName id={item.student_id} names={studentNames} showId /> --{' '}
+                <StudentName id={item.student_id} names={studentNames} /> --{' '}
                 {reasonLabel(item.reason)}
                 {item.detail && ` (${item.detail})`}
                 <br />
                 <AddLessonForm
                   studentId={item.student_id}
+                  student={studentsById[item.student_id]}
                   studentNames={studentNames}
+                  dayOrder={dayOrder}
                   disabled={resolving}
                   onChanged={setReview}
-                  onError={setActionError}
                 />
               </li>
             ))}

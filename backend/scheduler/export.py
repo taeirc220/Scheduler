@@ -19,6 +19,7 @@ from scheduler.formatting import LESSON_TYPE_LABELS as _LESSON_TYPE_LABELS
 from scheduler.formatting import PLACE_FALLBACK as _PLACE_FALLBACK
 from scheduler.formatting import driving_test_label as _driving_test_label
 from scheduler.formatting import format_time as _format_time
+from scheduler.formatting import override_note as _override_note
 from scheduler.formatting import place_display as _place_display
 from scheduler.messages import build_student_message, whatsapp_link
 from scheduler.models import (
@@ -149,6 +150,7 @@ def _weekly_row(
         type_label += _internal_test_detail(
             lesson, internal_tests_by_student, settings, meeting_point, travel_minutes,
         )
+    type_label += _override_note(lesson.override_codes)
     return (
         week_start + timedelta(days=lesson.day),
         DAY_HEADERS[lesson.day].removeprefix("יום "),
@@ -441,9 +443,13 @@ def _print_view_sheet(
             transfer_columns = _transfer_columns(prev, lesson, settings, travel_minutes)
             student = students_by_id.get(lesson.student_id)
             name = student.name if student is not None else lesson.student_id
-            type_label = _LESSON_TYPE_LABELS[lesson.lesson_type.value] + _internal_test_detail(
-                lesson, internal_tests_by_student, settings, internal_test_meeting_point,
-                travel_minutes,
+            type_label = (
+                _LESSON_TYPE_LABELS[lesson.lesson_type.value]
+                + _internal_test_detail(
+                    lesson, internal_tests_by_student, settings, internal_test_meeting_point,
+                    travel_minutes,
+                )
+                + _override_note(lesson.override_codes)
             )
             row = (
                 _format_time(lesson.start), _format_time(lesson.end), name, type_label,

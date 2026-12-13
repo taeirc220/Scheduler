@@ -320,7 +320,14 @@ class Lesson:
     driving-test block (`LessonType.TEST`) specifically, the number of real students folded into
     it (1 or 2) -- day/week metrics (day_metrics.py) need this to credit each one's own 40-minute
     pre-test lesson as teaching time, and it isn't recoverable from this lesson's own
-    `student_id` (a synthetic sentinel, not a real student)."""
+    `student_id` (a synthetic sentinel, not a real student).
+
+    `override_codes` (SPEC §6.1/§8, added 2026-12-13): the rule codes the instructor confirmed
+    breaking when manually scheduling this lesson (add/move/swap/type-change) -- empty for every
+    lesson the solver placed itself, or a manual edit that broke no rule. `validate()` downgrades
+    a matching issue to a warning rather than blocking (never for `H2_OVERLAP`, the one rule that
+    can never be overridden), and this lesson stays locked so a later re-solve keeps it exactly,
+    override included."""
 
     student_id: str
     day: int
@@ -332,6 +339,7 @@ class Lesson:
     chained: bool = False
     locked: bool = False
     test_session_count: int = 0
+    override_codes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -395,6 +403,12 @@ class Issue:
     `dropped` names what the parser removed because of this issue: "student", "window",
     "tag", "text" or "column". The UI lists every such item and blocks Solve until the
     instructor acknowledges them (SPEC §4).
+
+    `day` (added 2026-12-13, manual-edit overrides, SPEC §8): set on a day-level issue that
+    has no single `student_id` to key off (H7's two daily-session-cap codes) -- lets a caller
+    match such an issue to a specific day's override the same way `student_id` lets it match a
+    per-student one. `None` for every other issue; redundant there (the day is already in
+    `detail`) so it isn't filled in just for completeness.
     """
 
     severity: Severity
@@ -404,6 +418,7 @@ class Issue:
     student_id: str | None = None
     detail: str = ""
     dropped: str | None = None
+    day: int | None = None
 
 
 @dataclass

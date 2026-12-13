@@ -12,6 +12,9 @@ export interface Issue {
   student_id: string | null
   detail: string
   dropped: string | null
+  // SPEC §6.1/§8 (added 2026-12-13): set only for a day-level issue with no single student to
+  // key off (H7's two daily-session-cap codes) -- null for every other issue.
+  day: number | null
 }
 
 export interface ValidationSummary {
@@ -590,6 +593,10 @@ export interface ReviewLesson {
   // lesson_type is INTERNAL_TEST.
   internal_test_start: number | null
   internal_test_meeting_point_label: string | null
+  // SPEC §6.1/§8 (added 2026-12-13): the rule codes the instructor confirmed breaking when
+  // manually scheduling this lesson -- empty for a solver-placed lesson or an edit that broke
+  // no rule.
+  override_codes: string[]
 }
 
 export interface InternalTestFailure {
@@ -688,25 +695,64 @@ const EDIT_ERROR_LABELS: Record<string, string> = {
 // A review edit's 422 body carries `detail` as a list of Issues (rules.validate()'s own
 // output), not a plain string -- asJsonOrError only handles the string case, so edits need
 // their own parsing to surface which rule actually failed, not just "Unprocessable Entity".
+function _editErrorMessage(response: Response, body: unknown): string {
+  const value = (body as { detail?: unknown } | null)?.detail
+  if (typeof value === 'string') {
+    return EDIT_ERROR_LABELS[value] ?? value
+  }
+  if (Array.isArray(value)) {
+    return (value as Issue[])
+      .map((issue) => `${ruleIssueLabel(issue.code)}${issue.detail ? ` (${issue.detail})` : ''}`)
+      .join('; ')
+  }
+  return response.statusText
+}
+
 async function asEditResult<T>(response: Response): Promise<ApiResult<T>> {
   if (!response.ok) {
-    let message = response.statusText
+    let body: unknown = null
     try {
-      const body: unknown = await response.json()
-      const value = (body as { detail?: unknown } | null)?.detail
-      if (typeof value === 'string') {
-        message = EDIT_ERROR_LABELS[value] ?? value
-      } else if (Array.isArray(value)) {
-        message = (value as Issue[])
-          .map((issue) => `${ruleIssueLabel(issue.code)}${issue.detail ? ` (${issue.detail})` : ''}`)
-          .join('; ')
-      }
+      body = await response.json()
     } catch {
-      // keep statusText
+      // keep body null -> falls back to response.statusText below
     }
-    return { error: message }
+    return { error: _editErrorMessage(response, body) }
   }
   return response.json() as Promise<T>
+}
+
+// SPEC §6.1/§8 (added 2026-12-13): add/move/swap/lesson-type-change can break any rule but
+// H2_OVERLAP with the instructor's confirmation ("לבצע בכל זאת"). A 409 (not yet confirmed)
+// carries the same Issue-list `detail` shape as a 422 (blocked outright) -- the status code is
+// what tells the caller whether a confirm button can fix this or not.
+export interface NeedsConfirmation {
+  needsConfirm: true
+  issues: Issue[]
+}
+
+export type EditOutcome<T> = ApiResult<T> | NeedsConfirmation
+
+export function needsConfirmation<T>(result: EditOutcome<T>): result is NeedsConfirmation {
+  return typeof result === 'object' && result !== null && 'needsConfirm' in result
+}
+
+async function asOverridableEditResult<T>(response: Response): Promise<EditOutcome<T>> {
+  if (response.ok) {
+    return response.json() as Promise<T>
+  }
+  let body: unknown = null
+  try {
+    body = await response.json()
+  } catch {
+    // keep body null -> falls back to response.statusText below
+  }
+  if (response.status === 409) {
+    const value = (body as { detail?: unknown } | null)?.detail
+    if (Array.isArray(value)) {
+      return { needsConfirm: true, issues: value as Issue[] }
+    }
+  }
+  return { error: _editErrorMessage(response, body) }
 }
 
 export function getReview(): Promise<ApiResult<ReviewData>> {
@@ -725,12 +771,13 @@ export function moveLesson(
   index: number,
   day: number,
   start: number,
-): Promise<ApiResult<ReviewData>> {
+  confirmOverride = false,
+): Promise<EditOutcome<ReviewData>> {
   return fetch(`/api/review/lessons/${index}/move`, {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify({ day, start }),
-  }).then(asEditResult<ReviewData>)
+    body: JSON.stringify({ day, start, confirm_override: confirmOverride }),
+  }).then(asOverridableEditResult<ReviewData>)
 }
 
 export function deleteLesson(index: number): Promise<ApiResult<ReviewData>> {
@@ -762,33 +809,39 @@ export interface AddLessonBody {
   day: number
   start: number
   pickup: string
+  confirm_override?: boolean
 }
 
-export function addLesson(body: AddLessonBody): Promise<ApiResult<ReviewData>> {
+export function addLesson(body: AddLessonBody): Promise<EditOutcome<ReviewData>> {
   return fetch('/api/review/add', {
     method: 'POST',
     headers: jsonHeaders,
     body: JSON.stringify(body),
-  }).then(asEditResult<ReviewData>)
+  }).then(asOverridableEditResult<ReviewData>)
 }
 
 export function changeLessonType(
   index: number,
   lessonType: string,
-): Promise<ApiResult<ReviewData>> {
+  confirmOverride = false,
+): Promise<EditOutcome<ReviewData>> {
   return fetch(`/api/review/lessons/${index}/type`, {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify({ lesson_type: lessonType }),
-  }).then(asEditResult<ReviewData>)
+    body: JSON.stringify({ lesson_type: lessonType, confirm_override: confirmOverride }),
+  }).then(asOverridableEditResult<ReviewData>)
 }
 
-export function swapLessons(index: number, otherIndex: number): Promise<ApiResult<ReviewData>> {
+export function swapLessons(
+  index: number,
+  otherIndex: number,
+  confirmOverride = false,
+): Promise<EditOutcome<ReviewData>> {
   return fetch(`/api/review/lessons/${index}/swap`, {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify({ other_index: otherIndex }),
-  }).then(asEditResult<ReviewData>)
+    body: JSON.stringify({ other_index: otherIndex, confirm_override: confirmOverride }),
+  }).then(asOverridableEditResult<ReviewData>)
 }
 
 // --- export (SPEC §10, M5) --------------------------------------------------------------------

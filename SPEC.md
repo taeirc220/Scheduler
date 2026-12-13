@@ -164,6 +164,7 @@ Aliases exist because the same school routinely appears under several spellings 
 - **Rule A -- at most one long-break day a week (soft, added 2026-11-28):** a gap longer than `long_break_minutes` (30) between two sessions on the same day is a "long break"; the solver minimises how many days in the week have at least one, beyond `max_days_with_long_break` (1) -- so one such day costs nothing, a second (or later) does. Ranked right after fairness/must-schedule, above `ideal_sessions_per_day`'s own spreading tier (H7) -- the solver would rather add a session beyond the daily ideal than let a second day acquire a long break, but would rather spread sessions than let one grow long in the first place. Not a hard rule: a long break forced by the students' own windows (the common case in practice -- see the 2026-11-28 real-week diagnosis below) can't be avoided, and this tier never blocks a result or drops a student over it; it only breaks ties between otherwise-equal placements, such as which of two days with slack absorbs a flexible student so only one of them ends up with a long gap instead of two. Built into the solver's stage-1 objective only (one boolean per day, OR of that day's own long-break arcs, summed and compared against the cap) -- no `validate()` check, since it's a preference, not a constraint that a manual edit could violate.
 - **Rule B -- end-of-day traffic preference (soft, added 2026-12-04, instructor report):** on `mall_end_avoid_days` (default Sunday and Wednesday), the solver prefers the day's **last** lesson not to end at קניון איילון, or at a student's home within `mall_end_near_minutes` (10) of it -- lessons during the rest of the day are unaffected. Ranked last among the week's soft preferences -- after fairness, Rule A, `ideal_sessions_per_day`'s spreading, alone-driving and idle -- so it only ever decides between options that are already tied (or nearly so) on everything above it. A `DOUBLE` from home or school always ends at the mall by construction (§3.1), so in practice this prefers ending such a day with a `STANDARD` lesson at a home far enough from the mall, or a mall-start `DOUBLE` ending at such a home; lesson types and each student's own lesson-type stage are unaffected -- this rule only ever chooses *between* already-valid options, never changes what type a lesson is. Not a hard rule: a day whose every feasible last lesson ends at or near the mall anyway (the students' own availability leaves no other option) keeps that ending, and the solve still fully succeeds. Applied in both stage 1 (one boolean per day's `end_arc`, already built for `AddCircuit`'s own sequencing -- no new day-ordering machinery needed) and stage 2 (which can still reorder a day or re-pick a student's own option, so it re-evaluates the *solved* last lesson's own chosen option) -- no `validate()` check, since it's a preference, not a constraint a manual edit could violate.
 - **H10 An internal test's own session must contain its fixed test time (added 2026-11-29, instructor report -- critical bug: Review once showed a session ending *before* its own displayed test time).** `start + drive(pickup, meeting point) <= T` and `T + internal_test_duration_minutes + drive(meeting point, drop) <= end`, where `T` is the offered option's own `test_start`. Root cause: with 2+ offered options on the *same day*, the display/export code picked whichever option matched the lesson's `day` first -- ambiguous whenever a student has more than one same-day option, and the solver may have chosen a *different* one. Fixed by `internal_test_option_for_lesson` (rules.py, shared by `validate()`, `review()`, and the export's messages sheet so all three can never disagree): each option's own `[earliest_start, latest_start]` session window is a simple shift of any other same-day option's by their `test_start` difference, so at most one actually contains the lesson's own solved `start` -- that's the option whose `test_start` is shown and checked, never a guess by day alone. `H10_INTERNAL_TEST_OPTION_MISMATCH` if the session matches no offered option at all; `H10_INTERNAL_TEST_BOUNDS` if it matches one but either drive-time inequality still fails. Duration (`end - start == internal_test_total_minutes`) and overlap with other lessons are already covered generically (`_check_lesson_shape`'s H1_SHAPE_DURATION, `_check_overlap`) and not re-checked here. Enforced in `validate()`, the final safety gate (`_schedule_has_rule_violations` in main.py -- a violation refuses the whole result, same as any other hard rule), and every manual edit (`_validate_edit`).
+- **H11 Lesson-type stage (added 2026-12-13):** a `STANDARD_ONLY` student may only get a `STANDARD` lesson, a `DOUBLE_ONLY` student only `DOUBLE` (§6.3) -- `TRANSITIONING` allows either. The solver's own candidate generation already enforces this by construction (`build_candidates` never offers the wrong type), so this was never previously checked by `validate()`; now checked there too, so a manual Review-screen edit (add/move/swap/type-change) that would assign the wrong type for a student's stage is caught the same way every other hard rule is, not silently let through.
 - No transfer constraint applies before a day's first lesson or after its last (A5, confirmed by the instructor, Q8).
 
 None of H1-H6 changed for the 2026-11-16 objective redesign below (§6.2) -- locked lessons (H4), driving-test blocks (§6.5), and a lesson the instructor adds back by hand from the unscheduled list (locked automatically, SPEC §8) are always kept regardless of what either objective's cost/value weighing would otherwise say.
@@ -315,7 +316,7 @@ Run by a different instructor, on his own fixed schedule -- ours sends him a stu
 ## 8. Review and editing
 
 - Weekly calendar (Sunday–Friday) showing per lesson: student, type, pickup, drop-off, and whether it follows a **chained** or **unchained** transfer from the previous lesson, with the leg/transfer length in minutes (H2, §6.1).
-- Chain legs over `transfer_target_minutes` are highlighted; violations of hard rules block the edit with a plain Hebrew explanation.
+- Chain legs over `transfer_target_minutes` are highlighted; a rejection or confirmation message is shown next to the row's own action, in a short plain-Hebrew explanation (§8's override redesign below), not in a page-top banner.
 - Edits: move, change type, swap student, delete, add a lesson from the unscheduled list, lock/unlock.
 - Each student's special-requests text is visible in their lesson card and in the requests screen.
 - **Flagged geocode results (home, school, mall).** For each flagged item the instructor can (a) edit the address or name text and retry the lookup, (b) pick one of up to 3 Google candidates, each shown with its address, precision and a map link, or (c) **set a pin** — enter or drop coordinates directly on a map; the pin must fall inside the configured service area (§9) to count as verified, same as a geocoded result. The place ID of a chosen school or mall candidate is saved to the Places list (§5.2); a chosen home candidate or a pin is used for this run only and is never stored. Editing a place's address or name text clears its verified status and any existing pin; it must be verified again (H5, §6.1). **No result is ever accepted silently:** anything weaker than exact stays flagged and unschedulable (H5) until the instructor edits, picks, sets a pin, or **explicitly overrides that one option** for this run — an override distinct from acknowledging the dropped-items list (§4), recorded in the run log (§10) and shown on the affected lesson in the review screen. The choice made (fixed, picked, pinned, or overridden) is shown in the review screen.
@@ -358,13 +359,37 @@ places first (fixed once, rarely appear again), then student homes, same as roun
 one-at-a-time presentation is new. Same component contract, same repair endpoints; no backend
 change.
 
+**Manual-edit overrides (added 2026-12-13, instructor report): the instructor decides.** For
+add/move/swap/lesson-type-change specifically, any rule but **H2_OVERLAP** (two lessons can
+never share the one car -- always refused outright, 422) can be confirmed past: working hours
+or a blocked range (H6), a student's own submitted window (H1), travel time or chain-leg limits
+(H2), the 2-in-a-row break (H9), the mall handover break (also H2's gap check), daily session
+limits (H7), a student's weekly max (H8), or their lesson-type stage (H11, added the same day --
+see §6.1). An edit that would break one of these returns 409 with the specific issue(s), shown
+next to the row's own button in plain Hebrew (`ruleIssueLabels.ts`) alongside a "לבצע בכל זאת"
+button that resends the same edit with `confirm_override: true`. `rules.OVERRIDABLE_CODES` is
+the one list deciding which codes qualify, shared by `main.py`'s edit endpoints (to pick 422 vs.
+409) and by `validate()` itself (to downgrade a matching issue on a lesson whose own
+`Lesson.override_codes` names it, from ERROR to WARNING, every time validate() runs again
+afterwards -- the same check the solver's own final safety gate and every re-solve use, so a
+confirmed override never comes back as a blocked result). The overridden lesson is locked
+automatically (so a re-solve holds it exactly) and marked both on the Review screen (a warning
+icon, tooltip "שובץ ידנית בחריגה: ...") and in every export sheet that shows the lesson type
+(`formatting.override_note`). Two further changes landed the same day: an add row now defaults
+to the student's own first feasible option this week (earliest working day, that window's own
+start time and first offered pickup place) instead of always Sunday 08:00, with working days
+listed first in the day selector; and a student's long ID, previously shown next to their name
+on the unscheduled list and the add button, is now a tooltip only, matching every other screen.
+
 **Planned visual design pass (not yet scheduled).** Found testing the Solve/Review screens
 against the real week (2026-11-09); recorded here so they aren't lost, not yet actioned:
 
 - ~~**Address repair is unclear to a non-technical user.**~~ Addressed by the 2026-11-28 redesign
   (map click replacing lat/lng pinning) and the 2026-12-04 redesign below.
-- The review screen shows the long student ID next to every name again; it should be a tooltip
-  only (as on the other screens).
+- ~~The review screen shows the long student ID next to every name again; it should be a
+  tooltip only (as on the other screens).~~ Addressed for the unscheduled list and its add
+  button (2026-12-13) -- the lesson rows themselves still show it deliberately, to tell two
+  same-named students' lessons apart (`StudentName.tsx`).
 - **"סטטוס: חלקי" reads as a failure.** Replace it with plain Hebrew (e.g. the schedule is
   valid; the search stopped before proving no better one exists), or hide it unless something
   needs attention.

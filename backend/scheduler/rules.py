@@ -4,21 +4,31 @@
 tests all call it. No rule is implemented anywhere else.
 
 Checks, in the order `validate()` runs them: lesson shape (duration and drop place match the
-lesson's type), H1 (window fit), H2 (one car: overlap, chained consistency and leg length,
-unchained gap -- including the same-place handover floor, added 2026-11-25), H9 (at most 2
-consecutive sessions without a real break, added 2026-11-28), H3 (per student), H8 (max
-sessions per student per week, added 2026-11-26), H7 (daily session cap, added 2026-11-25), H4
-(locked lessons), H5 (verified location), H6 (working hours), driving tests (SPEC §6.x:
-overlapping tests are an error; a test block outside working hours or a student's own window is
-only a warning -- the licensing office's schedule is fixed, not something the instructor
-controls), H10 (an internal test's own session must actually contain its fixed test time, added
-2026-11-29). `travel_minutes` is required for H2's drive-time checks and H10; a caller that
-doesn't supply it gets every other rule checked, with those skipped.
+lesson's type), H1 (window fit), H11 (a lesson's type matches its student's lesson-type stage,
+added 2026-12-13), H2 (one car: overlap, chained consistency and leg length, unchained gap --
+including the same-place handover floor, added 2026-11-25), H9 (at most 2 consecutive sessions
+without a real break, added 2026-11-28), H3 (per student), H8 (max sessions per student per
+week, added 2026-11-26), H7 (daily session cap, added 2026-11-25), H4 (locked lessons), H5
+(verified location), H6 (working hours), driving tests (SPEC §6.x: overlapping tests are an
+error; a test block outside working hours or a student's own window is only a warning -- the
+licensing office's schedule is fixed, not something the instructor controls), H10 (an internal
+test's own session must actually contain its fixed test time, added 2026-11-29).
+`travel_minutes` is required for H2's drive-time checks and H10; a caller that doesn't supply it
+gets every other rule checked, with those skipped.
+
+Manual-edit overrides (SPEC §6.1/§8, added 2026-12-13): every rule above is still checked for
+every lesson, but a lesson whose own `override_codes` names a matching rule gets that one
+specific issue downgraded from ERROR to WARNING before `validate()` returns (see
+`_downgrade_overridden`, `OVERRIDABLE_CODES`, `split_overridable`) -- the instructor confirmed
+it once, on the edit that set those codes, and it must not block the schedule again on every
+later validate() call. `H2_OVERLAP` and the structural checks (unknown student, H4, H5, H10)
+are never in `OVERRIDABLE_CODES`, so they always block regardless of `override_codes`.
 """
 
 import math
 from collections import defaultdict
 from collections.abc import Callable
+from dataclasses import replace
 
 from scheduler.models import (
     DrivingTest,
@@ -27,6 +37,7 @@ from scheduler.models import (
     Issue,
     Lesson,
     LessonType,
+    LessonTypeMode,
     Location,
     ParseResult,
     Place,
@@ -100,6 +111,34 @@ def _check_window_fit(lesson: Lesson, student: Student, settings: Settings) -> I
     return None
 
 
+def _check_lesson_type_stage(schedule: Schedule, parsed: ParseResult) -> list[Issue]:
+    """H11 Lesson-type stage (SPEC §6.1/§6.3, added 2026-12-13): a `STANDARD_ONLY` student may
+    only get a `STANDARD` lesson, a `DOUBLE_ONLY` student only `DOUBLE` -- the same restriction
+    `build_candidates` (solver.py) already applies when generating candidates, now also checked
+    here so a manual edit (add/move/swap/type-change) that assigns the wrong type for a
+    student's stage is caught too, not just a solver-produced schedule. `TRANSITIONING` allows
+    either type (the day-ordering restriction that mode also carries is a stage-1 search
+    constraint, not a rule a hand-picked single lesson can violate on its own)."""
+    issues: list[Issue] = []
+    for lesson in schedule.lessons:
+        student = _student_by_id(parsed, lesson.student_id)
+        if student is None:
+            continue
+        if (
+            student.lesson_type_mode == LessonTypeMode.STANDARD_ONLY
+            and lesson.lesson_type == LessonType.DOUBLE
+        ) or (
+            student.lesson_type_mode == LessonTypeMode.DOUBLE_ONLY
+            and lesson.lesson_type == LessonType.STANDARD
+        ):
+            issues.append(Issue(
+                Severity.ERROR, "H11_LESSON_TYPE_STAGE", student_id=lesson.student_id,
+                detail=f"day {lesson.day}: {lesson.lesson_type.value} doesn't match the "
+                       f"student's stage ({student.lesson_type_mode.value})",
+            ))
+    return issues
+
+
 def _check_requests(schedule: Schedule) -> list[Issue]:
     """H3 Per student: at most one lesson per day (SPEC §6.1). The solver decides how many
     lessons a student gets (up to one per distinct available day, SPEC §6.3) -- there is no
@@ -157,7 +196,7 @@ def _check_daily_session_cap(
     for day, count in sessions_by_day.items():
         if count > settings.max_sessions_per_day_exception:
             issues.append(Issue(
-                Severity.ERROR, "H7_TOO_MANY_SESSIONS",
+                Severity.ERROR, "H7_TOO_MANY_SESSIONS", day=day,
                 detail=f"day {day}: {count} sessions, max "
                        f"{settings.max_sessions_per_day_exception}",
             ))
@@ -616,6 +655,78 @@ def _check_internal_test_bounds(
     return issues
 
 
+# Manual-edit overrides (SPEC §6.1/§8, added 2026-12-13, instructor report): the instructor can
+# confirm past any hard rule except H2_OVERLAP (two lessons can never share the one car) and the
+# handful of structural/safety checks below it (an unknown student, a broken H4 lock, an
+# unverified location, a driving/internal-test mismatch) -- those stay hard blocks regardless of
+# confirmation, since overriding them would either be meaningless (the car really can't be in
+# two places) or paper over a bug rather than a real scheduling trade-off. Shared between this
+# module's own downgrade step below and main.py's edit endpoints (which need the same list to
+# decide "blocked outright" vs. "needs confirmation") -- one definition, not two (CLAUDE.md).
+OVERRIDABLE_CODES = frozenset({
+    "H1_WINDOW",
+    "H2_TRAVEL_UNKNOWN",
+    "H2_GAP_TOO_SHORT",
+    "H2_CHAIN_LEG_TOO_LONG",
+    "H6_OUTSIDE_HOURS",
+    "H7_TOO_MANY_SESSIONS",
+    "H7_TOO_MANY_EXCEPTION_DAYS",
+    "H8_TOO_MANY_SESSIONS_FOR_STUDENT",
+    "H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK",
+    "H11_LESSON_TYPE_STAGE",
+})
+
+
+def split_overridable(issues: list[Issue]) -> tuple[list[Issue], list[Issue]]:
+    """Splits `issues` into `(blocking, overridable)` ERROR issues -- a WARNING is in neither
+    list, since it already doesn't block anything. Lets a caller (main.py's edit endpoints)
+    decide: any `blocking` issue rejects the edit outright; `overridable` issues only need the
+    instructor's confirmation."""
+    blocking: list[Issue] = []
+    overridable: list[Issue] = []
+    for issue in issues:
+        if issue.severity != Severity.ERROR:
+            continue
+        (overridable if issue.code in OVERRIDABLE_CODES else blocking).append(issue)
+    return blocking, overridable
+
+
+def _downgrade_overridden(issues: list[Issue], schedule: Schedule) -> list[Issue]:
+    """A lesson's own `override_codes` (set by main.py once the instructor confirms "לבצע בכל
+    זאת" for that lesson) downgrades a matching issue from ERROR to WARNING here -- the one
+    place that actually decides a confirmed override no longer blocks the schedule (CLAUDE.md:
+    validate() is the only place rules, including this policy, are implemented). Matched by
+    student (every overridable code but H7's two day-level ones has a `student_id`) or by day
+    (H7_TOO_MANY_SESSIONS has no single student to blame) or, for H7_TOO_MANY_EXCEPTION_DAYS
+    specifically (a week-level count, not tied to one day or student), by the code alone being
+    present on *any* lesson's override_codes."""
+    codes_by_student: dict[str, set[str]] = defaultdict(set)
+    codes_by_day: dict[int, set[str]] = defaultdict(set)
+    any_overridden_codes: set[str] = set()
+    for lesson in schedule.lessons:
+        for code in lesson.override_codes:
+            codes_by_student[lesson.student_id].add(code)
+            codes_by_day[lesson.day].add(code)
+            any_overridden_codes.add(code)
+
+    def _is_overridden(issue: Issue) -> bool:
+        if issue.code == "H7_TOO_MANY_EXCEPTION_DAYS":
+            return issue.code in any_overridden_codes
+        if issue.student_id is not None and issue.code in codes_by_student.get(
+            issue.student_id, (),
+        ):
+            return True
+        return issue.day is not None and issue.code in codes_by_day.get(issue.day, ())
+
+    return [
+        replace(issue, severity=Severity.WARNING)
+        if issue.severity == Severity.ERROR and issue.code in OVERRIDABLE_CODES
+        and _is_overridden(issue)
+        else issue
+        for issue in issues
+    ]
+
+
 def validate(
     schedule: Schedule,
     parsed: ParseResult,
@@ -647,6 +758,7 @@ def validate(
         if window_issue is not None:
             issues.append(window_issue)
 
+    issues.extend(_check_lesson_type_stage(schedule, parsed))
     issues.extend(_check_overlap(schedule))
     issues.extend(_check_chain_consistency(schedule))
     issues.extend(_check_max_consecutive_without_a_break(schedule, settings))
@@ -664,6 +776,8 @@ def validate(
     issues.extend(_check_internal_test_bounds(
         schedule, internal_tests, settings, travel_minutes, internal_test_meeting_point,
     ))
+
+    issues = _downgrade_overridden(issues, schedule)
 
     # Deterministic order (CLAUDE.md): same input and settings always give the same issue list,
     # regardless of dict/set iteration order inside the individual checks above.

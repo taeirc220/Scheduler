@@ -15,6 +15,7 @@ from scheduler.models import (
     Issue,
     Lesson,
     LessonType,
+    LessonTypeMode,
     Location,
     ParseResult,
     Place,
@@ -44,8 +45,8 @@ def _settings(**overrides):
     return Settings(**base)
 
 
-def _student(student_id, windows):
-    return Student(id=student_id, name="t", row=2, windows=tuple(windows))
+def _student(student_id, windows, **overrides):
+    return Student(id=student_id, name="t", row=2, windows=tuple(windows), **overrides)
 
 
 def _parsed(*students):
@@ -786,7 +787,11 @@ def test_chain_leg_travel_unknown_is_an_issue_not_an_exception():
 def test_double_ending_at_mall_chains_into_mall_pickup_with_zero_leg():
     # SPEC §6.2's mall-chaining example: a DOUBLE dropping at the mall, then a lesson picked up
     # at the mall, chains with a zero-minute leg.
-    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    # DOUBLE_ONLY: a schedule-rule test, not a lesson-type-stage one -- H11 isn't what's
+    # being exercised here, so S1's stage just needs to allow the DOUBLE this test gives them.
+    student = _student(
+        "S1", [Window(0, 480, 800, (HOME,))], lesson_type_mode=LessonTypeMode.DOUBLE_ONLY,
+    )
     other = _student("S2", [Window(0, 480, 800, (MALL,))])
     lessons = (
         _lesson("S1", 0, 480, 560, LessonType.DOUBLE, HOME, MALL),  # drops at the mall
@@ -1244,6 +1249,117 @@ def test_internal_test_bounds_reject_too_little_time_before_the_test():
     )
     assert "H10_INTERNAL_TEST_OPTION_MISMATCH" in _codes(issues) \
         or "H10_INTERNAL_TEST_BOUNDS" in _codes(issues)
+
+
+# --- H11 lesson-type stage (SPEC §6.1/§6.3, added 2026-12-13) -------------------------------
+
+
+def test_double_only_student_given_a_standard_lesson_fails():
+    student = _student(
+        "S1", [Window(0, 480, 600, (HOME,))], lesson_type_mode=LessonTypeMode.DOUBLE_ONLY,
+    )
+    lesson = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    assert "H11_LESSON_TYPE_STAGE" in _codes(issues)
+
+
+def test_standard_only_student_given_a_double_lesson_fails():
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])  # default: STANDARD_ONLY
+    lesson = _lesson("S1", 0, 480, 560, LessonType.DOUBLE, HOME, MALL)
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    assert "H11_LESSON_TYPE_STAGE" in _codes(issues)
+
+
+def test_transitioning_student_may_get_either_type():
+    standard = _lesson("S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME)
+    double = _lesson("S1", 1, 480, 560, LessonType.DOUBLE, HOME, MALL)
+    student = _student(
+        "S1",
+        [Window(0, 480, 800, (HOME,)), Window(1, 480, 800, (HOME,))],
+        lesson_type_mode=LessonTypeMode.TRANSITIONING,
+        max_sessions_per_week=2,
+    )
+    issues = validate(Schedule((standard, double)), _parsed(student), _settings())
+    assert "H11_LESSON_TYPE_STAGE" not in _codes(issues)
+
+
+def test_matching_stage_and_type_has_no_h11_issue():
+    student = _student(
+        "S1", [Window(0, 480, 800, (HOME,))], lesson_type_mode=LessonTypeMode.DOUBLE_ONLY,
+    )
+    lesson = _lesson("S1", 0, 480, 560, LessonType.DOUBLE, HOME, MALL)
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    assert "H11_LESSON_TYPE_STAGE" not in _codes(issues)
+
+
+# --- manual-edit overrides (SPEC §6.1/§8, added 2026-12-13) ----------------------------------
+
+
+def test_override_downgrades_a_matching_issue_to_a_warning():
+    student = _student("S1", [Window(0, 480, 540, (HOME,))])  # window ends at 540
+    # The lesson runs past the student's own window (H1_WINDOW), but this lesson's own
+    # override_codes says the instructor already confirmed exactly that.
+    lesson = _lesson(
+        "S1", 0, 480, 560, LessonType.STANDARD, HOME, HOME, override_codes=("H1_WINDOW",),
+    )
+    issues = validate(Schedule((lesson,)), _parsed(student), _settings())
+    window_issues = [i for i in issues if i.code == "H1_WINDOW"]
+    assert len(window_issues) == 1
+    assert window_issues[0].severity == Severity.WARNING
+
+
+def test_override_on_a_different_students_lesson_does_not_downgrade_this_one():
+    student = _student("S1", [Window(0, 480, 540, (HOME,))])
+    other = _student("S2", [Window(0, 480, 800, (HOME,))])
+    lesson = _lesson("S1", 0, 480, 560, LessonType.STANDARD, HOME, HOME)  # no override
+    other_lesson = _lesson(
+        "S2", 0, 600, 660, LessonType.STANDARD, HOME, HOME, override_codes=("H1_WINDOW",),
+    )
+    issues = validate(Schedule((lesson, other_lesson)), _parsed(student, other), _settings())
+    window_issues = [i for i in issues if i.code == "H1_WINDOW" and i.student_id == "S1"]
+    assert len(window_issues) == 1
+    assert window_issues[0].severity == Severity.ERROR
+
+
+def test_overlap_is_never_downgraded_even_with_a_matching_override_code():
+    # H2_OVERLAP isn't in OVERRIDABLE_CODES at all, so even a (nonsensical) attempt to override
+    # it by name must have no effect -- the one rule the instructor can never confirm past.
+    student = _student("S1", [Window(0, 480, 800, (HOME,))])
+    lessons = (
+        _lesson(
+            "S1", 0, 480, 540, LessonType.STANDARD, HOME, HOME,
+            override_codes=("H2_OVERLAP",),
+        ),
+        _lesson(
+            "S1", 0, 500, 560, LessonType.STANDARD, HOME, HOME,
+            override_codes=("H2_OVERLAP",),
+        ),
+    )
+    issues = validate(Schedule(lessons), _parsed(student), _settings())
+    overlap_issues = [i for i in issues if i.code == "H2_OVERLAP"]
+    assert len(overlap_issues) == 1
+    assert overlap_issues[0].severity == Severity.ERROR
+
+
+def test_override_of_a_daily_session_cap_downgrades_by_day_not_student():
+    # H7_TOO_MANY_SESSIONS has no student_id of its own (it's a whole-day count) -- matched by
+    # day instead, via whichever lesson that day actually carries the override.
+    settings = _settings()
+    students = [_student(f"S{i}", [Window(0, 0, 1440, (HOME,))]) for i in range(9)]
+    lessons = [
+        _lesson(f"S{i}", 0, i * 40, i * 40 + 40, LessonType.STANDARD, HOME, HOME)
+        for i in range(8)
+    ]
+    # the 9th session this day tips it over max_sessions_per_day_exception (8) -- confirmed by
+    # the instructor on this one lesson specifically.
+    lessons.append(_lesson(
+        "S8", 0, 320, 360, LessonType.STANDARD, HOME, HOME,
+        override_codes=("H7_TOO_MANY_SESSIONS",),
+    ))
+    issues = validate(Schedule(tuple(lessons)), _parsed(*students), settings)
+    cap_issues = [i for i in issues if i.code == "H7_TOO_MANY_SESSIONS"]
+    assert len(cap_issues) == 1
+    assert cap_issues[0].severity == Severity.WARNING
 
 
 # --- integration: the real fixture ---------------------------------------------------------

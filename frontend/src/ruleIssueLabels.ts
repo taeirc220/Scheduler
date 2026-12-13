@@ -18,6 +18,8 @@ const LABELS: Record<string, string> = {
   H8_TOO_MANY_SESSIONS_FOR_STUDENT: 'יותר שיעורים השבוע ממקסימום המפגשים שהוגדר לתלמיד/ה',
   H7_TOO_MANY_SESSIONS: 'יותר מדי שיעורים/טסטים ביום הזה',
   H7_TOO_MANY_EXCEPTION_DAYS: 'יותר מיום אחד השבוע עם 8 שיעורים/טסטים',
+  H9_TOO_MANY_CONSECUTIVE_WITHOUT_BREAK: 'שלושה שיעורים ברצף בלי הפסקה אמיתית',
+  H11_LESSON_TYPE_STAGE: 'סוג השיעור לא תואם את השלב של התלמיד/ה',
   H4_LOCK_VIOLATED: 'שיעור נעול לא נשמר כפי שהיה',
   H5_UNVERIFIED: 'המקום בשיעור הזה לא אומת',
   H6_OUTSIDE_HOURS: 'השיעור יוצא משעות העבודה',

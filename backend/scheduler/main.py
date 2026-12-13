@@ -72,6 +72,7 @@ from scheduler.rules import (
     TravelMinutes,
     drive_minutes,
     internal_test_option_for_lesson,
+    split_overridable,
     transfer_info,
     validate,
 )
@@ -137,6 +138,7 @@ def _issue_dict(issue: Issue) -> dict:
         "student_id": issue.student_id,
         "detail": issue.detail,
         "dropped": issue.dropped,
+        "day": issue.day,
     }
 
 
@@ -1048,6 +1050,27 @@ def _prepare_week_and_travel(
     return week, travel_minutes, meeting_point
 
 
+def _reattach_override_codes(schedule: Schedule, locked_lessons: tuple[Lesson, ...]) -> Schedule:
+    """A locked lesson survives a (partial) re-solve exactly (H4) -- same student, day, start,
+    end, type, pickup, drop -- but not as the same `Lesson` object: the solver re-derives it
+    from a pinned single-point `Candidate` (`_locked_candidate`, solver.py), which has no
+    `override_codes` field to carry across. Re-attaches it here, by (student_id, day) -- the
+    one pair H4 guarantees stays unique and unchanged -- so a confirmed override (SPEC §6.1/§8,
+    added 2026-12-13) still marks the lesson, and `validate()`'s own downgrade step still
+    applies, after every re-solve."""
+    override_by_key = {
+        (lesson.student_id, lesson.day): lesson.override_codes
+        for lesson in locked_lessons if lesson.override_codes
+    }
+    if not override_by_key:
+        return schedule
+    return Schedule(tuple(
+        replace(lesson, override_codes=override_by_key[(lesson.student_id, lesson.day)])
+        if (lesson.student_id, lesson.day) in override_by_key else lesson
+        for lesson in schedule.lessons
+    ))
+
+
 def _run_solve(
     parsed: ParseResult, settings: Settings, places: dict,
     locked_lessons: tuple[Lesson, ...] = (), week_routing: WeekRouting | None = None,
@@ -1075,6 +1098,10 @@ def _run_solve(
             driving_tests=driving_tests, fairness_boost_by_student=fairness_boost_by_student,
             internal_tests=internal_tests, internal_test_meeting_point=meeting_point,
             reflow_sink=reflow_sink,
+        )
+        session.solve_result = replace(
+            session.solve_result,
+            schedule=_reattach_override_codes(session.solve_result.schedule, locked_lessons),
         )
         session.stage2_reflow_state = reflow_sink.get("state")
         if _schedule_has_rule_violations(
@@ -1268,6 +1295,7 @@ def _lesson_dict(
         "pickup_label": export._place_display(lesson.pickup, places_by_id),
         "drop_label": export._place_display(lesson.drop, places_by_id),
         "chained": lesson.chained, "locked": lesson.locked,
+        "override_codes": list(lesson.override_codes),
         # SPEC §6.1 (added 2026-11-25): the three-state handover classification (CHAINED,
         # HANDOVER, SOLO) plus the two display minute figures that replaced the old single,
         # ambiguous "transfer time" (which showed 0 for a same-place handover exactly as it
@@ -2187,11 +2215,26 @@ def _resolve_chain_flags(
     return tuple(resolved[id(lesson)] for lesson in lessons)
 
 
-def _apply_edit(lessons: tuple[Lesson, ...]) -> list[Issue]:
-    """Validates the proposed schedule and only applies it if every hard rule still passes;
-    the session (and so GET /api/review) is left exactly as it was otherwise. A warning (e.g.
+def _apply_edit(
+    lessons: tuple[Lesson, ...], override_indices: tuple[int, ...] = (),
+    confirm_override: bool = False,
+) -> list[Issue]:
+    """Validates the proposed schedule and only applies it if every hard rule still passes (or
+    the instructor already confirmed past whatever overridable one didn't, see below); the
+    session (and so GET /api/review) is left exactly as it was otherwise. A warning (e.g.
     H2_CHAIN_LEG_OVER_TARGET -- legal, just over the soft target) never blocks an edit, same as
     it never blocks a solve; only an error does.
+
+    Overrides (SPEC §6.1/§8, added 2026-12-13): manual add/move/swap/lesson-type-change let the
+    instructor confirm past any rule but H2_OVERLAP (`split_overridable`, rules.py -- the same
+    list `validate()`'s own downgrade step uses, so a confirmed override really does stop
+    blocking on every later check too, not just this one). Without `confirm_override`, an
+    overridable error is returned here exactly like a blocking one -- `_reject_or_confirm`
+    (the caller) is what tells the two apart to raise 422 vs. 409. With it, every lesson at
+    `override_indices` (the one(s) this edit actually touched) gets its own matching issue
+    codes recorded on `override_codes` -- by student where the issue has one, by day for H7's
+    two day-level codes -- and is locked, same as any other confirmed override, so a later
+    re-solve keeps it exactly.
 
     Clears any pending break-suggestion undo (SPEC §8): that one-click undo only ever reaches
     back to the single edit that accepted the suggestion, never past whatever the instructor
@@ -2204,15 +2247,51 @@ def _apply_edit(lessons: tuple[Lesson, ...]) -> list[Issue]:
     settings = Settings(working_hours=_effective_working_hours())
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
     lessons = _resolve_chain_flags(lessons, travel_minutes, settings)
-    errors = [i for i in _validate_edit(Schedule(lessons)) if i.severity == Severity.ERROR]
-    if not errors:
-        session.solve_result = replace(session.solve_result, schedule=Schedule(lessons))
-    return errors
+    blocking, overridable = split_overridable(_validate_edit(Schedule(lessons)))
+    if blocking:
+        return blocking
+    if overridable and not confirm_override:
+        return overridable
+    if overridable:
+        codes_by_student: dict[str, set[str]] = defaultdict(set)
+        codes_by_day: dict[int, set[str]] = defaultdict(set)
+        all_codes = {issue.code for issue in overridable}
+        for issue in overridable:
+            if issue.student_id is not None:
+                codes_by_student[issue.student_id].add(issue.code)
+            if issue.day is not None:
+                codes_by_day[issue.day].add(issue.code)
+        lessons_list = list(lessons)
+        for idx in override_indices:
+            lesson = lessons_list[idx]
+            codes = codes_by_student.get(lesson.student_id, set()) | codes_by_day.get(
+                lesson.day, set(),
+            )
+            if "H7_TOO_MANY_EXCEPTION_DAYS" in all_codes:
+                codes = codes | {"H7_TOO_MANY_EXCEPTION_DAYS"}
+            lessons_list[idx] = replace(lesson, override_codes=tuple(sorted(codes)), locked=True)
+        lessons = tuple(lessons_list)
+    session.solve_result = replace(session.solve_result, schedule=Schedule(lessons))
+    return []
 
 
 def _reject_if_invalid(issues: list[Issue]) -> None:
     if issues:
         raise HTTPException(status_code=422, detail=[_issue_dict(i) for i in issues])
+
+
+def _reject_or_confirm(issues: list[Issue]) -> None:
+    """For the override-aware edit endpoints (add/move/swap/lesson-type-change): `_apply_edit`
+    already decided blocking vs. overridable-but-unconfirmed -- this just picks the matching
+    HTTP status for whichever list it returned (both are ERROR-only by construction, so
+    `split_overridable` here only re-derives which category this already-settled list is, never
+    makes a new decision). Empty means `_apply_edit` already applied the change."""
+    if not issues:
+        return
+    blocking, overridable = split_overridable(issues)
+    if blocking:
+        raise HTTPException(status_code=422, detail=[_issue_dict(i) for i in blocking])
+    raise HTTPException(status_code=409, detail=[_issue_dict(i) for i in overridable])
 
 
 class SetLocked(BaseModel):
@@ -2316,18 +2395,22 @@ def undo_break_suggestion() -> dict:
 class MoveLesson(BaseModel):
     day: int = Field(ge=0, le=len(DAY_HEADERS) - 1)
     start: int = Field(ge=0, le=24 * 60)
+    confirm_override: bool = False
 
 
 @app.post("/api/review/lessons/{index}/move")
 def move_lesson(index: int, body: MoveLesson) -> dict:
     """SPEC §8 move: the lesson's own length is kept; everything else (H1/H2/H5/H6...) is
-    re-checked by validate(), not assumed."""
+    re-checked by validate(), not assumed. `confirm_override` (SPEC §6.1/§8, added
+    2026-12-13): any rule but H2_OVERLAP can be confirmed past -- see `_apply_edit`."""
     schedule = _get_schedule()
     lesson = _lesson_at(schedule, index)
     duration = lesson.end - lesson.start
     lessons = list(schedule.lessons)
     lessons[index] = replace(lesson, day=body.day, start=body.start, end=body.start + duration)
-    _reject_if_invalid(_apply_edit(tuple(lessons)))
+    _reject_or_confirm(_apply_edit(
+        tuple(lessons), override_indices=(index,), confirm_override=body.confirm_override,
+    ))
     return review()
 
 
@@ -2383,6 +2466,7 @@ class AddLesson(BaseModel):
     day: int = Field(ge=0, le=len(DAY_HEADERS) - 1)
     start: int = Field(ge=0, le=24 * 60)
     pickup: Place
+    confirm_override: bool = False
 
 
 @app.post("/api/review/add")
@@ -2392,7 +2476,9 @@ def add_lesson(body: AddLesson) -> dict:
     then re-checked by validate(), same as any other edit. Locked automatically (SPEC §6.2,
     2026-11-16): a lesson the instructor deliberately added back is kept on every later
     re-solve regardless of the cost-aware objective's own cost/value weighing, exactly like
-    any other H4 lock -- never silently dropped again as "not worth it.\""""
+    any other H4 lock -- never silently dropped again as "not worth it." `confirm_override`
+    (SPEC §6.1/§8, added 2026-12-13): any rule but H2_OVERLAP can be confirmed past -- see
+    `_apply_edit`."""
     schedule = _get_schedule()
     student = _find_student(body.student_id)
     required_drop = drop_place_for(body.lesson_type, body.pickup)
@@ -2409,19 +2495,25 @@ def add_lesson(body: AddLesson) -> dict:
         student_id=student.id, day=body.day, start=body.start, end=body.start + duration,
         lesson_type=body.lesson_type, pickup=pickup_location, drop=drop_location, locked=True,
     )
-    _reject_if_invalid(_apply_edit((*schedule.lessons, new_lesson)))
+    _reject_or_confirm(_apply_edit(
+        (*schedule.lessons, new_lesson), override_indices=(len(schedule.lessons),),
+        confirm_override=body.confirm_override,
+    ))
     return review()
 
 
 class ChangeLessonType(BaseModel):
     lesson_type: LessonType
+    confirm_override: bool = False
 
 
 @app.post("/api/review/lessons/{index}/type")
 def change_lesson_type(index: int, body: ChangeLessonType) -> dict:
     """SPEC §8 change type: the pickup place and student are kept; the required drop-off
     (A1/A2) can differ by type (e.g. STANDARD home->home vs. DOUBLE home->mall), so it's
-    re-derived and re-resolved, never assumed to still be the old drop-off."""
+    re-derived and re-resolved, never assumed to still be the old drop-off. `confirm_override`
+    (SPEC §6.1/§8, added 2026-12-13): any rule but H2_OVERLAP can be confirmed past -- see
+    `_apply_edit`."""
     schedule = _get_schedule()
     lesson = _lesson_at(schedule, index)
     student = _find_student(lesson.student_id)
@@ -2438,12 +2530,15 @@ def change_lesson_type(index: int, body: ChangeLessonType) -> dict:
     lessons[index] = replace(
         lesson, lesson_type=body.lesson_type, end=lesson.start + duration, drop=drop_location,
     )
-    _reject_if_invalid(_apply_edit(tuple(lessons)))
+    _reject_or_confirm(_apply_edit(
+        tuple(lessons), override_indices=(index,), confirm_override=body.confirm_override,
+    ))
     return review()
 
 
 class SwapStudents(BaseModel):
     other_index: int
+    confirm_override: bool = False
 
 
 def _rebuilt_for_other_student(lesson: Lesson, student) -> Lesson | None:
@@ -2480,7 +2575,9 @@ def _rebuilt_for_other_student(lesson: Lesson, student) -> Lesson | None:
 def swap_lesson_students(index: int, body: SwapStudents) -> dict:
     """SPEC §8 swap student: the two slots' own times/types/chaining are kept; only which
     student fills each is exchanged, with each side's Location re-resolved for its new
-    student, never reused from the old one."""
+    student, never reused from the old one. `confirm_override` (SPEC §6.1/§8, added
+    2026-12-13): any rule but H2_OVERLAP can be confirmed past for either side -- see
+    `_apply_edit`."""
     if index == body.other_index:
         raise HTTPException(status_code=422, detail="CANNOT_SWAP_WITH_ITSELF")
     schedule = _get_schedule()
@@ -2496,7 +2593,10 @@ def swap_lesson_students(index: int, body: SwapStudents) -> dict:
 
     lessons = list(schedule.lessons)
     lessons[index], lessons[body.other_index] = new_a, new_b
-    _reject_if_invalid(_apply_edit(tuple(lessons)))
+    _reject_or_confirm(_apply_edit(
+        tuple(lessons), override_indices=(index, body.other_index),
+        confirm_override=body.confirm_override,
+    ))
     return review()
 
 
