@@ -8,7 +8,7 @@ import io
 from datetime import date, timedelta
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.page import PageMargins
 from openpyxl.worksheet.pagebreak import Break
 from openpyxl.worksheet.worksheet import Worksheet
@@ -487,10 +487,32 @@ def _messages_sheet(
         sheet.cell(row=sheet.max_row, column=2).alignment = Alignment(wrap_text=True)
 
 
+# Columns 2-8 of the print view's own table (column 1 is "יום", the day label -- SPEC §10,
+# redone 2026-12-15, instructor report: "only the first 8 columns of the current [print]
+# schedule table, in the same order" -- the previous version's last two minute-figure columns
+# ("הסעת התלמיד הקודם (דק')"/"נסיעה לבד לפני האיסוף (דק')") are dropped; the transfer *kind*
+# label ("מחובר/החלפה במקום/נפרד") stays, since that's the qualitative fact a printed page the
+# instructor carries actually needs, not the exact minute count.
 _PRINT_HEADER = (
     "שעת התחלה", "שעת סיום", "תלמיד/ה", "סוג שיעור", "איסוף", "הורדה",
-    "מחובר/החלפה במקום/נפרד", "הסעת התלמיד הקודם (דק')", "נסיעה לבד לפני האיסוף (דק')",
+    "מחובר/החלפה במקום/נפרד",
 )
+
+# A pastel fill per weekday (Sunday first, matching DAY_HEADERS' own order, SPEC §10, added
+# 2026-12-15) -- applied to a day's whole block of rows so the day boundary stays visible on a
+# page without re-reading the day label (only ever written on that block's first row). A
+# driving-test/internal-test row's own fill (_DRIVING_TEST_FILL/_INTERNAL_TEST_FILL) is applied
+# afterwards and wins, since that highlight is a more specific, pre-existing signal.
+_PRINT_DAY_FILLS = (
+    PatternFill(start_color="FFEAF2FB", end_color="FFEAF2FB", fill_type="solid"),  # Sunday
+    PatternFill(start_color="FFEDF7EC", end_color="FFEDF7EC", fill_type="solid"),  # Monday
+    PatternFill(start_color="FFFBEEF4", end_color="FFFBEEF4", fill_type="solid"),  # Tuesday
+    PatternFill(start_color="FFF3EEFB", end_color="FFF3EEFB", fill_type="solid"),  # Wednesday
+    PatternFill(start_color="FFFFF2E2", end_color="FFFFF2E2", fill_type="solid"),  # Thursday
+    PatternFill(start_color="FFE8F7F6", end_color="FFE8F7F6", fill_type="solid"),  # Friday
+)
+_PRINT_HEADER_FILL = PatternFill(start_color="FFFFE066", end_color="FFFFE066", fill_type="solid")
+_PRINT_BORDER = Border(*(Side(style="thin"),) * 4)
 
 
 def _print_view_sheet(
@@ -500,13 +522,18 @@ def _print_view_sheet(
     internal_tests: tuple[InternalTest, ...] = (),
     internal_test_meeting_point: Location | None = None,
 ) -> None:
-    """A print-friendly daily view (SPEC §10): one page per day, landscape, the header row
-    repeated on every printed page -- for the instructor to print and carry, not to scroll.
-    Driving-test blocks are merged into each day's own rows in chronological order (added
-    2026-11-30), same as the weekly sheet, so the printed page matches what's on screen."""
+    """A print-friendly daily view (SPEC §10, redone 2026-12-15): one page per day, A4
+    landscape, fit to page width, the header row repeated on every printed page -- for the
+    instructor to print and carry, not to scroll. Driving-test blocks are merged into each
+    day's own rows in chronological order (added 2026-11-30), same as the weekly sheet, so the
+    printed page matches what's on screen."""
     sheet = workbook.create_sheet("תצוגה להדפסה")
     sheet.sheet_view.rightToLeft = True
     sheet.page_setup.orientation = "landscape"
+    sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+    sheet.page_setup.fitToWidth = 1
+    sheet.page_setup.fitToHeight = 0  # unlimited pages tall, just fit the width to one page
+    sheet.sheet_properties.pageSetUpPr.fitToPage = True
     sheet.page_margins = PageMargins(left=0.5, right=0.5, top=0.5, bottom=0.5)
     sheet.print_title_rows = "1:1"
 
@@ -516,18 +543,25 @@ def _print_view_sheet(
     for test in driving_tests:
         tests_by_day.setdefault(test.day, []).append(test)
     days = sorted(set(by_day) | set(tests_by_day))
-    sheet.append(("יום", *_PRINT_HEADER))
+    header = ("יום", *_PRINT_HEADER)
+    sheet.append(header)
     for cell in sheet[1]:
         cell.font = Font(bold=True)
+        cell.fill = _PRINT_HEADER_FILL
+        cell.border = _PRINT_BORDER
     sheet.freeze_panes = "A2"
-    _write_test_legend(sheet, start_column=len(_PRINT_HEADER) + 3)
+    # Readable, fixed widths (SPEC §10) rather than auto-fit -- a day/time/transfer-kind column
+    # needs far less room than a student name or a full address.
+    for letter, width in zip("ABCDEFGH", (14, 11, 11, 16, 20, 22, 22, 16), strict=True):
+        sheet.column_dimensions[letter].width = width
+    _write_test_legend(sheet, start_column=len(header) + 2)
 
     for day in days:
         lessons = by_day.get(day, [])
-        entries: list[tuple[int, tuple, str, float | str]] = []
+        entries: list[tuple[int, tuple, str]] = []
         for index, lesson in enumerate(lessons):
             prev = lessons[index - 1] if index > 0 else None
-            transfer_columns = _transfer_columns(prev, lesson, settings, travel_minutes)
+            transfer_label = _transfer_columns(prev, lesson, settings, travel_minutes)[0]
             student = students_by_id.get(lesson.student_id)
             name = student.name if student is not None else lesson.student_id
             type_label = (
@@ -542,10 +576,10 @@ def _print_view_sheet(
                 _format_time(lesson.start), _format_time(lesson.end), name, type_label,
                 _place_display(lesson.pickup, places_by_id),
                 _place_display(lesson.drop, places_by_id),
-                *transfer_columns,
+                transfer_label,
             )
             kind = "internal" if lesson.lesson_type == LessonType.INTERNAL_TEST else ""
-            entries.append((lesson.start, row, kind, transfer_columns[-1]))
+            entries.append((lesson.start, row, kind))
         for test in tests_by_day.get(day, []):
             names = ", ".join(
                 students_by_id[sid].name if sid in students_by_id else sid
@@ -554,27 +588,23 @@ def _print_view_sheet(
             mall = _PLACE_FALLBACK[Place.MALL]
             row = (
                 _format_time(test.block_start(settings)), _format_time(test.block_end(settings)),
-                names, _driving_test_label(test.student_ids), mall, mall, "נפרד", "", "",
+                names, _driving_test_label(test.student_ids), mall, mall, "נפרד",
             )
-            entries.append((test.block_start(settings), row, "driving", ""))
+            entries.append((test.block_start(settings), row, "driving"))
         entries.sort(key=lambda entry: entry[0])
 
         day_date = (week_start + timedelta(days=day)).strftime("%d/%m/%Y")
         day_label = f"יום {_DAY_NAMES[day]} ({day_date})"
-        for index, (_start, row, kind, solo_minutes) in enumerate(entries):
+        day_fill = _PRINT_DAY_FILLS[day % len(_PRINT_DAY_FILLS)]
+        for index, (_start, row, kind) in enumerate(entries):
             sheet.append((day_label if index == 0 else "", *row))
-            if kind != "driving":
-                _highlight_long_solo_drive(
-                    sheet.cell(row=sheet.max_row, column=10), solo_minutes, settings,
-                )
+            _apply_row_fill(sheet, sheet.max_row, 1, len(header), day_fill)
             if kind == "driving":
-                _apply_row_fill(
-                    sheet, sheet.max_row, 1, len(_PRINT_HEADER) + 1, _DRIVING_TEST_FILL,
-                )
+                _apply_row_fill(sheet, sheet.max_row, 1, len(header), _DRIVING_TEST_FILL)
             elif kind == "internal":
-                _apply_row_fill(
-                    sheet, sheet.max_row, 1, len(_PRINT_HEADER) + 1, _INTERNAL_TEST_FILL,
-                )
+                _apply_row_fill(sheet, sheet.max_row, 1, len(header), _INTERNAL_TEST_FILL)
+            for cell in sheet[sheet.max_row]:
+                cell.border = _PRINT_BORDER
         if day != days[-1]:
             sheet.row_breaks.append(Break(id=sheet.max_row))
 

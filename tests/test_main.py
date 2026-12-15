@@ -3875,7 +3875,7 @@ def test_messages_lists_one_row_per_scheduled_student_with_a_whatsapp_link(monke
         assert item["status"] == "not_sent"
         assert item["whatsapp_link"].startswith("https://wa.me/")
         assert "מה קורה" in item["message"]
-        assert item["message"].splitlines()[-1] == "נפגש :)"
+        assert item["message"].splitlines()[-1] == "ניפגש :)"  # SPEC §8 (fixed 2026-12-15)
 
 
 def test_marking_a_message_sent_is_reflected_in_the_counter(monkeypatch):

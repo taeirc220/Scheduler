@@ -96,29 +96,38 @@ def build_student_message(
                 ) if internal_test is not None and travel_minutes is not None else None
             )
             test_time = format_time(option.test_start) if option is not None else ""
+            # SPEC §8 (redone 2026-12-15, instructor report): an internal test's own fixed
+            # point (the meeting point, not the lesson's real pickup/drop -- those are a
+            # scheduling detail, not where the student actually experiences this session) for
+            # both ends of the new unified pickup/drop phrase, same as a driving test's own
+            # fixed point below -- the old separate "נקודת מפגש:" label is now redundant with it.
+            meeting = INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME
             lines.append(
                 f"שיעור כפול + טסט פנימי ביום {DAY_NAMES[lesson.day]} ({lesson_date}) "
-                f"ב-{test_time}, נקודת מפגש: {INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME}",
+                f"ב-{test_time}, מ-{meeting} וסיום ב-{meeting}",
             )
             continue
         pickup_display = place_display(lesson.pickup, places_by_id)
         drop_display = place_display(lesson.drop, places_by_id)
-        place_text = f"איסוף מ{pickup_display}"
-        if drop_display != pickup_display:
-            place_text += f", סיום ב{drop_display}"
+        # SPEC §8 (redone 2026-12-15, instructor report): always both ends, even when pickup
+        # and drop-off are the same place -- the student should never have to guess whether an
+        # omitted drop-off meant "same as pickup" or was simply left out.
         lines.append(
             f"יום {DAY_NAMES[lesson.day]} ({lesson_date}), "
             f"{format_time(lesson.start)}-{format_time(lesson.end)}: "
             f"{LESSON_TYPE_LABELS[lesson.lesson_type.value]}, "
-            f"{place_text}",
+            f"מ-{pickup_display} וסיום ב-{drop_display}",
         )
     if test is not None:
         test_date = (week_start + timedelta(days=test.day)).strftime("%d/%m")
         block_start_text = format_time(test.block_start(settings))
+        # SPEC §6.5/§8: a driving-test block is mall-anchored on both ends (pickup before the
+        # test, drop back after) -- its own fixed point, same as the internal test's above.
+        mall = PLACE_FALLBACK[Place.MALL]
         lines.append(
             f"{driving_test_label(test.student_ids)} ביום {DAY_NAMES[test.day]} "
             f"({test_date}) ב-{format_time(test.test_start)}, "
-            f"איסוף מ{PLACE_FALLBACK[Place.MALL]} ב-{block_start_text}",
+            f"מ-{mall} וסיום ב-{mall} (איסוף ב-{block_start_text})",
         )
-    lines.append("נפגש :)")
+    lines.append("ניפגש :)")
     return "\n".join(lines)

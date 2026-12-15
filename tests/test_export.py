@@ -444,11 +444,12 @@ def test_messages_sheet_names_the_end_place_when_it_differs_from_pickup():
     )
     sheets = _basic_export([lesson], [student])
     _, message, _ = _rows(sheets["הודעות"])[0]
-    assert "איסוף מבית" in message
-    assert "סיום בקניון איילון" in message
+    assert "מ-בית וסיום ב-קניון איילון" in message
 
 
-def test_messages_sheet_omits_end_place_when_it_matches_pickup():
+def test_messages_sheet_names_the_end_place_even_when_it_matches_pickup():
+    # SPEC §8 (redone 2026-12-15, instructor report): always both ends now, even when they're
+    # the same place -- an omitted drop-off used to be ambiguous (same as pickup, or left out?).
     student = _student("S1", "דנה", [Window(0, 480, 540, (Place.HOME,))])
     lesson = Lesson(
         student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
@@ -456,7 +457,7 @@ def test_messages_sheet_omits_end_place_when_it_matches_pickup():
     )
     sheets = _basic_export([lesson], [student])
     _, message, _ = _rows(sheets["הודעות"])[0]
-    assert "סיום ב" not in message
+    assert "מ-בית וסיום ב-בית" in message
 
 
 # --- run details sheet ----------------------------------------------------------------------------
@@ -492,6 +493,62 @@ def test_print_view_is_landscape_with_a_page_break_between_days():
     sheet = sheets["תצוגה להדפסה"]
     assert sheet.page_setup.orientation == "landscape"
     assert len(sheet.row_breaks.brk) == 1  # one break, between the two days
+
+
+def test_print_view_has_exactly_the_first_8_columns_in_order():
+    # SPEC §10 (redone 2026-12-15, instructor report): only the first 8 columns of the print
+    # view's own table -- the two minute-figure columns at the end are dropped, everything
+    # before them (including the transfer *kind* label) stays, same order.
+    student = _student("S1", "דנה", [Window(0, 480, 540, (Place.HOME,))])
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    sheets = _basic_export([lesson], [student])
+    sheet = sheets["תצוגה להדפסה"]
+    header = [sheet.cell(row=1, column=col).value for col in range(1, 9)]
+    assert header == [
+        "יום", "שעת התחלה", "שעת סיום", "תלמיד/ה", "סוג שיעור", "איסוף", "הורדה",
+        "מחובר/החלפה במקום/נפרד",
+    ]
+
+
+def test_print_view_is_a4_and_fits_to_page_width():
+    sheets = _basic_export([], [_student("S1", "דנה", [])])
+    sheet = sheets["תצוגה להדפסה"]
+    assert str(sheet.page_setup.paperSize) == sheet.PAPERSIZE_A4
+    assert sheet.page_setup.fitToWidth == 1
+    assert sheet.sheet_properties.pageSetUpPr.fitToPage is True
+
+
+def test_print_view_header_row_is_filled_yellow():
+    sheets = _basic_export([], [_student("S1", "דנה", [])])
+    sheet = sheets["תצוגה להדפסה"]
+    assert sheet.cell(row=1, column=1).fill.fgColor.rgb == "FFFFE066"
+
+
+def test_print_view_gives_each_day_its_own_pastel_fill():
+    student = _student(
+        "S1", "דנה", [Window(0, 480, 540, (Place.HOME,)), Window(1, 480, 540, (Place.HOME,))],
+    )
+    lessons = [
+        Lesson(student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("S1"), drop=_home("S1")),
+        Lesson(student_id="S1", day=1, start=480, end=540, lesson_type=LessonType.STANDARD,
+               pickup=_home("S1"), drop=_home("S1")),
+    ]
+    sheets = _basic_export(lessons, [student])
+    sheet = sheets["תצוגה להדפסה"]
+    sunday_fill = sheet.cell(row=2, column=1).fill.fgColor.rgb
+    monday_fill = sheet.cell(row=3, column=1).fill.fgColor.rgb
+    assert sunday_fill != monday_fill
+    assert sunday_fill != "00000000" and monday_fill != "00000000"
+
+
+def test_print_view_cells_have_a_border():
+    sheets = _basic_export([], [_student("S1", "דנה", [])])
+    sheet = sheets["תצוגה להדפסה"]
+    assert sheet.cell(row=1, column=1).border.bottom.style == "thin"
 
 
 # --- fixture integration ------------------------------------------------------------------------
@@ -631,7 +688,7 @@ def test_messages_sheet_includes_a_test_line_for_a_test_student_with_no_lessons(
     message = rows[0][1]
     assert "טסט + שיעור בודד ביום שלישי" in message
     assert "14:00" in message
-    assert "איסוף מקניון איילון ב-13:10" in message
+    assert "מ-קניון איילון וסיום ב-קניון איילון (איסוף ב-13:10)" in message
 
 
 def test_messages_sheet_includes_both_lessons_and_the_test_line_for_the_same_student():
@@ -726,7 +783,7 @@ def test_messages_sheet_shows_the_fixed_test_time_for_an_internal_test_lesson():
     assert "15:30" in message  # the test's own fixed start, not the session's 14:30/16:10
     assert "14:30" not in message
     assert "16:10" not in message
-    assert "נקודת מפגש" in message
+    assert "מ-טבנקין 37, תל אביב וסיום ב-טבנקין 37, תל אביב" in message
 
 
 def test_internal_test_lesson_shows_the_fixed_test_time_on_the_weekly_and_print_rows():

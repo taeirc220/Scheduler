@@ -111,7 +111,7 @@ def test_build_student_message_opening_and_closing_lines():
     )
     lines = message.split("\n")
     assert lines[0] == "מה קורה אגמון?"
-    assert lines[-1] == "נפגש :)"
+    assert lines[-1] == "ניפגש :)"  # SPEC §8 (fixed 2026-12-15): was misspelled "נפגש"
 
 
 def test_build_student_message_test_line_uses_the_mall_and_block_start():
@@ -119,4 +119,25 @@ def test_build_student_message_test_line_uses_the_mall_and_block_start():
     test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
     message = build_student_message(student, [], test, None, _settings(), date(2026, 12, 6), {})
     assert "קניון איילון" in message
-    assert "נפגש :)" in message.split("\n")[-1]
+    assert "ניפגש :)" in message.split("\n")[-1]
+
+
+def test_build_student_message_regular_lesson_names_both_ends_even_when_equal():
+    # SPEC §8 (redone 2026-12-15, instructor report): "מ-<pickup> וסיום ב-<drop-off>", both
+    # ends always shown, even when pickup and drop-off are the same place.
+    student = _student("S1", "אגמון כהן")
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    message = build_student_message(
+        student, [lesson], None, None, _settings(), date(2026, 12, 6), {},
+    )
+    assert "מ-בית וסיום ב-בית" in message
+
+
+def test_build_student_message_driving_test_uses_the_mall_for_both_ends():
+    student = _student("S1", "דנה")
+    test = DrivingTest(day=2, test_start=14 * 60, student_ids=("S1",))
+    message = build_student_message(student, [], test, None, _settings(), date(2026, 12, 6), {})
+    assert "מ-קניון איילון וסיום ב-קניון איילון" in message
