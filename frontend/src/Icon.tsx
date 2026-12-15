@@ -144,3 +144,19 @@ export function RefreshIcon({ size = 16 }: IconProps) {
     </svg>
   )
 }
+
+// Filled, not stroke-based like the set above -- the splash screen's own golden crown (SPEC
+// design pass, added 2026-12-15) is a fixed decoration, not a currentColor UI glyph.
+export function CrownIcon({ size = 16 }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
+      <path
+        d="M3 19h18l1.6-10.2-6 4.4-4.6-7.4-4.6 7.4-6-4.4L3 19Z"
+        fill="#F2BD13" stroke="#B5810A" strokeWidth={0.6} strokeLinejoin="round"
+      />
+      <circle cx="6.4" cy="7.6" r="1.3" fill="#FFE27A" />
+      <circle cx="12" cy="4.6" r="1.3" fill="#FFE27A" />
+      <circle cx="17.6" cy="7.6" r="1.3" fill="#FFE27A" />
+    </svg>
+  )
+}

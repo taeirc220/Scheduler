@@ -8,9 +8,11 @@ import '@fontsource/ibm-plex-sans-hebrew/600.css'
 import '@fontsource/ibm-plex-sans-hebrew/700.css'
 import './index.css'
 import App from './App.tsx'
+import SplashScreen from './SplashScreen.tsx'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />
+    <SplashScreen />
   </StrictMode>,
 )
