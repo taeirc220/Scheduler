@@ -370,6 +370,39 @@ def test_a_new_upload_clears_must_schedule():
     assert all(s["must_schedule"] is False for s in body["students"])
 
 
+def test_requests_default_to_not_removed():
+    _upload_fixture()
+    body = client.get("/api/requests").json()
+    assert all(s["removed"] is False for s in body["students"])
+    assert all(s["current_lesson_index"] is None for s in body["students"])
+
+
+def test_set_removed_round_trips():
+    _upload_fixture()
+    response = client.post("/api/requests/S001/remove", json={"removed": True})
+    assert response.json()["removed"] is True
+    assert client.get("/api/requests").json()["students"][0]["removed"] is True
+
+    back_off = client.post("/api/requests/S001/remove", json={"removed": False})
+    assert back_off.json()["removed"] is False
+
+
+def test_set_removed_unknown_student_is_404():
+    _upload_fixture()
+    response = client.post("/api/requests/NOPE/remove", json={"removed": True})
+    assert response.status_code == 404
+
+
+def test_a_new_upload_clears_removed_students():
+    _upload_fixture()
+    client.post("/api/requests/S001/remove", json={"removed": True})
+
+    _upload_fixture()  # fresh "next week" upload
+
+    body = client.get("/api/requests").json()
+    assert all(s["removed"] is False for s in body["students"])
+
+
 def test_requests_default_max_sessions_per_week_to_1():
     _upload_fixture()
     body = client.get("/api/requests").json()
@@ -3854,6 +3887,80 @@ def test_starting_a_fresh_solve_clears_outdated(monkeypatch):
     assert client.get("/api/review").json()["outdated"] is False
 
 
+def test_removing_a_student_after_a_solve_marks_the_schedule_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/requests/S1/remove", json={"removed": True})
+    assert client.get("/api/review").json()["outdated"] is True
+
+
+# --- Remove a student (SPEC §2/§7/§8, added 2026-12-16) ---------------------------------------
+
+
+def test_removing_a_student_excludes_them_from_solving_and_messages(monkeypatch):
+    """An explicit "הסר" (unlike toggling individual windows, or MANUALLY_REMOVED_REASON):
+    the student is dropped before candidate generation entirely, so they never appear in
+    `unscheduled` at all -- only in their own `removed_students` group."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    response = client.post("/api/requests/S2/remove", json={"removed": True})
+    assert response.json()["removed"] is True
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    review = client.get("/api/review").json()
+    assert "S2" not in {lesson["student_id"] for lesson in review["lessons"]}
+    assert "S2" not in {item["student_id"] for item in review["unscheduled"]}
+    assert review["removed_students"] == [{"id": "S2", "name": "B"}]
+
+    messages = client.get("/api/messages").json()
+    assert "S2" not in {item["student_id"] for item in messages["students"]}
+
+
+def test_undoing_a_removal_restores_the_student_to_the_requests_roster(monkeypatch):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()
+    client.post("/api/requests/S2/remove", json={"removed": True})
+
+    response = client.post("/api/requests/S2/remove", json={"removed": False})
+    assert response.json()["removed"] is False
+
+    client.post("/api/solve")
+    _wait_for_solve()
+    review = client.get("/api/review").json()
+    assert review["removed_students"] == []
+    assert "S2" in {lesson["student_id"] for lesson in review["lessons"]} | {
+        item["student_id"] for item in review["unscheduled"]
+    }
+
+
+def test_removing_a_scheduled_student_reports_their_lesson_index_for_optional_deletion(
+    monkeypatch,
+):
+    """SPEC §2: "if the student is already in the current schedule, ask whether to remove their
+    lesson too, and free the slot" -- the Requests screen uses `current_lesson_index` to offer
+    that, then reuses the existing DELETE /api/review/lessons/{index} endpoint itself."""
+    _solve_two_students(monkeypatch)
+    review = client.get("/api/review").json()
+    s1_index = next(i for i, lesson in enumerate(review["lessons"]) if lesson["student_id"] == "S1")
+
+    response = client.post("/api/requests/S1/remove", json={"removed": True})
+    assert response.json()["current_lesson_index"] == s1_index
+
+    delete_response = client.delete(f"/api/review/lessons/{s1_index}")
+    assert delete_response.status_code == 200
+    assert "S1" not in {lesson["student_id"] for lesson in delete_response.json()["lessons"]}
+
+
+def test_removing_a_student_never_touches_the_raw_parsed_roster(monkeypatch):
+    """Removal is session-only, never the uploaded workbook (SPEC §2/CLAUDE.md) -- the raw
+    roster `session.parsed` must keep the student exactly as uploaded."""
+    _set_minimal_ready_session()
+    client.post("/api/requests/S2/remove", json={"removed": True})
+    assert any(s.id == "S2" for s in session.parsed.students)
+
+
 # --- Messages screen (SPEC §8, added 2026-12-06) ----------------------------------------------
 
 
@@ -3931,5 +4038,97 @@ def test_marking_sent_without_a_solve_result_is_400():
     session.reset()
     response = client.post("/api/messages/S1/sent", json={"sent": True})
     assert response.status_code == 400
+
+
+# --- Messages day filter (SPEC §8, added 2026-12-16, instructor report) -----------------------
+
+
+def _solve_one_student_on_two_days(monkeypatch):
+    """S1 offers (and gets) a lesson on both Sunday and Monday -- the use case behind the day
+    filter: a full-week "dummy" solve where the instructor only wants to pull out one real
+    day's messages without the other days leaking in."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(
+                        Window(day=0, start=480, end=600, places=(Place.HOME,)),
+                        Window(day=1, start=480, end=600, places=(Place.HOME,)),
+                    ),
+                    home_address="address a"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60), 1: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+    session.max_sessions_per_week["S1"] = 2
+    client.post("/api/solve")
+    _wait_for_solve()
+    review = client.get("/api/review").json()
+    assert {lesson["day"] for lesson in review["lessons"]} == {0, 1}  # both days really landed
+
+
+def test_messages_with_no_day_filter_includes_every_lesson(monkeypatch):
+    _solve_one_student_on_two_days(monkeypatch)
+    message = client.get("/api/messages").json()["students"][0]["message"]
+    assert "יום ראשון" in message
+    assert "יום שני" in message
+
+
+def test_messages_day_filter_includes_only_the_selected_day(monkeypatch):
+    _solve_one_student_on_two_days(monkeypatch)
+
+    sunday_only = client.get("/api/messages?days=0").json()
+    assert sunday_only["total"] == 1
+    sunday_message = sunday_only["students"][0]["message"]
+    assert "יום ראשון" in sunday_message
+    assert "יום שני" not in sunday_message
+
+    monday_only = client.get("/api/messages?days=1").json()
+    monday_message = monday_only["students"][0]["message"]
+    assert "יום שני" in monday_message
+    assert "יום ראשון" not in monday_message
+
+
+def test_messages_day_filter_hides_students_with_nothing_on_the_selected_days(monkeypatch):
+    _solve_two_students(monkeypatch)  # S1 and S2 both only have a day-0 window/lesson
+    assert client.get("/api/messages?days=2").json()["students"] == []
+
+
+def test_sending_one_day_does_not_mark_a_different_day_sent(monkeypatch):
+    """SPEC §8: "Track it per student per day, so sending Sunday now doesn't mark them as done
+    for a later send of Monday.\""""
+    _solve_one_student_on_two_days(monkeypatch)
+
+    response = client.post("/api/messages/S1/sent", json={"sent": True, "days": [0]})
+    assert response.json()["students"][0]["status"] == "sent"  # Sunday-only view
+
+    monday_only = client.get("/api/messages?days=1").json()
+    assert monday_only["students"][0]["status"] == "not_sent"
+
+    full_week = client.get("/api/messages").json()
+    assert full_week["students"][0]["status"] == "needs_resend"  # only half of it is sent
+
+
+def test_sending_both_days_together_marks_the_full_week_sent(monkeypatch):
+    _solve_one_student_on_two_days(monkeypatch)
+    client.post("/api/messages/S1/sent", json={"sent": True, "days": [0, 1]})
+    assert client.get("/api/messages").json()["students"][0]["status"] == "sent"
+
+
+def test_unmarking_sent_for_one_day_clears_just_that_days_own_separate_mark(monkeypatch):
+    _solve_one_student_on_two_days(monkeypatch)
+    client.post("/api/messages/S1/sent", json={"sent": True, "days": [0]})
+    client.post("/api/messages/S1/sent", json={"sent": True, "days": [1]})
+
+    client.post("/api/messages/S1/sent", json={"sent": False, "days": [0]})
+
+    assert client.get("/api/messages?days=1").json()["students"][0]["status"] == "sent"
+    assert client.get("/api/messages?days=0").json()["students"][0]["status"] == "not_sent"
 
 

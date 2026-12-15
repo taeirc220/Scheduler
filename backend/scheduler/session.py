@@ -108,6 +108,15 @@ class Session:
     # weeks-long student trait -- starts empty each week and is cleared by reset(), never
     # persisted to disk.
     must_schedule_students: set[str] = field(default_factory=set)  # student_id
+    # Explicit whole-student removal for this week (SPEC §2/§7/§8, added 2026-12-16, instructor
+    # report): the Requests screen's "הסר" button -- a direct instructor decision to give this
+    # student no lesson this week at all, distinct from toggling individual windows above and
+    # from `MANUALLY_REMOVED_REASON` (a solver-side reclassification that only applies when
+    # every window happens to be off). `_effective_parsed()` drops a removed student from the
+    # roster entirely, so they reach no candidate generation, no "what if" hint, and no message.
+    # Session-only, like must_schedule_students -- starts empty every week, never persisted, and
+    # never touches the uploaded workbook.
+    removed_students: set[str] = field(default_factory=set)  # student_id
     # Max sessions per week (SPEC §6.1/H8, added 2026-11-26): a per-student cap on the Requests
     # screen, session-only like must_schedule_students above -- starts empty each week (a
     # missing entry means the default of 1, applied by main.py's _effective_parsed()), never
@@ -254,14 +263,18 @@ class Session:
     # against that student's *current* message on every GET /api/messages, so a lesson change
     # after marking sent shows up as "עודכן - לשלוח שוב" rather than staying silently "sent".
     # Session-only, like must_schedule_students -- starts empty every week, never persisted
-    # (phone numbers are session-only input too; nothing here is written to disk).
-    sent_messages: dict[str, str] = field(default_factory=dict)  # student_id -> message text
+    # (phone numbers are session-only input too; nothing here is written to disk). Keyed by
+    # (student_id, day) (SPEC §8, redone 2026-12-16, instructor report: the Messages screen's
+    # per-day send filter) so marking a student sent while viewing one day's messages only never
+    # counts as "sent" for a different day's own, separately-sent message.
+    sent_messages: dict[tuple[str, int], str] = field(default_factory=dict)
 
     def reset(self) -> None:
         self.parsed = None
         self.validation_acknowledged = False
         self.disabled_windows = set()
         self.must_schedule_students = set()
+        self.removed_students = set()
         self.lesson_type_week_overrides = {}
         self.max_sessions_per_week = {}
         self.blocked_ranges = {}

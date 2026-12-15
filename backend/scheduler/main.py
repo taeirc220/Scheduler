@@ -298,6 +298,20 @@ def _find_student(student_id: str):
     return student
 
 
+def _student_current_lesson_index(student_id: str) -> int | None:
+    """The index into `session.solve_result.schedule.lessons` of this student's current regular
+    lesson, if any (SPEC §2, added 2026-12-16) -- so the Requests screen can offer to delete it
+    (via the existing DELETE /api/review/lessons/{index}) in the same breath as removing the
+    student, rather than leaving a stale lesson for a student who is no longer meant to get one.
+    `None` both when there's no solve yet and when this student simply has no lesson in it."""
+    if session.solve_result is None:
+        return None
+    for index, lesson in enumerate(session.solve_result.schedule.lessons):
+        if lesson.student_id == student_id:
+            return index
+    return None
+
+
 def _student_requests_dict(student) -> dict:
     return {
         "id": student.id,
@@ -312,6 +326,12 @@ def _student_requests_dict(student) -> dict:
         "lesson_type_confirmed": student.id in session.lesson_type_modes,
         "must_schedule": student.id in session.must_schedule_students,
         "max_sessions_per_week": session.max_sessions_per_week.get(student.id, 1),
+        # SPEC §2/§7/§8 (added 2026-12-16): an explicit whole-student removal for this week --
+        # see session.removed_students. `current_lesson_index`, set whenever this student
+        # already has a lesson in the current (possibly now-outdated) schedule, is what the
+        # Requests screen needs to ask "remove their lesson too?" and act on a yes.
+        "removed": student.id in session.removed_students,
+        "current_lesson_index": _student_current_lesson_index(student.id),
         "windows": [
             {
                 "index": index, "day": w.day, "start": w.start, "end": w.end,
@@ -402,6 +422,33 @@ def set_must_schedule(student_id: str, body: SetMustSchedule) -> dict:
         session.must_schedule_students.add(student_id)
     else:
         session.must_schedule_students.discard(student_id)
+    _mark_schedule_outdated()
+    return _student_requests_dict(student)
+
+
+class SetRemoved(BaseModel):
+    removed: bool
+
+
+@app.post("/api/requests/{student_id}/remove")
+def set_removed(student_id: str, body: SetRemoved) -> dict:
+    """"הסר" / "החזר" (SPEC §2/§7/§8, added 2026-12-16, instructor report): an explicit,
+    whole-student removal for this week only -- the instructor doesn't want to give this
+    student a lesson this week at all, regardless of what windows they submitted. Unlike
+    toggling individual windows (above), a removed student is dropped from `_effective_parsed()`
+    entirely, so they reach no candidate generation, no "what if" hint, and no message; unlike
+    `MANUALLY_REMOVED_REASON` (set by the solver only when every window happens to be off),
+    they also never appear in the unscheduled list at all -- the Review/export screens show
+    them in their own group straight from `session.removed_students`. Session-only: never
+    persisted, never touches the uploaded workbook. Removing a student who already has a lesson
+    in the current (now-outdated) schedule does not delete that lesson by itself -- the caller
+    decides whether to also call DELETE /api/review/lessons/{index} using the
+    `current_lesson_index` this returns."""
+    student = _find_student(student_id)
+    if body.removed:
+        session.removed_students.add(student_id)
+    else:
+        session.removed_students.discard(student_id)
     _mark_schedule_outdated()
     return _student_requests_dict(student)
 
@@ -861,7 +908,10 @@ def _effective_parsed() -> ParseResult:
     merges in any walk-in driving-test students (SPEC §6.5, 2026-11-25) -- never part of the
     uploaded roster itself (session.parsed), so every other caller that reads session.parsed
     .students directly (the Requests screen's own list, the fairness rotation) stays
-    roster-only, unaffected."""
+    roster-only, unaffected. A student in `session.removed_students` (SPEC §2/§7/§8, added
+    2026-12-16) is dropped entirely -- an explicit instructor removal, not a solver outcome, so
+    they reach no candidate generation, no "what if" hint, and no message; distinct from a
+    disabled window, which still leaves the student in the list, just with fewer candidates."""
     students = [
         replace(
             s,
@@ -876,6 +926,7 @@ def _effective_parsed() -> ParseResult:
             max_sessions_per_week=session.max_sessions_per_week.get(s.id, 1),
         )
         for s in session.parsed.students
+        if s.id not in session.removed_students
     ]
     students.extend(session.walk_in_test_students.values())
     return ParseResult(students=students, issues=session.parsed.issues)
@@ -1712,6 +1763,14 @@ def review() -> dict:
             for lesson in result.schedule.lessons
         ],
         "unscheduled": [_unscheduled_dict(item) for item in result.unscheduled],
+        # SPEC §2/§7/§8 (added 2026-12-16): students explicitly removed on the Requests screen --
+        # never part of `unscheduled` (the solver never even saw them), so the Review screen's
+        # own "הוסרו ידנית" group is built straight from `session.removed_students`, not from a
+        # reason code.
+        "removed_students": [
+            {"id": s.id, "name": s.name}
+            for s in session.parsed.students if s.id in session.removed_students
+        ] if session.parsed else [],
         "driving_tests": [
             _driving_test_dict(test, settings, index)
             for index, test in enumerate(session.driving_tests)
@@ -1853,6 +1912,9 @@ def export_workbook() -> Response:
             else None
         ),
         test_blocks=tuple(_driving_test_blocks(Settings(working_hours=_effective_working_hours()))),
+        removed_students=tuple(
+            s for s in session.parsed.students if s.id in session.removed_students
+        ),
     )
     return Response(
         content=data,
@@ -1861,10 +1923,23 @@ def export_workbook() -> Response:
     )
 
 
-def _messages_list() -> list[dict]:
-    """SPEC §8 (added 2026-12-06): one entry per scheduled (or test-only) student, built from
-    the exact same text as the export's own "הודעות" sheet (scheduler.messages
-    .build_student_message), so the Messages screen and the exported file never differ."""
+def _messages_list(days: set[int] | None = None) -> list[dict]:
+    """SPEC §8 (added 2026-12-06; day filter added 2026-12-16, instructor report): one entry
+    per scheduled (or test-only) student, built from the exact same text as the export's own
+    "הודעות" sheet (scheduler.messages.build_student_message), so the Messages screen and the
+    exported file never differ.
+
+    `days` (`None` means every day, the old/default behaviour): when given, each student's
+    message includes only their lessons (and driving test) on those days -- not their whole
+    week's schedule -- and a student with nothing on those days is left out of the result
+    entirely, same as a student with no message at all today. The use case (instructor report):
+    a full-week "dummy" schedule run just to pull out one real day's lessons, where students
+    must never be messaged about a day that isn't actually happening.
+
+    Each item's own `"days"` (the days its message actually covers) is what
+    `set_message_sent` below marks/unmarks sent *per day* against `session.sent_messages`, so
+    sending a day-filtered message now never counts as having sent a different day's own,
+    separately-tracked message."""
     result = session.solve_result
     settings = Settings(working_hours=_effective_working_hours())
     places_by_id = {entry.place_id: entry for entry in session.places.values()}
@@ -1886,22 +1961,26 @@ def _messages_list() -> list[dict]:
         lessons = sorted(
             (
                 lesson for lesson in result.schedule.lessons
-                if lesson.student_id == student.id
+                if lesson.student_id == student.id and (days is None or lesson.day in days)
             ),
             key=lambda lesson: (lesson.day, lesson.start),
         )
+        test = tests_by_student.get(student.id)
+        if test is not None and days is not None and test.day not in days:
+            test = None
         message = build_student_message(
-            student, lessons, tests_by_student.get(student.id),
+            student, lessons, test,
             internal_tests_by_student.get(student.id), settings, week_start, places_by_id,
             travel_minutes, meeting_point,
         )
         if message is None:
             continue
-        sent_text = session.sent_messages.get(student.id)
+        relevant_days = sorted({lesson.day for lesson in lessons} | ({test.day} if test else set()))
+        sent_texts = {session.sent_messages.get((student.id, day)) for day in relevant_days}
         status = (
-            "not_sent" if sent_text is None
-            else "sent" if sent_text == message
-            else "needs_resend"
+            "sent" if all(text == message for text in sent_texts)
+            else "needs_resend" if any(text is not None for text in sent_texts)
+            else "not_sent"
         )
         items.append({
             "student_id": student.id,
@@ -1909,46 +1988,67 @@ def _messages_list() -> list[dict]:
             "message": message,
             "whatsapp_link": whatsapp_link(student.phone, message),
             "status": status,
+            "days": relevant_days,
         })
     return items
 
 
 @app.get("/api/messages")
-def get_messages() -> dict:
+def get_messages(days: str | None = None) -> dict:
     """SPEC §8: the "הודעות" step after Review -- one row per scheduled (or test-only)
     student. "נשלח" marks are session-only (never exported, never persisted): the instructor
     still sends every message himself on WhatsApp (SPEC §8's Q14 decision), this only tracks
     what he's already done. A lesson change after a student was marked sent flips them back to
-    "needs_resend" rather than staying silently marked."""
+    "needs_resend" rather than staying silently marked.
+
+    `days` (SPEC §8, added 2026-12-16): an optional comma-separated list of day indices (0 =
+    Sunday) -- when given, restricts every message to only those days (see `_messages_list`)
+    and hides any student with nothing on them; omitted (the default) means every day, same as
+    before this filter existed."""
     if session.solve_result is None:
         return {"error": "NO_SOLVE_RESULT"}
-    items = _messages_list()
+    days_set = {int(d) for d in days.split(",") if d != ""} if days else None
+    items = _messages_list(days_set)
     sent_count = sum(1 for item in items if item["status"] == "sent")
     return {"students": items, "sent_count": sent_count, "total": len(items)}
 
 
 class SetMessageSent(BaseModel):
     sent: bool
+    # The day filter active when this was sent/unsent (SPEC §8, added 2026-12-16) -- same
+    # format as GET /api/messages's own `days` query, just as a list here since it's a JSON
+    # body. `None`/omitted means every day, matching that student's full-week message.
+    days: list[int] | None = None
 
 
 @app.post("/api/messages/{student_id}/sent")
 def set_message_sent(student_id: str, body: SetMessageSent) -> dict:
-    """Marks (or unmarks) one student's message as sent. Marking sent snapshots the *current*
-    message text, so a later lesson change for that student is detected on the next GET
-    /api/messages (SPEC §8) rather than leaving a stale "sent" mark."""
+    """Marks (or unmarks) one student's message as sent, for exactly the days that message
+    covered (SPEC §8) -- `session.sent_messages` is keyed by (student_id, day), so marking sent
+    while viewing one day's filtered messages never marks a different day as sent too; marking
+    sent snapshots the *current* message text for each of those days, so a later lesson change
+    is detected on the next GET /api/messages rather than leaving a stale "sent" mark."""
     if session.solve_result is None:
         raise HTTPException(status_code=400, detail="NO_SOLVE_RESULT")
+    days_set = set(body.days) if body.days else None
     if body.sent:
-        _find_student(student_id)  # raises 404 if unknown
-        items = _messages_list()
+        items = _messages_list(days_set)
         item = next((i for i in items if i["student_id"] == student_id), None)
         if item is None:
+            _find_student(student_id)  # 404s if the student itself is unknown
             raise HTTPException(status_code=404, detail="STUDENT_HAS_NO_MESSAGE")
-        session.sent_messages[student_id] = item["message"]
+        for day in item["days"]:
+            session.sent_messages[(student_id, day)] = item["message"]
     else:
-        session.sent_messages.pop(student_id, None)
-    items = _messages_list()
-    sent_count = sum(1 for item in items if item["status"] == "sent")
+        _find_student(student_id)  # 404s if unknown
+        if days_set is not None:
+            for day in days_set:
+                session.sent_messages.pop((student_id, day), None)
+        else:
+            for key in [key for key in session.sent_messages if key[0] == student_id]:
+                session.sent_messages.pop(key, None)
+    items = _messages_list(days_set)
+    sent_count = sum(1 for i in items if i["status"] == "sent")
     return {"students": items, "sent_count": sent_count, "total": len(items)}
 
 

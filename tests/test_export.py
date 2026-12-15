@@ -72,7 +72,7 @@ def _unscheduled_failure_rows(sheet):
 def _basic_export(
     lessons, students, unscheduled=(), places=None, home_resolutions=None, driving_tests=(),
     settings=None, travel_minutes=None, internal_tests=(), internal_test_meeting_point=None,
-    test_blocks=(),
+    test_blocks=(), removed_students=(),
 ):
     parsed = ParseResult(students=students, issues=[])
     result = SolveResult(
@@ -84,7 +84,7 @@ def _basic_export(
         parsed, result, settings or _settings(), travel_minutes or _fixed_travel(5),
         date(2026, 11, 15), places or {}, home_resolutions or {}, 10.0, 20.0,
         "2026-11-15T09:00:00", driving_tests, internal_tests, internal_test_meeting_point,
-        test_blocks=test_blocks,
+        test_blocks=test_blocks, removed_students=removed_students,
     )
     return _workbook_sheets(data)
 
@@ -376,6 +376,39 @@ def test_unscheduled_sheet_puts_manually_removed_in_its_own_collapsed_group():
     student_row = removed_header_row + 1
     assert sheet.cell(row=student_row, column=1).value == "יוסי"
     assert sheet.row_dimensions[student_row].hidden is True
+
+
+def test_unscheduled_sheet_puts_explicitly_removed_students_in_their_own_collapsed_group():
+    # SPEC §2/§7/§8 (added 2026-12-16): an explicit "הסר" on the Requests screen -- never part
+    # of `result.unscheduled` at all, so this is sourced straight from `removed_students`, not
+    # a reason code. Distinct group/label from MANUALLY_REMOVED, same collapsed treatment.
+    students = [_student("S1", "דנה", [])]
+    removed = [_student("S2", "יוסי", [])]
+    unscheduled = [Unscheduled(student_id="S1", reason="NO_AVAILABILITY")]
+    sheets = _basic_export([], students, unscheduled=unscheduled, removed_students=removed)
+    sheet = sheets["לא שובצו"]
+    note_cell = sheet.cell(row=1, column=1)
+    assert "דנה" in note_cell.value and "יוסי" not in note_cell.value
+    rows = list(sheet.iter_rows(values_only=True))[2:]
+    removed_header_row = next(
+        r for r, row in enumerate(rows, start=3) if row[0] == "הוסרו ידנית (1)"
+    )
+    assert sheet.cell(row=removed_header_row, column=1).font.italic is True
+    student_row = removed_header_row + 1
+    assert sheet.cell(row=student_row, column=1).value == "יוסי"
+    assert sheet.row_dimensions[student_row].hidden is True
+
+
+def test_unscheduled_sheet_shows_only_removed_students_group_when_everyone_else_scheduled():
+    students = [_student("S1", "דנה", [Window(0, 480, 540, (Place.HOME,))])]
+    removed = [_student("S2", "יוסי", [])]
+    lesson = Lesson(
+        student_id="S1", day=0, start=480, end=540, lesson_type=LessonType.STANDARD,
+        pickup=_home("S1"), drop=_home("S1"),
+    )
+    sheets = _basic_export([lesson], students, removed_students=removed)
+    note_cell = sheets["לא שובצו"].cell(row=1, column=1)
+    assert note_cell.value == "כל התלמידים שובצו"  # removed students never count as a failure
 
 
 # --- place display (not just the type) -----------------------------------------------------------

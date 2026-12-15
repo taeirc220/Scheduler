@@ -1,9 +1,11 @@
 import { useState } from 'react'
 import {
+  deleteLesson,
   isError,
   setLessonTypeMode,
   setMaxSessionsPerWeek,
   setMustSchedule,
+  setRemoved,
   toggleWindow,
   type LessonTypeMode,
   type RequestsList,
@@ -256,6 +258,74 @@ function MaxSessionsInput({
   )
 }
 
+// "הסר"/"החזר" (SPEC §2/§7/§8, added 2026-12-16): an explicit whole-student removal for this
+// week, confirmed first, and -- if the student already has a lesson in the current (now
+// outdated) schedule -- offering to delete it too and free the slot.
+function RemoveToggle({
+  student,
+  onChange,
+}: {
+  student: StudentRequest
+  onChange: (updated: StudentRequest) => void
+}) {
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function handleRemove() {
+    if (!window.confirm(`להסיר את ${student.name} מהשבוע הזה?`)) return
+    setBusy(true)
+    setError('')
+    const result = await setRemoved(student.id, true)
+    if (isError(result)) {
+      setError(result.error)
+      setBusy(false)
+      return
+    }
+    if (
+      result.current_lesson_index !== null
+      && window.confirm('התלמיד/ה כבר משובץ/ת השבוע -- להסיר גם את השיעור הזה ולפנות את הזמן?')
+    ) {
+      const deleteResult = await deleteLesson(result.current_lesson_index)
+      if (isError(deleteResult)) setError(deleteResult.error)
+    }
+    onChange(result)
+    setBusy(false)
+  }
+
+  async function handleUndo() {
+    setBusy(true)
+    setError('')
+    const result = await setRemoved(student.id, false)
+    if (isError(result)) {
+      setError(result.error)
+    } else {
+      onChange(result)
+    }
+    setBusy(false)
+  }
+
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      {student.removed ? (
+        <button
+          type="button" className="btn btn-secondary btn-sm" disabled={busy}
+          onClick={() => void handleUndo()}
+        >
+          החזר
+        </button>
+      ) : (
+        <button
+          type="button" className="btn btn-danger btn-sm" disabled={busy}
+          onClick={() => void handleRemove()}
+        >
+          הסר
+        </button>
+      )}
+      {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
+    </span>
+  )
+}
+
 function StudentRow({
   student,
   onChange,
@@ -269,7 +339,10 @@ function StudentRow({
 
   return (
     <>
-      <tr className={hasRequest || needsConfirmation ? 'requests-row-highlighted' : undefined}>
+      <tr
+        className={hasRequest || needsConfirmation ? 'requests-row-highlighted' : undefined}
+        style={student.removed ? { opacity: 0.55 } : undefined}
+      >
         <td>
           <button type="button" className="btn btn-text btn-sm" onClick={() => setExpanded((v) => !v)} aria-expanded={expanded}>
             {expanded ? '▾' : '▸'}
@@ -291,11 +364,14 @@ function StudentRow({
         <td>
           <MaxSessionsInput student={student} onChange={onChange} />
         </td>
+        <td>
+          <RemoveToggle student={student} onChange={onChange} />
+        </td>
       </tr>
       {expanded && (
         <tr>
           <td></td>
-          <td colSpan={6}>
+          <td colSpan={7}>
             <WindowToggleList student={student} onChange={onChange} />
           </td>
         </tr>
@@ -332,6 +408,7 @@ function RequestsScreen({ requests, onChange, onContinue, onBack }: RequestsScre
             <th>סוג שיעור</th>
             <th>חובה לשבץ</th>
             <th>מקסימום מפגשים השבוע</th>
+            <th></th>
           </tr>
         </thead>
         <tbody>

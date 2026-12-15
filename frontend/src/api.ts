@@ -301,6 +301,12 @@ export interface StudentRequest {
   // H8 (SPEC §6.1, added 2026-11-26): session-only cap on regular sessions this week, default
   // 1. A driving test's own block never counts toward this.
   max_sessions_per_week: number
+  // Explicit whole-student removal for this week (SPEC §2/§7/§8, added 2026-12-16) -- the
+  // "הסר"/"החזר" button. `current_lesson_index` is this student's own index into the current
+  // schedule's lessons, if any, so removing can also offer to delete that lesson (DELETE
+  // /api/review/lessons/{index}) and free the slot.
+  removed: boolean
+  current_lesson_index: number | null
   windows: RequestWindow[]
 }
 
@@ -342,6 +348,17 @@ export function setMaxSessionsPerWeek(
     method: 'POST',
     headers: jsonHeaders,
     body: JSON.stringify({ max_sessions_per_week: maxSessionsPerWeek }),
+  }).then(asJsonOrError<StudentRequest>)
+}
+
+export function setRemoved(
+  studentId: string,
+  removed: boolean,
+): Promise<ApiResult<StudentRequest>> {
+  return fetch(`/api/requests/${studentId}/remove`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ removed }),
   }).then(asJsonOrError<StudentRequest>)
 }
 
@@ -656,6 +673,9 @@ export interface ReviewData extends SolveResultSummary {
   partial: boolean
   lessons: ReviewLesson[]
   unscheduled: UnscheduledItem[]
+  // Explicitly removed on the Requests screen this week (SPEC §2/§7/§8, added 2026-12-16) --
+  // never part of `unscheduled`, shown in its own collapsed group with an undo button.
+  removed_students: { id: string; name: string }[]
   driving_tests: DrivingTest[]
   internal_test_failures: InternalTestFailure[]
   outdated: boolean
@@ -875,6 +895,9 @@ export interface MessageEntry {
   message: string
   whatsapp_link: string
   status: 'not_sent' | 'sent' | 'needs_resend'
+  // The days (0 = Sunday) this particular message actually covers -- SPEC §8, added
+  // 2026-12-16, so a day filter can mark/unmark sent per day without re-deriving it.
+  days: number[]
 }
 
 export interface MessagesSummary {
@@ -883,17 +906,22 @@ export interface MessagesSummary {
   total: number
 }
 
-export function getMessages(): Promise<ApiResult<MessagesSummary>> {
-  return fetch('/api/messages').then(asJson<ApiResult<MessagesSummary>>)
+// `days` (SPEC §8, added 2026-12-16): omit for every day (unchanged default); pass the
+// selected day indices to include only those days' lessons in every message, hiding any
+// student with nothing on them.
+export function getMessages(days?: number[]): Promise<ApiResult<MessagesSummary>> {
+  const query = days && days.length > 0 ? `?days=${days.join(',')}` : ''
+  return fetch(`/api/messages${query}`).then(asJson<ApiResult<MessagesSummary>>)
 }
 
 export function setMessageSent(
   studentId: string,
   sent: boolean,
+  days?: number[],
 ): Promise<ApiResult<MessagesSummary>> {
   return fetch(`/api/messages/${studentId}/sent`, {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify({ sent }),
+    body: JSON.stringify({ sent, days: days && days.length > 0 ? days : null }),
   }).then(asJsonOrError<MessagesSummary>)
 }

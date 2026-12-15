@@ -15,6 +15,7 @@ import {
   moveLesson,
   needsConfirmation,
   resolvePartial,
+  setRemoved,
   swapLessons,
   undoBreakSuggestion,
   type BreakSuggestion,
@@ -608,6 +609,43 @@ function extensionHintText(hint: ExtensionHint, studentNames: Record<string, str
     : `הקדמת תחילת יום ${DAY_LABELS[hint.day]} ל-${minutesToTimeInput(hint.earliest_start)} תכניס לסידור גם את ${names}.`
 }
 
+// "החזר" (SPEC §2/§7/§8, added 2026-12-16): undoes a Requests-screen "הסר" -- re-fetches the
+// whole review afterwards (not just the one student), since un-removing can also bring the
+// student back as a new unscheduled failure or change the outdated flag.
+function UndoRemovedButton({
+  studentId,
+  onChanged,
+}: {
+  studentId: string
+  onChanged: (review: ReviewData) => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function handleUndo() {
+    setBusy(true)
+    setError('')
+    const result = await setRemoved(studentId, false)
+    if (isError(result)) {
+      setError(result.error)
+      setBusy(false)
+      return
+    }
+    const refreshed = await getReview()
+    if (!isError(refreshed)) onChanged(refreshed)
+    setBusy(false)
+  }
+
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void handleUndo()}>
+        החזר
+      </button>
+      {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
+    </span>
+  )
+}
+
 function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps) {
   const studentsById: Record<string, StudentRequest> = Object.fromEntries(
     students.map((s) => [s.id, s]),
@@ -1089,7 +1127,7 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
           )
         })}
 
-      {(failures.length > 0 || manuallyRemoved.length > 0) && (
+      {(failures.length > 0 || manuallyRemoved.length > 0 || review.removed_students.length > 0) && (
         <section id="unscheduled-list" className="card" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <h3 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>תלמידים ללא שיעור ({failures.length})</h3>
           {failureGroups.map((group) => (
@@ -1143,6 +1181,21 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
                 {manuallyRemoved.map((item) => (
                   <li key={item.student_id}>
                     <StudentName id={item.student_id} names={studentNames} />
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {review.removed_students.length > 0 && (
+            <details>
+              <summary style={{ cursor: 'pointer', fontWeight: 700, fontSize: 14 }}>
+                הוסרו ידנית ({review.removed_students.length})
+              </summary>
+              <ul style={{ margin: '8px 0 0', paddingInlineStart: 20, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {review.removed_students.map((student) => (
+                  <li key={student.id} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <StudentName id={student.id} names={studentNames} />
+                    <UndoRemovedButton studentId={student.id} onChanged={setReview} />
                   </li>
                 ))}
               </ul>

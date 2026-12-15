@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { getMessages, isError, setMessageSent, type MessageEntry, type MessagesSummary } from '../api'
+import {
+  getMessages, getWorkingHours, isError, setMessageSent, type MessageEntry, type MessagesSummary,
+} from '../api'
 
 interface MessagesScreenProps {
   onBack: () => void
@@ -89,9 +91,12 @@ function openWhatsappLink(waMeLink: string, useDesktop: boolean): void {
 }
 
 function MessageRow({
-  entry, onChanged, onError,
+  entry, selected, onToggleSelected, selectedDays, onChanged, onError,
 }: {
   entry: MessageEntry
+  selected: boolean
+  onToggleSelected: (checked: boolean) => void
+  selectedDays: number[]
   onChanged: (summary: MessagesSummary) => void
   onError: (message: string) => void
 }) {
@@ -102,7 +107,7 @@ function MessageRow({
     setBusy(true)
     onError('')
     try {
-      const result = await setMessageSent(entry.student_id, sent)
+      const result = await setMessageSent(entry.student_id, sent, selectedDays)
       if (isError(result)) {
         onError(result.error)
       } else {
@@ -127,6 +132,12 @@ function MessageRow({
 
   return (
     <tr>
+      <td>
+        <input
+          type="checkbox" checked={selected} aria-label={`לכלול את ${entry.name} בשליחה`}
+          onChange={(event) => onToggleSelected(event.target.checked)}
+        />
+      </td>
       <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>{entry.name}</td>
       <td>
         <pre style={{
@@ -176,6 +187,18 @@ function MessagesScreen({ onBack }: MessagesScreenProps) {
   const [actionError, setActionError] = useState('')
   const [useWhatsappDesktop, setUseWhatsappDesktop] = useState(readWhatsappDesktopSetting)
 
+  // Day filter (SPEC §8, added 2026-12-16): [] means "כל הימים" (every day, the default) --
+  // every message then covers only the selected days, and a student with nothing on them is
+  // left out of `summary` entirely by the backend. `workingDays` is just which checkboxes to
+  // offer; falls back to every day (0-5) if it can't be loaded, so the filter still works.
+  const [workingDays, setWorkingDays] = useState<number[]>([0, 1, 2, 3, 4, 5])
+  const [selectedDays, setSelectedDays] = useState<number[]>([])
+  const selectedDaysKey = [...selectedDays].sort((a, b) => a - b).join(',')
+
+  // Which of the currently listed students to include in "התחל שליחה" (SPEC §8) -- defaults to
+  // everyone currently shown, reset whenever the day filter changes the list.
+  const [selectedStudentIds, setSelectedStudentIds] = useState<Set<string>>(new Set())
+
   // The run: a fixed snapshot of student IDs (fixed at "התחל שליחה"/"שלח לשאר" time, so the
   // progress count stays stable even as entries get marked sent), a pointer into it, whether
   // we're still waiting for the instructor to come back from WhatsApp, and whether it's done.
@@ -193,16 +216,28 @@ function MessagesScreen({ onBack }: MessagesScreenProps) {
   runQueueIdsRef.current = runQueueIds
 
   useEffect(() => {
-    getMessages()
+    getWorkingHours().then((result) => {
+      if (isError(result)) return
+      const days = Object.keys(result.working_hours).map(Number).sort((a, b) => a - b)
+      if (days.length > 0) setWorkingDays(days)
+    })
+  }, [])
+
+  useEffect(() => {
+    getMessages(selectedDays)
       .then((result) => {
         if (isError(result)) {
           setLoadError(result.error)
         } else {
           setSummary(result)
+          setSelectedStudentIds(new Set(result.students.map((s) => s.student_id)))
         }
       })
       .catch(() => setLoadError('תקלת תקשורת עם השרת'))
-  }, [])
+    // Re-runs only when the selected *set* of days changes, not on every render -- `selectedDays`
+    // itself is a fresh array each render, so its sorted/joined key is the real dependency.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedDaysKey])
 
   useEffect(() => {
     function handleFocus() {
@@ -224,9 +259,43 @@ function MessagesScreen({ onBack }: MessagesScreenProps) {
     setAwaitingReturn(true)
   }
 
+  function toggleDay(day: number) {
+    setSelectedDays((prev) => (
+      prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day].sort((a, b) => a - b)
+    ))
+  }
+
+  function toggleStudentSelected(studentId: string, checked: boolean) {
+    setSelectedStudentIds((prev) => {
+      const next = new Set(prev)
+      if (checked) next.add(studentId)
+      else next.delete(studentId)
+      return next
+    })
+  }
+
+  function selectAllStudents() {
+    if (summary === null) return
+    setSelectedStudentIds(new Set(summary.students.map((s) => s.student_id)))
+  }
+
+  function clearAllStudents() {
+    setSelectedStudentIds(new Set())
+  }
+
+  function selectUnsentStudents() {
+    if (summary === null) return
+    setSelectedStudentIds(
+      new Set(summary.students.filter((s) => s.status !== 'sent').map((s) => s.student_id)),
+    )
+  }
+
   function startRun() {
     if (summary === null) return
-    const queue = orderedForSending(summary.students.filter((s) => s.status !== 'sent'))
+    const eligible = summary.students.filter(
+      (s) => s.status !== 'sent' && selectedStudentIds.has(s.student_id),
+    )
+    const queue = orderedForSending(eligible)
     if (queue.length === 0) return
     setRunQueueIds(queue.map((entry) => entry.student_id))
     setRunPosition(0)
@@ -260,7 +329,7 @@ function MessagesScreen({ onBack }: MessagesScreenProps) {
     setSendBusy(true)
     setActionError('')
     try {
-      const result = await setMessageSent(studentId, true)
+      const result = await setMessageSent(studentId, true, selectedDays)
       if (isError(result)) {
         setActionError(result.error)
       } else {
@@ -294,8 +363,13 @@ function MessagesScreen({ onBack }: MessagesScreenProps) {
 
   const orderedStudents = orderedForSending(summary.students)
   const hasAnySent = summary.students.some((s) => s.status === 'sent')
-  const eligibleCount = summary.students.filter((s) => s.status !== 'sent').length
+  const eligibleCount = summary.students.filter(
+    (s) => s.status !== 'sent' && selectedStudentIds.has(s.student_id),
+  ).length
   const runLabel = hasAnySent ? 'שלח לשאר' : 'התחל שליחה'
+  const dayFilterLabel = selectedDays.length === 0
+    ? 'כל הימים'
+    : [...selectedDays].sort((a, b) => a - b).map((d) => DAY_NAMES[d]).join(', ')
 
   const running = runQueueIds !== null
   const currentEntry = running
@@ -315,6 +389,44 @@ function MessagesScreen({ onBack }: MessagesScreenProps) {
       </div>
 
       {actionError && <p role="alert" className="banner banner-danger">{actionError}</p>}
+
+      <fieldset style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', border: 'none', padding: 0, margin: 0 }}>
+        <legend style={{ fontWeight: 700, fontSize: 14, padding: 0 }}>ימים לשליחה</legend>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 400 }}>
+          <input
+            type="checkbox"
+            checked={selectedDays.length === 0}
+            onChange={() => setSelectedDays([])}
+          />
+          כל הימים
+        </label>
+        {workingDays.map((day) => (
+          <label key={day} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 400 }}>
+            <input
+              type="checkbox"
+              checked={selectedDays.includes(day)}
+              onChange={() => toggleDay(day)}
+            />
+            {DAY_NAMES[day]}
+          </label>
+        ))}
+      </fieldset>
+
+      <p style={{ margin: 0, color: 'var(--color-text-muted)' }}>
+        נשלח עבור: {dayFilterLabel} · {selectedStudentIds.size} תלמידים
+      </p>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={selectAllStudents}>
+          בחר הכל
+        </button>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={clearAllStudents}>
+          נקה הכל
+        </button>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={selectUnsentStudents}>
+          בחר רק מי שעוד לא נשלח לו
+        </button>
+      </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
         <button
@@ -395,6 +507,7 @@ function MessagesScreen({ onBack }: MessagesScreenProps) {
       <table className="app-table">
         <thead>
           <tr>
+            <th></th>
             <th>תלמיד/ה</th>
             <th>הודעה</th>
             <th>שליחה</th>
@@ -406,6 +519,9 @@ function MessagesScreen({ onBack }: MessagesScreenProps) {
             <MessageRow
               key={entry.student_id}
               entry={entry}
+              selected={selectedStudentIds.has(entry.student_id)}
+              onToggleSelected={(checked) => toggleStudentSelected(entry.student_id, checked)}
+              selectedDays={selectedDays}
               onChanged={setSummary}
               onError={setActionError}
             />

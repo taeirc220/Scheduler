@@ -359,14 +359,24 @@ def _by_student_sheet(
             row[0].number_format = "DD/MM/YYYY"
 
 
+_REMOVED_STUDENTS_GROUP_LABEL = "הוסרו ידנית"
+
+
 def _unscheduled_sheet(
     workbook: Workbook, result: SolveResult, students_by_id: dict[str, Student],
+    removed_students: tuple[Student, ...] = (),
 ) -> None:
     """Grouped by reason, with a count per group (SPEC §7/§8, redone 2026-12-13 -- same
     grouping and wording as the Review screen's own unscheduled table). `MANUALLY_REMOVED`
     (every window turned off on the Requests screen, main.py's own post-solve override) is an
     intentional exclusion, not a real failure -- its own section at the bottom, collapsed by
-    default (an Excel outline group, not counted in the summary note or `failures` above it)."""
+    default (an Excel outline group, not counted in the summary note or `failures` above it).
+
+    `removed_students` (SPEC §2/§7/§8, added 2026-12-16) is a *different* mechanism: an explicit
+    "הסר" on the Requests screen, never part of `result.unscheduled` at all (the solver never
+    saw them, since `_effective_parsed()` drops them before candidate generation) -- their own
+    collapsed group, same treatment as the MANUALLY_REMOVED one but sourced directly from the
+    caller rather than from a reason code."""
     sheet = workbook.create_sheet("לא שובצו")
     # SPEC §6.x: a driving-test student with no regular lessons is never a failure to list
     # here -- they're shown as "טסט השבוע" elsewhere (the weekly sheet's own row, and the
@@ -374,7 +384,7 @@ def _unscheduled_sheet(
     all_items = [item for item in result.unscheduled if item.reason != "HAS_TEST"]
     failures = [item for item in all_items if item.reason != MANUALLY_REMOVED_REASON]
     manually_removed = [item for item in all_items if item.reason == MANUALLY_REMOVED_REASON]
-    if not failures and not manually_removed:
+    if not failures and not manually_removed and not removed_students:
         _write_header(sheet, ("תלמיד/ה", "סיבה", "פירוט"))
         sheet.append(("", "כל התלמידים שובצו", ""))
         return
@@ -425,6 +435,18 @@ def _unscheduled_sheet(
         group_header.font = Font(bold=True, italic=True)
         for item in manually_removed:
             sheet.append((_name(item), _REASON_LABELS[MANUALLY_REMOVED_REASON], ""))
+            sheet.row_dimensions[sheet.max_row].outlineLevel = 1
+            sheet.row_dimensions[sheet.max_row].hidden = True
+        sheet.sheet_properties.outlinePr.summaryBelow = False
+
+    if removed_students:
+        group_header = sheet.cell(
+            row=sheet.max_row + 1, column=1,
+            value=f"{_REMOVED_STUDENTS_GROUP_LABEL} ({len(removed_students)})",
+        )
+        group_header.font = Font(bold=True, italic=True)
+        for student in removed_students:
+            sheet.append((student.name, _REMOVED_STUDENTS_GROUP_LABEL, ""))
             sheet.row_dimensions[sheet.max_row].outlineLevel = 1
             sheet.row_dimensions[sheet.max_row].hidden = True
         sheet.sheet_properties.outlinePr.summaryBelow = False
@@ -694,9 +716,16 @@ def build_workbook(
     internal_tests: tuple[InternalTest, ...] = (),
     internal_test_meeting_point: Location | None = None,
     test_blocks: tuple[Lesson, ...] = (),
+    removed_students: tuple[Student, ...] = (),
 ) -> bytes:
     """The full export workbook (SPEC §10): one sheet per artifact, all RTL. Pure function --
     every input explicit, so this is testable without a running session.
+
+    `removed_students` (SPEC §2/§7/§8, added 2026-12-16): students explicitly removed on the
+    Requests screen this week -- already absent from `parsed` (the caller passes
+    `_effective_parsed()`, which drops them), so they'd otherwise leave no trace in this export
+    at all; shown only in the "לא שובצו" sheet's own collapsed group (`_unscheduled_sheet`),
+    not as a scheduling failure.
 
     `test_blocks` (fixed 2026-12-06, instructor report): `result.schedule.lessons` never
     contains a driving-test block -- the solver strips it out once solving is done, same as
@@ -721,7 +750,7 @@ def build_workbook(
         parsed.students, places_by_id, test_student_ids, internal_tests,
         internal_test_meeting_point,
     )
-    _unscheduled_sheet(workbook, result, students_by_id)
+    _unscheduled_sheet(workbook, result, students_by_id, removed_students)
     _print_view_sheet(
         workbook, result.schedule, settings, travel_minutes, week_start, students_by_id,
         places_by_id, driving_tests, internal_tests, internal_test_meeting_point,
