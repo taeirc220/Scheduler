@@ -42,6 +42,7 @@ from scheduler.routing import (
 )
 from scheduler.session import next_sunday, session
 from scheduler.solver import Candidate, Stage2ReflowState, _Node
+from scheduler.week_lock import load_week_lock
 
 client = TestClient(app)
 
@@ -4286,5 +4287,331 @@ def test_unmarking_sent_for_one_day_clears_just_that_days_own_separate_mark(monk
 
     assert client.get("/api/messages?days=1").json()["students"][0]["status"] == "sent"
     assert client.get("/api/messages?days=0").json()["students"][0]["status"] == "not_sent"
+
+
+# --- "נעל יום והמשך" (SPEC §2/§8, added 2026-12-16) ------------------------------------------
+
+
+def test_lock_day_locks_every_lesson_on_that_day(monkeypatch):
+    _solve_two_students(monkeypatch)  # S1, S2 both scheduled on day 0
+
+    response = client.post("/api/review/days/0/lock", json={"locked": True})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert all(lesson["locked"] for lesson in body["lessons"])
+    assert body["locked_days"] == [0]
+    assert client.get("/api/review").json()["locked_days"] == [0]
+
+
+def test_unlock_day_clears_every_lesson_on_that_day(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/review/days/0/lock", json={"locked": True})
+
+    response = client.post("/api/review/days/0/lock", json={"locked": False})
+
+    assert all(not lesson["locked"] for lesson in response.json()["lessons"])
+    assert response.json()["locked_days"] == []
+
+
+def test_lock_day_out_of_range_is_404(monkeypatch):
+    _solve_two_students(monkeypatch)
+    assert client.post("/api/review/days/99/lock", json={"locked": True}).status_code == 404
+
+
+def test_lock_day_without_a_solve_result_is_400():
+    session.reset()
+    assert client.post("/api/review/days/0/lock", json={"locked": True}).status_code == 400
+
+
+def _set_two_day_two_student_session(monkeypatch):
+    """S1 (phone 0500000001) only offers day 0; S2 (phone 0500000002) only offers day 1 -- so
+    locking day 0 and re-solving has a genuinely separate, still-unlocked day to fill."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2, phone="0500000001",
+                    windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address a"),
+            Student(id="S2", name="B", row=3, phone="0500000002",
+                    windows=(Window(day=1, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60), 1: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+
+
+def test_lock_day_then_resolve_keeps_it_exactly_and_still_fills_the_other_day(monkeypatch):
+    _set_two_day_two_student_session(monkeypatch)
+    client.post("/api/solve")
+    _wait_for_solve()
+    before = {
+        lesson["student_id"]: (lesson["day"], lesson["start"])
+        for lesson in client.get("/api/review").json()["lessons"]
+    }
+    assert set(before) == {"S1", "S2"}
+
+    client.post("/api/review/days/0/lock", json={"locked": True})
+    client.post("/api/review/resolve")
+    status = _wait_for_solve()
+
+    assert status["status"] == "done"
+    after = client.get("/api/review").json()["lessons"]
+    s1 = next(lesson for lesson in after if lesson["student_id"] == "S1")
+    assert (s1["day"], s1["start"]) == before["S1"]
+    assert s1["locked"] is True
+    assert any(lesson["student_id"] == "S2" for lesson in after)  # the unlocked day still fills
+
+
+def test_clear_week_lock_removes_locked_days_and_disk_record(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "WEEK_LOCK_FILE", tmp_path / "week_lock.json")
+    _solve_two_students(monkeypatch)
+    client.post("/api/working-hours/week-start", json={"week_start": "2026-12-20"})
+    client.post("/api/review/days/0/lock", json={"locked": True})
+    assert (tmp_path / "week_lock.json").exists()
+
+    response = client.post("/api/review/week-lock/clear")
+
+    assert response.json()["locked_days"] == []
+    assert not (tmp_path / "week_lock.json").exists()
+
+
+def _week_routing_fixed_homes_and_mall():
+    """Like `build_location_for` (routing.py), but with fixed coordinates and no provider call
+    of its own -- `location_for` must register each location's coordinates as a side effect
+    (`week.coordinates`), since `build_travel_minutes` (always called by a real solve, win or
+    lose) looks them up from there to build its matrix-rect request."""
+    week = WeekRouting()
+
+    def location_for(student: Student, place: Place) -> Location:
+        location = (
+            Location(Place.MALL, key="shared:mall") if place == Place.MALL
+            else Location(place, key=f"home:{student.id}")
+        )
+        week.coordinates[location.key] = (32.0, 34.8)
+        return location
+
+    week.location_for = location_for
+    return week
+
+
+def _reupload_two_students(student_ids, phones, windows, names=None):
+    """Mimics a newer Base44 export for the same week, with possibly different student IDs --
+    `_resolve_locations_eagerly` isn't called (no real provider needed): week_routing is set
+    directly, matching the style already used by the day-metrics tests above."""
+    if names is None:
+        names = ("A", "B", "C")[:len(student_ids)]
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id=sid, name=name, row=i + 2, phone=phone, windows=win,
+                    home_address=f"address {name}")
+            for i, (sid, name, phone, win) in enumerate(
+                zip(student_ids, names, phones, windows, strict=True),
+            )
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60), 1: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+    session.week_routing = _week_routing_fixed_homes_and_mall()
+
+
+def test_locked_day_survives_a_restart_and_a_reupload_with_new_student_ids(monkeypatch, tmp_path):
+    """SPEC §8: lock -> restart -> re-upload with changed availability. A newer export reuses
+    neither S1's nor S2's old ID, but keeps their phones -- the locked lesson must re-attach by
+    phone and land back on the same day/time on the very next solve, even though S1's own
+    newly-submitted window no longer covers it (flagged, not dropped)."""
+    monkeypatch.setattr(main_module, "WEEK_LOCK_FILE", tmp_path / "week_lock.json")
+    _set_two_day_two_student_session(monkeypatch)
+    client.post("/api/working-hours/week-start", json={"week_start": "2026-12-20"})
+    client.post("/api/solve")
+    _wait_for_solve()
+    locked = next(
+        lesson for lesson in client.get("/api/review").json()["lessons"]
+        if lesson["student_id"] == "S1"
+    )
+    client.post("/api/review/days/0/lock", json={"locked": True})
+
+    # Simulate a backend restart (all in-memory session state gone) followed by a newer upload
+    # for the same week -- new IDs, same phones; S1's own new window no longer covers 08:00.
+    session.reset()
+    _reupload_two_students(
+        student_ids=["NEW-S1", "NEW-S2"], phones=["0500000001", "0500000002"],
+        windows=[
+            (Window(day=0, start=700, end=800, places=(Place.HOME,)),),
+            (Window(day=1, start=480, end=600, places=(Place.HOME,)),),
+        ],
+    )
+
+    response = client.post("/api/working-hours/week-start", json={"week_start": "2026-12-20"})
+    report = response.json()["week_lock_report"]
+    assert "A" in report["matched"]
+    assert "A" in report["availability_changed"]  # new window (700-800) no longer covers 08:00
+
+    client.post("/api/solve")
+    status = _wait_for_solve()
+    assert status["status"] == "done"
+    after = client.get("/api/review").json()["lessons"]
+    restored = next(lesson for lesson in after if lesson["student_id"] == "NEW-S1")
+    assert (restored["day"], restored["start"]) == (locked["day"], locked["start"])
+    assert restored["locked"] is True
+    assert any(lesson["student_id"] == "NEW-S2" for lesson in after)
+
+
+def test_a_different_week_start_never_reattaches_last_weeks_lock(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "WEEK_LOCK_FILE", tmp_path / "week_lock.json")
+    _set_two_day_two_student_session(monkeypatch)
+    client.post("/api/working-hours/week-start", json={"week_start": "2026-12-20"})
+    client.post("/api/solve")
+    _wait_for_solve()
+    client.post("/api/review/days/0/lock", json={"locked": True})
+
+    session.reset()
+    _reupload_two_students(
+        student_ids=["S1", "S2"], phones=["0500000001", "0500000002"],
+        windows=[
+            (Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+            (Window(day=1, start=480, end=600, places=(Place.HOME,)),),
+        ],
+    )
+
+    response = client.post("/api/working-hours/week-start", json={"week_start": "2026-12-27"})
+
+    assert response.json()["week_lock_report"] is None
+    assert session.locked_days == set()
+    assert session.pending_locked_lessons == ()
+
+
+def test_a_student_missing_from_the_reupload_with_a_mall_lesson_is_restored_anyway(
+    monkeypatch, tmp_path,
+):
+    """A MALL-based lesson needs no address to re-resolve -- so a student entirely absent from
+    the newer export can still keep it (SPEC §8: "warn, don't drop the lesson"), unlike a
+    HOME-based one (see the unrestorable test below)."""
+    monkeypatch.setattr(main_module, "WEEK_LOCK_FILE", tmp_path / "week_lock.json")
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2, phone="0500000001",
+                    windows=(Window(day=0, start=480, end=600, places=(Place.MALL,)),),
+                    home_address="address a"),
+            Student(id="S2", name="B", row=3, phone="0500000002",
+                    windows=(Window(day=1, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60), 1: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+    session.week_routing = _week_routing_fixed_homes_and_mall()
+    client.post("/api/working-hours/week-start", json={"week_start": "2026-12-20"})
+    client.post("/api/solve")
+    _wait_for_solve()
+    locked = next(
+        lesson for lesson in client.get("/api/review").json()["lessons"]
+        if lesson["student_id"] == "S1"
+    )
+    client.post("/api/review/days/0/lock", json={"locked": True})
+
+    # A newer export with S1 gone entirely (didn't resubmit -- already has a locked lesson).
+    session.reset()
+    _reupload_two_students(
+        student_ids=["S2"], phones=["0500000002"], names=["B"],
+        windows=[(Window(day=1, start=480, end=600, places=(Place.HOME,)),)],
+    )
+
+    response = client.post("/api/working-hours/week-start", json={"week_start": "2026-12-20"})
+    report = response.json()["week_lock_report"]
+    assert "A" in report["missing_restored"]
+
+    client.post("/api/solve")
+    status = _wait_for_solve()
+    assert status["status"] == "done"
+    after = client.get("/api/review").json()["lessons"]
+    restored = next(
+        lesson for lesson in after
+        if lesson["day"] == locked["day"] and lesson["start"] == locked["start"]
+    )
+    assert restored["pickup"] == "MALL" and restored["locked"] is True
+
+
+def test_a_student_missing_from_the_reupload_with_a_home_lesson_is_unrestorable(
+    monkeypatch, tmp_path,
+):
+    """Unlike the MALL case above: there is no address left to re-geocode for a HOME-based
+    lesson once the student themself is gone from the new export -- CLAUDE.md's "home addresses
+    are never persisted" means this one really can only be reported, never kept."""
+    monkeypatch.setattr(main_module, "WEEK_LOCK_FILE", tmp_path / "week_lock.json")
+    _set_two_day_two_student_session(monkeypatch)
+    client.post("/api/working-hours/week-start", json={"week_start": "2026-12-20"})
+    client.post("/api/solve")
+    _wait_for_solve()
+    client.post("/api/review/days/0/lock", json={"locked": True})
+
+    session.reset()
+    _reupload_two_students(
+        student_ids=["S2"], phones=["0500000002"], names=["B"],
+        windows=[(Window(day=1, start=480, end=600, places=(Place.HOME,)),)],
+    )
+
+    response = client.post("/api/working-hours/week-start", json={"week_start": "2026-12-20"})
+    report = response.json()["week_lock_report"]
+    assert "A" in report["missing_unrestorable"]
+    assert session.pending_locked_lessons == ()  # S1's lesson genuinely dropped from this run
+
+
+def test_sent_message_marks_survive_a_restart_and_reupload_for_the_same_week(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "WEEK_LOCK_FILE", tmp_path / "week_lock.json")
+    _set_two_day_two_student_session(monkeypatch)
+    client.post("/api/working-hours/week-start", json={"week_start": "2026-12-20"})
+    client.post("/api/solve")
+    _wait_for_solve()
+    client.post("/api/messages/S1/sent", json={"sent": True})
+
+    session.reset()
+    _reupload_two_students(
+        student_ids=["NEW-S1", "NEW-S2"], phones=["0500000001", "0500000002"],
+        windows=[
+            (Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+            (Window(day=1, start=480, end=600, places=(Place.HOME,)),),
+        ],
+    )
+    client.post("/api/working-hours/week-start", json={"week_start": "2026-12-20"})
+    client.post("/api/solve")
+    _wait_for_solve()
+
+    assert client.get("/api/messages").json()["students"][0]["status"] == "sent"
+
+
+def test_week_lock_file_holds_no_address_or_lesson_type_pii_beyond_phone_and_name(
+    monkeypatch, tmp_path,
+):
+    path = tmp_path / "week_lock.json"
+    monkeypatch.setattr(main_module, "WEEK_LOCK_FILE", path)
+    _solve_two_students(monkeypatch)
+    client.post("/api/working-hours/week-start", json={"week_start": "2026-12-20"})
+    client.post("/api/review/days/0/lock", json={"locked": True})
+
+    record = load_week_lock(path)
+    assert record.week_start == "2026-12-20"
+    assert record.locked_days == (0,)
+    for item in record.locked_lessons:
+        assert item.pickup in ("HOME", "MALL", "SCHOOL")
+        assert item.drop in ("HOME", "MALL", "SCHOOL")
 
 

@@ -14,11 +14,13 @@ from scheduler.lesson_type_prefs import load_lesson_type_modes
 from scheduler.models import (
     DrivingTest,
     InternalTest,
+    Lesson,
     LessonTypeMode,
     ParseResult,
     Schedule,
     SolveResult,
     Student,
+    Window,
     WorkingRange,
 )
 from scheduler.places import PlaceEntry, load_places
@@ -93,6 +95,12 @@ FAIRNESS_STATE_FILE = Path(os.environ.get(
     "FAIRNESS_STATE_FILE",
     Path(__file__).resolve().parents[2] / "data" / "schedule_fairness_state.json",
 ))
+
+# "נעל יום והמשך" (SPEC §2/§8, added 2026-12-16, instructor report): locked days/lessons and
+# their "נשלח" marks, for exactly one week at a time -- holds phone/name (for re-matching, never
+# an address, CLAUDE.md), so it lives outside the repo tree entirely, same real-data home as the
+# roster uploads themselves (C:\SchedulerData), never under `data/` like the three files above.
+WEEK_LOCK_FILE = Path(os.environ.get("WEEK_LOCK_FILE", r"C:\SchedulerData\week_lock.json"))
 
 
 @dataclass
@@ -274,6 +282,39 @@ class Session:
     # per-day send filter) so marking a student sent while viewing one day's messages only never
     # counts as "sent" for a different day's own, separately-sent message.
     sent_messages: dict[tuple[str, int], str] = field(default_factory=dict)
+    # "נעל יום והמשך" (SPEC §2/§8, added 2026-12-16, instructor report): which days are locked
+    # right now -- a day with every current lesson's own `locked=True` (same H4 flag the single-
+    # lesson lock toggle already uses), tracked separately so the Review screen can show a day
+    # badge/undo button even for a day with zero lessons left on it. Re-derived fresh from
+    # WEEK_LOCK_FILE on every upload (main.py's _attach_week_lock_if_matching), not carried over
+    # by reset() itself -- a different week's own locks must never leak into a new one just
+    # because the file on disk still has them.
+    locked_days: set[int] = field(default_factory=set)
+    # Students restored from WEEK_LOCK_FILE who no longer appear in the newly uploaded roster at
+    # all (SPEC §8) -- synthesized the same way session.walk_in_test_students already is, merged
+    # into _effective_parsed() only, never into session.parsed.students itself. Only ever holds
+    # a MALL/SCHOOL-pickup lesson's student (never HOME): there is no address left to re-geocode
+    # for someone absent from this week's own upload, so a HOME-involved lock with no roster
+    # match is reported as unrestorable instead (see week_lock_report).
+    restored_lock_students: dict[str, Student] = field(default_factory=dict)
+    # An extra, synthetic window per restored-lock student (SPEC §8), covering exactly their
+    # locked lesson's day/place/time -- added on top of whatever they actually submitted this
+    # week (main.py's _effective_parsed()), so H1 (validate()'s own window-fit check) never
+    # rejects a kept lock just because the student's real, current availability changed or
+    # doesn't cover it. Keyed by the effective student_id (the roster match's own id, or the
+    # synthetic id for a student missing from the roster entirely).
+    restored_lock_windows: dict[str, tuple[Window, ...]] = field(default_factory=dict)
+    # Locked lessons re-attached from WEEK_LOCK_FILE (SPEC §8), fed as this run's *first* solve's
+    # own `locked_lessons` baseline (main.py's start_solve) -- once that solve completes, the
+    # resulting schedule's own lesson.locked flags are the live source of truth and this is
+    # cleared, so a later, genuinely fresh re-solve doesn't keep re-injecting a stale baseline
+    # over whatever the instructor has done since.
+    pending_locked_lessons: tuple[Lesson, ...] = ()
+    # The match report (matched/availability_changed/unrestorable) from the most recent
+    # _attach_week_lock_if_matching call (SPEC §8), for the Working Hours screen to show once,
+    # right after the instructor confirms this run's week start. `None` until that has run, or
+    # if nothing on disk matched this week at all.
+    week_lock_report: dict | None = None
 
     def reset(self) -> None:
         self.parsed = None
@@ -311,6 +352,11 @@ class Session:
         self.place_resolutions = {}
         self.geocoding_error = None
         self.sent_messages = {}
+        self.locked_days = set()
+        self.restored_lock_students = {}
+        self.restored_lock_windows = {}
+        self.pending_locked_lessons = ()
+        self.week_lock_report = None
 
 
 session = Session()

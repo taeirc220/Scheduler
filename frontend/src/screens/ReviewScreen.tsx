@@ -8,9 +8,11 @@ import {
   deleteLesson,
   exportWorkbook,
   getReview,
+  clearWeekLock,
   getSolveStatus,
   getWorkingHours,
   isError,
+  lockDay,
   lockLesson,
   moveLesson,
   needsConfirmation,
@@ -646,6 +648,90 @@ function UndoRemovedButton({
   )
 }
 
+/** "נעל יום והמשך" (SPEC §2/§8, added 2026-12-16): locks or unlocks every lesson on `day` at
+ * once, the same H4 flag the per-lesson lock button already uses -- held exactly through the
+ * next "שבץ מחדש" (resolve_partial), which only fills the still-unlocked days. Also saved to
+ * disk, so it survives a later restart or a newer export re-uploaded for this same week. */
+function LockDayButton({
+  day, locked, disabled, onChanged,
+}: {
+  day: number
+  locked: boolean
+  disabled: boolean
+  onChanged: (review: ReviewData) => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function toggle() {
+    setBusy(true)
+    setError('')
+    const result = await lockDay(day, !locked)
+    if (isError(result)) {
+      setError(result.error)
+    } else {
+      onChanged(result)
+    }
+    setBusy(false)
+  }
+
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      <button
+        type="button"
+        className={locked ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm'}
+        disabled={disabled || busy}
+        onClick={() => void toggle()}
+      >
+        {locked ? <UnlockIcon size={14} /> : <LockIcon size={14} />}
+        {locked ? 'בטל נעילה' : 'נעל יום'}
+      </button>
+      {locked && (
+        <span style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>יום נעול</span>
+      )}
+      {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 12 }}>{error}</span>}
+    </span>
+  )
+}
+
+/** "התחל שבוע חדש" (SPEC §2/§8, added 2026-12-16): forgets every locked day and "נשלח" mark for
+ * this week, for when the instructor wants to abandon a half-finished week rather than continue
+ * it -- confirmed here, client-side, same pattern as the Requests screen's own "הסר" button. */
+function StartNewWeekButton({
+  disabled, onChanged,
+}: {
+  disabled: boolean
+  onChanged: (review: ReviewData) => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function handleClick() {
+    if (!window.confirm('לשכוח את כל הימים הנעולים ואת סימוני "נשלח" לשבוע הזה?')) return
+    setBusy(true)
+    setError('')
+    const result = await clearWeekLock()
+    if (isError(result)) {
+      setError(result.error)
+    } else if ('lessons' in result) {
+      onChanged(result)
+    } else {
+      const refreshed = await getReview()
+      if (!isError(refreshed)) onChanged(refreshed)
+    }
+    setBusy(false)
+  }
+
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      <button type="button" className="btn btn-secondary btn-sm" disabled={disabled || busy} onClick={() => void handleClick()}>
+        התחל שבוע חדש
+      </button>
+      {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 12 }}>{error}</span>}
+    </span>
+  )
+}
+
 function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps) {
   const studentsById: Record<string, StudentRequest> = Object.fromEntries(
     students.map((s) => [s.id, s]),
@@ -1030,10 +1116,13 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
         </div>
       )}
 
-      <div style={{ display: 'flex', gap: 10 }}>
+      <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
         <button type="button" className="btn btn-secondary" disabled={anyActionRunning} onClick={() => void handleResolve()}>
           {resolving ? 'משבץ מחדש…' : 'שבץ מחדש (שומר על שיעורים נעולים)'}
         </button>
+        {review.locked_days.length > 0 && (
+          <StartNewWeekButton disabled={anyActionRunning} onChanged={setReview} />
+        )}
       </div>
 
       <section className="card">
@@ -1052,7 +1141,13 @@ function ReviewScreen({ studentNames, students, onContinue }: ReviewScreenProps)
           return (
           <section key={day} className="card" style={{ padding: 0, overflow: 'hidden' }}>
             <div style={{ padding: '16px 18px 0', display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-              <h3 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>יום {DAY_LABELS[day]}</h3>
+              <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 10 }}>
+                <h3 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>יום {DAY_LABELS[day]}</h3>
+                <LockDayButton
+                  day={day} locked={review.locked_days.includes(day)}
+                  disabled={anyActionRunning} onChanged={setReview}
+                />
+              </span>
               {dayMetrics && (
                 <span style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
                   <TimeRange start={dayMetrics.first_start} end={dayMetrics.last_end} />

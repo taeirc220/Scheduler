@@ -12,6 +12,9 @@ backend/scheduler/   Python 3.12, FastAPI, OR-Tools. Now: main.py, models.py, pa
                      stores: PLACES_FILE, LESSON_TYPE_MODES_FILE), places.py (Places-list
                      JSON round-trip), lesson_type_prefs.py (per-student lesson-type
                      preference JSON round-trip, remembered across weeks by student ID only),
+                     week_lock.py ("נעל יום והמשך": one week's locked days/lessons and
+                     "נשלח" marks, JSON round-trip under C:\SchedulerData -- phone/name only,
+                     never an address, for re-matching across a newer same-week upload),
                      geo.py (shared client base + ORS), google.py (Google client),
                      geo_quality.py (result checks), providers.py (Google by default;
                      ORS only if named or GEO_PROVIDER=ors), routing.py (geocoding/routing ->

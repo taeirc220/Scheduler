@@ -45,6 +45,7 @@ from scheduler.models import (
     SolveResult,
     Student,
     Unscheduled,
+    Window,
     WorkingRange,
     drop_place_for,
 )
@@ -82,6 +83,7 @@ from scheduler.session import (
     LESSON_TYPE_MODES_FILE,
     PLACES_BACKUP_DIR,
     PLACES_FILE,
+    WEEK_LOCK_FILE,
     default_settings_overrides,
     next_sunday,
     session,
@@ -100,6 +102,16 @@ from scheduler.solver import (
     internal_test_pickup_place,
 )
 from scheduler.solver import solve as solve_schedule
+from scheduler.week_lock import (
+    LockedLessonRecord,
+    SentMessageRecord,
+    WeekLockRecord,
+    build_student_lookup,
+    clear_week_lock,
+    load_week_lock,
+    match_student,
+    save_week_lock,
+)
 
 # Loaded here, not just by the one-off scripts under scripts/ (each of which calls this
 # itself): uvicorn (tasks.ps1/Makefile dev) never reads .env on its own, so without this,
@@ -543,6 +555,7 @@ def _working_hours_summary() -> dict:
         },
         "confirmed": session.working_hours_confirmed,
         "week_start": (session.week_start or next_sunday()).isoformat(),
+        "week_lock_report": session.week_lock_report,
     }
 
 
@@ -731,8 +744,12 @@ class SetWeekStart(BaseModel):
 
 @app.post("/api/working-hours/week-start")
 def set_week_start(body: SetWeekStart) -> dict:
-    """SPEC §2 step 5: the week this run's schedule is for (used by the export, §10)."""
+    """SPEC §2 step 5: the week this run's schedule is for (used by the export, §10). Also the
+    trigger point for "נעל יום והמשך" (SPEC §8, added 2026-12-16): the earliest moment this
+    week's identity, this week's own roster, and this week's own routing are all known, so a
+    matching WEEK_LOCK_FILE record (same week_start) is re-attached right here."""
     session.week_start = body.week_start
+    _attach_week_lock_if_matching()
     return _working_hours_summary()
 
 
@@ -1007,7 +1024,7 @@ def _effective_parsed() -> ParseResult:
             windows=tuple(
                 w for index, w in enumerate(s.windows)
                 if (s.id, index) not in session.disabled_windows
-            ),
+            ) + session.restored_lock_windows.get(s.id, ()),
             lesson_type_mode=session.lesson_type_week_overrides.get(
                 s.id, session.lesson_type_modes.get(s.id, LessonTypeMode.STANDARD_ONLY),
             ),
@@ -1018,6 +1035,14 @@ def _effective_parsed() -> ParseResult:
         if s.id not in session.removed_students
     ]
     students.extend(session.walk_in_test_students.values())
+    # "נעל יום והמשך" (SPEC §8, added 2026-12-16): a locked student restored from WEEK_LOCK_FILE
+    # who no longer appears in this upload at all -- merged in with its own synthetic window
+    # (restored_lock_windows, same as the roster students' own merge above) exactly like a
+    # walk-in test student above, never part of the uploaded roster itself.
+    students.extend(
+        replace(s, windows=s.windows + session.restored_lock_windows.get(s.id, ()))
+        for s in session.restored_lock_students.values()
+    )
     return ParseResult(students=students, issues=session.parsed.issues)
 
 
@@ -1033,6 +1058,134 @@ def _manually_removed_student_ids() -> set[str]:
         s.id for s in session.parsed.students
         if s.windows
         and all((s.id, index) in session.disabled_windows for index in range(len(s.windows)))
+    }
+
+
+# --- "נעל יום והמשך" (SPEC §2/§8, added 2026-12-16, instructor report) -----------------------
+
+
+def _availability_covers(student: Student, day: int, place: Place, start: int, end: int) -> bool:
+    return any(
+        option.day == day and option.place == place and option.start <= start and option.end >= end
+        for option in student.options
+    )
+
+
+def _save_week_lock_state() -> None:
+    """Writes the *current* locked days/lessons and "נשלח" marks to WEEK_LOCK_FILE, replacing
+    whatever was there -- called after every lock/unlock and every sent/unsent mark (SPEC §8).
+    A no-op if there's no week start yet (nothing to key the record by) or no solve result
+    (nothing could be locked yet)."""
+    if session.week_start is None:
+        return
+    if not session.locked_days and not session.sent_messages:
+        clear_week_lock(WEEK_LOCK_FILE)
+        return
+    students_by_id = {s.id: s for s in _effective_parsed().students} if session.parsed else {}
+    locked_lessons = tuple(
+        LockedLessonRecord(
+            phone=students_by_id[lesson.student_id].phone if lesson.student_id in students_by_id
+            else None,
+            name=students_by_id[lesson.student_id].name if lesson.student_id in students_by_id
+            else lesson.student_id,
+            day=lesson.day, start=lesson.start, end=lesson.end,
+            lesson_type=lesson.lesson_type.value, pickup=lesson.pickup.place.value,
+            drop=lesson.drop.place.value, chained=lesson.chained,
+            override_codes=lesson.override_codes,
+        )
+        for lesson in (session.solve_result.schedule.lessons if session.solve_result else ())
+        if lesson.locked and lesson.day in session.locked_days
+    )
+    sent_messages = tuple(
+        SentMessageRecord(
+            phone=students_by_id[student_id].phone if student_id in students_by_id else None,
+            name=students_by_id[student_id].name if student_id in students_by_id else student_id,
+            day=day, text=text,
+        )
+        for (student_id, day), text in session.sent_messages.items()
+    )
+    save_week_lock(WEEK_LOCK_FILE, WeekLockRecord(
+        week_start=session.week_start.isoformat(), locked_days=tuple(sorted(session.locked_days)),
+        locked_lessons=locked_lessons, sent_messages=sent_messages,
+    ))
+
+
+def _attach_week_lock_if_matching() -> None:
+    """Called right after the instructor sets this run's week start (SPEC §2 step 5) -- the
+    earliest point both this week's identity and this week's own roster/routing are known. If
+    WEEK_LOCK_FILE holds a record for a *different* week, it's left untouched on disk (so last
+    week's locks never leak into a new one); if there's no record at all, this is a no-op.
+
+    Re-attaches by phone (fallback: name) rather than student ID, since a newer Base44 export of
+    the same week is not guaranteed to reuse the same IDs. A matched student's lesson is kept
+    exactly, with a synthetic window covering it (restored_lock_windows) so H1 never rejects it
+    even if their real, current availability changed -- reported as "availability_changed", not
+    dropped. A student missing from this upload entirely can only be restored if neither their
+    pickup nor their drop is HOME: there is no address left to re-geocode for someone who didn't
+    submit anything this week, so a HOME-involved lock with no roster match is reported as
+    unrestorable, kept only on disk in case a later upload includes them again."""
+    session.locked_days = set()
+    session.restored_lock_students = {}
+    session.restored_lock_windows = {}
+    session.pending_locked_lessons = ()
+    session.week_lock_report = None
+    if session.parsed is None or session.week_start is None or session.week_routing is None:
+        return
+    record = load_week_lock(WEEK_LOCK_FILE)
+    if record is None or record.week_start != session.week_start.isoformat():
+        return
+    lookup = build_student_lookup(session.parsed.students)
+    locked_lessons: list[Lesson] = []
+    matched_names: list[str] = []
+    availability_changed_names: list[str] = []
+    missing_restored_names: list[str] = []
+    missing_unrestorable_names: list[str] = []
+    for item in record.locked_lessons:
+        pickup_place, drop_place = Place(item.pickup), Place(item.drop)
+        found_in_roster = True
+        student = match_student(item.phone, item.name, lookup)
+        if student is None:
+            found_in_roster = False
+            if Place.HOME in (pickup_place, drop_place):
+                missing_unrestorable_names.append(item.name)
+                continue
+            synthetic_id = f"locked-missing-{uuid4().hex[:10]}"
+            student = Student(id=synthetic_id, name=item.name, row=-1, windows=())
+            session.restored_lock_students[synthetic_id] = student
+        window = Window(item.day, item.start, item.end, (pickup_place,))
+        session.restored_lock_windows[student.id] = (
+            *session.restored_lock_windows.get(student.id, ()), window,
+        )
+        pickup_location = _resolved_location_for(student, pickup_place)
+        drop_location = _resolved_location_for(student, drop_place)
+        if pickup_location is None or drop_location is None:
+            (missing_unrestorable_names if not found_in_roster else availability_changed_names
+             ).append(item.name)
+            session.restored_lock_windows.pop(student.id, None)
+            session.restored_lock_students.pop(student.id, None)
+            continue
+        locked_lessons.append(Lesson(
+            student_id=student.id, day=item.day, start=item.start, end=item.end,
+            lesson_type=LessonType(item.lesson_type), pickup=pickup_location, drop=drop_location,
+            chained=item.chained, locked=True, override_codes=item.override_codes,
+        ))
+        if found_in_roster:
+            matched_names.append(student.name)
+            if not _availability_covers(student, item.day, pickup_place, item.start, item.end):
+                availability_changed_names.append(student.name)
+        else:
+            missing_restored_names.append(student.name)
+    session.pending_locked_lessons = tuple(locked_lessons)
+    session.locked_days = set(record.locked_days)
+    for sent in record.sent_messages:
+        student = match_student(sent.phone, sent.name, lookup)
+        if student is not None:
+            session.sent_messages[(student.id, sent.day)] = sent.text
+    session.week_lock_report = {
+        "matched": matched_names,
+        "availability_changed": availability_changed_names,
+        "missing_restored": missing_restored_names,
+        "missing_unrestorable": missing_unrestorable_names,
     }
 
 
@@ -1269,6 +1422,11 @@ def _run_solve(
             session.solve_status = "error"
             return
         session.solve_status = "done"
+        # SPEC §8 (added 2026-12-16): once consumed by a successful solve, the resulting
+        # schedule's own lesson.locked flags are the live source of truth -- clearing this means
+        # a later, genuinely fresh re-solve (not resolve_partial) doesn't keep re-injecting a
+        # stale restore baseline over whatever the instructor has changed since.
+        session.pending_locked_lessons = ()
         session.solve_wall_seconds = (
             time.monotonic() - session.solve_started_at
             if session.solve_started_at is not None else None
@@ -1385,7 +1543,11 @@ def start_solve() -> dict:
 
     session.solve_result = None  # a fresh solve, not a re-solve: no stale result to keep around
     session.auto_unlocked_students = ()  # no locks carried over from a prior resolve, either
-    _start_solve_thread()
+    # SPEC §8 (added 2026-12-16): a locked lesson re-attached from WEEK_LOCK_FILE (same week,
+    # no existing schedule yet to carry its own lesson.locked flags) is seeded here as this
+    # fresh solve's own locked_lessons baseline -- the same H4 mechanism resolve_partial already
+    # uses for an in-session re-solve, just given to the very first solve instead.
+    _start_solve_thread(locked_lessons=session.pending_locked_lessons)
     return _solve_status_dict()
 
 
@@ -1869,6 +2031,7 @@ def review() -> dict:
         "internal_test_failures": _internal_test_failures_dict(),
         "outdated": session.schedule_outdated,
         "auto_unlocked_students": list(session.auto_unlocked_students),
+        "locked_days": sorted(session.locked_days),
         "week_metrics": _week_metrics_dict(
             compute_week_metrics(
                 Schedule(lessons=result.schedule.lessons + tuple(_driving_test_blocks(settings))),
@@ -2087,9 +2250,11 @@ def _messages_list(days: set[int] | None = None) -> list[dict]:
 @app.get("/api/messages")
 def get_messages(days: str | None = None) -> dict:
     """SPEC §8: the "הודעות" step after Review -- one row per scheduled (or test-only)
-    student. "נשלח" marks are session-only (never exported, never persisted): the instructor
-    still sends every message himself on WhatsApp (SPEC §8's Q14 decision), this only tracks
-    what he's already done. A lesson change after a student was marked sent flips them back to
+    student. "נשלח" marks are never exported (the instructor still sends every message himself
+    on WhatsApp, SPEC §8's Q14 decision) -- this only tracks what he's already done. Persisted
+    alongside any locked days for this same week (SPEC §8, "נעל יום והמשך", added 2026-12-16), so
+    a re-run after a newer export or a restart doesn't lose a day already sent; otherwise
+    session-only. A lesson change after a student was marked sent flips them back to
     "needs_resend" rather than staying silently marked.
 
     `days` (SPEC §8, added 2026-12-16): an optional comma-separated list of day indices (0 =
@@ -2138,6 +2303,7 @@ def set_message_sent(student_id: str, body: SetMessageSent) -> dict:
         else:
             for key in [key for key in session.sent_messages if key[0] == student_id]:
                 session.sent_messages.pop(key, None)
+    _save_week_lock_state()
     items = _messages_list(days_set)
     sent_count = sum(1 for i in items if i["status"] == "sent")
     return {"students": items, "sent_count": sent_count, "total": len(items)}
@@ -2547,6 +2713,46 @@ def lock_lesson(index: int, body: SetLocked) -> dict:
     lessons[index] = replace(lesson, locked=body.locked)
     _reject_if_invalid(_apply_edit(tuple(lessons)))
     return review()
+
+
+@app.post("/api/review/days/{day}/lock")
+def lock_day(day: int, body: SetLocked) -> dict:
+    """"נעל יום והמשך" (SPEC §2/§8, added 2026-12-16, instructor report): locks (or unlocks)
+    every lesson currently on `day` at once, the same per-lesson H4 flag `lock_lesson` already
+    uses -- a locked day's own lessons are held exactly through the next partial re-solve
+    (resolve_partial), which only fills the still-unlocked days. Also saves the day to
+    WEEK_LOCK_FILE (locking) or drops it (unlocking) so it survives a later restart or a newer
+    export re-uploaded for the same week."""
+    if not 0 <= day < len(DAY_HEADERS):
+        raise HTTPException(status_code=404, detail="DAY_NOT_FOUND")
+    schedule = _get_schedule()
+    lessons = [
+        replace(lesson, locked=body.locked) if lesson.day == day else lesson
+        for lesson in schedule.lessons
+    ]
+    _reject_if_invalid(_apply_edit(tuple(lessons)))
+    if body.locked:
+        session.locked_days.add(day)
+    else:
+        session.locked_days.discard(day)
+    _save_week_lock_state()
+    return review()
+
+
+@app.post("/api/review/week-lock/clear")
+def clear_week_lock_endpoint() -> dict:
+    """"התחל שבוע חדש" (SPEC §2/§8, added 2026-12-16): forgets every locked day and "נשלח" mark
+    for this week, on disk and in this session -- for when the instructor wants to abandon the
+    half-finished week rather than continue it. The frontend confirms with the instructor before
+    calling this; nothing here asks again."""
+    clear_week_lock(WEEK_LOCK_FILE)
+    session.locked_days = set()
+    session.restored_lock_students = {}
+    session.restored_lock_windows = {}
+    session.pending_locked_lessons = ()
+    session.week_lock_report = None
+    session.sent_messages = {}
+    return review() if session.solve_result is not None else {"ok": True}
 
 
 @app.post("/api/review/break-suggestions/{day}/accept")

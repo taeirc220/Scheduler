@@ -11,6 +11,7 @@ import {
   setWeekStart,
   type DayCancelImpact,
   type DayHours,
+  type WeekLockReport,
   type WorkingHoursRange,
   type WorkingHoursSummary,
 } from '../api'
@@ -239,6 +240,44 @@ function WeekStartInput({
       />
       {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
     </label>
+  )
+}
+
+/** "נעל יום והמשך" (SPEC §2/§8, added 2026-12-16): shown once, right after this run's own week
+ * start matches a locked week already saved to disk -- which locked students re-attached
+ * cleanly, which need a second look (their own availability changed since), and which couldn't
+ * be restored at all (missing from this upload, with no address left to re-geocode). */
+function WeekLockReportBanner({ report }: { report: WeekLockReport }) {
+  if (
+    report.matched.length === 0 && report.missing_restored.length === 0 &&
+    report.missing_unrestorable.length === 0
+  ) {
+    return null
+  }
+  return (
+    <div className="banner banner-info" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <strong>שוחזרו ימים נעולים משבוע קודם:</strong>
+      {report.matched.length > 0 && (
+        <span>שוחזרו: {report.matched.join(', ')}</span>
+      )}
+      {report.availability_changed.length > 0 && (
+        <span>
+          שימו לב -- הזמינות שהוגשה עכשיו שונה ממה שהיה נעול (השיעור הנעול נשמר בכל זאת):{' '}
+          {report.availability_changed.join(', ')}
+        </span>
+      )}
+      {report.missing_restored.length > 0 && (
+        <span>
+          לא הוגשו השבוע אך שוחזרו (קניון/בית ספר, לא דורש כתובת): {report.missing_restored.join(', ')}
+        </span>
+      )}
+      {report.missing_unrestorable.length > 0 && (
+        <span>
+          לא ניתן היה לשחזר -- לא הוגשו השבוע ואין כתובת לשחזור הבית:{' '}
+          {report.missing_unrestorable.join(', ')}
+        </span>
+      )}
+    </div>
   )
 }
 
@@ -509,6 +548,8 @@ function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
       <div className="card">
         <WeekStartInput weekStart={summary.week_start} onChange={handleWeekStartChange} />
       </div>
+
+      {summary.week_lock_report && <WeekLockReportBanner report={summary.week_lock_report} />}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {DAY_LABELS.slice(0, FRIDAY).map((label, day) => {

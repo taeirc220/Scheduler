@@ -405,6 +405,17 @@ export interface WorkingHoursSummary {
   working_hours: Record<string, EffectiveDayHours>
   confirmed: boolean
   week_start: string // ISO date (YYYY-MM-DD), always a Sunday
+  // "נעל יום והמשך" (SPEC §2/§8, added 2026-12-16): set once, right after this week's own
+  // start date matches a locked week already saved to disk -- null if nothing matched (a
+  // first-time week start, or a genuinely different week).
+  week_lock_report: WeekLockReport | null
+}
+
+export interface WeekLockReport {
+  matched: string[]
+  availability_changed: string[]
+  missing_restored: string[]
+  missing_unrestorable: string[]
 }
 
 export function getWorkingHours(): Promise<ApiResult<WorkingHoursSummary>> {
@@ -722,6 +733,9 @@ export interface ReviewData extends SolveResultSummary {
   internal_test_failures: InternalTestFailure[]
   outdated: boolean
   auto_unlocked_students: string[]
+  // "נעל יום והמשך" (SPEC §2/§8, added 2026-12-16): days locked as a whole, via lockDay --
+  // every lesson on them shares the per-lesson `locked` flag above, set/cleared together.
+  locked_days: number[]
   week_metrics: WeekMetrics
   break_suggestions: BreakSuggestion[]
   break_suggestion_undo_available: boolean
@@ -828,6 +842,24 @@ export function lockLesson(index: number, locked: boolean): Promise<ApiResult<Re
     headers: jsonHeaders,
     body: JSON.stringify({ locked }),
   }).then(asEditResult<ReviewData>)
+}
+
+// "נעל יום והמשך" (SPEC §2/§8, added 2026-12-16): locks (or unlocks) every lesson on `day` at
+// once -- the same per-lesson flag as lockLesson above, set/cleared together.
+export function lockDay(day: number, locked: boolean): Promise<ApiResult<ReviewData>> {
+  return fetch(`/api/review/days/${day}/lock`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ locked }),
+  }).then(asEditResult<ReviewData>)
+}
+
+// "התחל שבוע חדש" (SPEC §2/§8, added 2026-12-16): forgets every locked day and "נשלח" mark for
+// this week, on disk and in this session. The caller confirms with the instructor first.
+export function clearWeekLock(): Promise<ApiResult<ReviewData | { ok: true }>> {
+  return fetch('/api/review/week-lock/clear', { method: 'POST' }).then(
+    asJsonOrError<ReviewData | { ok: true }>,
+  )
 }
 
 export function moveLesson(
