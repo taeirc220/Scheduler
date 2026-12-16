@@ -184,6 +184,12 @@ class Settings:
     a day missing from it is a day off."""
 
     working_hours: dict[int, DayHours]
+    # SPEC §2/§5.1/§7 (added 2026-12-16, instructor report): this week's own explicit "לא עובד
+    # ביום הזה" cancellations -- a cancelled day is already absent from `working_hours` (same
+    # structural effect as a day off by default, e.g. Friday disabled), so this changes no
+    # scheduling behaviour at all; it only lets the solver's own unscheduled-reason messaging
+    # (`_day_closure_note`) tell "cancelled this week" apart from "not worked by default."
+    cancelled_days: frozenset[int] = frozenset()
     standard_minutes: int = 60
     double_minutes: int = 80
     time_step_minutes: int = 5

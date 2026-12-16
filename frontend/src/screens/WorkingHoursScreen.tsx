@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   confirmWorkingHours,
+  getDayCancelImpact,
   getWorkingHours,
   isError,
   setBlockedRanges,
+  setDayCancelled,
   setDayHours,
   setFriday,
   setWeekStart,
+  type DayCancelImpact,
   type DayHours,
   type WorkingHoursRange,
   type WorkingHoursSummary,
@@ -239,6 +242,110 @@ function WeekStartInput({
   )
 }
 
+/** "לא עובד ביום הזה" (SPEC §2/§5.1, added 2026-12-16): checking it first asks the backend
+ * what's currently on that day (lessons, driving tests, internal tests) and, if there's
+ * anything, shows it and waits for an explicit second click before applying -- "never silently
+ * drop them." An empty impact applies immediately. Restoring (unchecking) is always immediate,
+ * "one click." */
+function CancelDayToggle({
+  day, cancelled, onChanged,
+}: {
+  day: number
+  cancelled: boolean
+  onChanged: (summary: WorkingHoursSummary) => void
+}) {
+  const [checking, setChecking] = useState(false)
+  const [impact, setImpact] = useState<DayCancelImpact | null>(null)
+  const [error, setError] = useState('')
+
+  async function apply(value: boolean) {
+    setError('')
+    try {
+      const result = await setDayCancelled(day, value)
+      if (isError(result)) {
+        setError(result.error)
+        return
+      }
+      onChanged(result)
+      setImpact(null)
+    } catch {
+      setError('תקלת תקשורת עם השרת')
+    }
+  }
+
+  async function handleToggle(value: boolean) {
+    if (!value) {
+      void apply(false)
+      return
+    }
+    setError('')
+    setChecking(true)
+    try {
+      const result = await getDayCancelImpact(day)
+      if (isError(result)) {
+        setError(result.error)
+        return
+      }
+      if (
+        result.lessons.length === 0 &&
+        result.driving_tests.length === 0 &&
+        result.internal_tests.length === 0
+      ) {
+        await apply(true)
+      } else {
+        setImpact(result)
+      }
+    } catch {
+      setError('תקלת תקשורת עם השרת')
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 400 }}>
+        <input
+          type="checkbox"
+          checked={cancelled}
+          disabled={checking}
+          onChange={(event) => void handleToggle(event.target.checked)}
+        />
+        לא עובד ביום הזה
+      </label>
+      {impact && (
+        <div className="banner banner-warning" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <strong>ביטול היום ישפיע על:</strong>
+          <ul style={{ margin: 0, paddingInlineStart: 18 }}>
+            {impact.lessons.map((lesson) => (
+              <li key={`lesson-${lesson.student_id}`}>
+                שיעור של {lesson.name}{lesson.overridden ? ' (נערך ידנית)' : ''}
+              </li>
+            ))}
+            {impact.driving_tests.map((test) => (
+              <li key={`dt-${test.index}`}>
+                טסט נהיגה: {test.student_names.join(', ')} ({minutesToTimeInput(test.test_start)})
+              </li>
+            ))}
+            {impact.internal_tests.map((test) => (
+              <li key={`it-${test.student_id}`}>טסט פנימי: {test.name}</li>
+            ))}
+          </ul>
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button type="button" className="btn btn-danger btn-sm" onClick={() => void apply(true)}>
+              בטל את היום בכל זאת
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setImpact(null)}>
+              ביטול
+            </button>
+          </div>
+        </div>
+      )}
+      {error && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 13 }}>{error}</span>}
+    </div>
+  )
+}
+
 function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
   const [summary, setSummary] = useState<WorkingHoursSummary | null>(null)
   const [blocks, setBlocks] = useState<DayRanges | null>(null)
@@ -404,32 +511,42 @@ function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        {DAY_LABELS.slice(0, FRIDAY).map((label, day) => (
-          <div key={day} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <strong>יום {label}</strong>
-            <DayHoursInputs
-              hours={summary.defaults[String(day)] ?? { earliest_start: 0, latest_end: 0 }}
-              save={(hours) => saveDayHours(day, hours)}
-              registerPending={registerPending}
-            />
-            <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {blocks[day].map((range, index) => (
-                <BlockedRangeInputs
-                  key={index}
-                  range={range}
-                  onSave={(updated) => saveBlockRange(day, index, updated)}
-                  onRemove={() => removeBlock(day, index)}
-                  registerPending={registerPending}
-                />
-              ))}
-            </ul>
-            <div>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => addBlock(day)}>
-                הוסף שעות חסומות
-              </button>
+        {DAY_LABELS.slice(0, FRIDAY).map((label, day) => {
+          const cancelled = summary.cancelled_days.includes(day)
+          return (
+            <div key={day} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <strong>יום {label}</strong>
+              <CancelDayToggle day={day} cancelled={cancelled} onChanged={setSummary} />
+              {cancelled ? (
+                <em>היום בוטל השבוע</em>
+              ) : (
+                <>
+                  <DayHoursInputs
+                    hours={summary.defaults[String(day)] ?? { earliest_start: 0, latest_end: 0 }}
+                    save={(hours) => saveDayHours(day, hours)}
+                    registerPending={registerPending}
+                  />
+                  <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {blocks[day].map((range, index) => (
+                      <BlockedRangeInputs
+                        key={index}
+                        range={range}
+                        onSave={(updated) => saveBlockRange(day, index, updated)}
+                        onRemove={() => removeBlock(day, index)}
+                        registerPending={registerPending}
+                      />
+                    ))}
+                  </ul>
+                  <div>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => addBlock(day)}>
+                      הוסף שעות חסומות
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
-          </div>
-        ))}
+          )
+        })}
 
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <strong>יום {DAY_LABELS[FRIDAY]}</strong>
@@ -443,25 +560,36 @@ function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
           </label>
           {summary.friday_enabled && (
             <>
-              <DayHoursInputs
-                hours={fridayHours} save={saveFridayHours} registerPending={registerPending}
+              <CancelDayToggle
+                day={FRIDAY}
+                cancelled={summary.cancelled_days.includes(FRIDAY)}
+                onChanged={setSummary}
               />
-              <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {blocks[FRIDAY].map((range, index) => (
-                  <BlockedRangeInputs
-                    key={index}
-                    range={range}
-                    onSave={(updated) => saveBlockRange(FRIDAY, index, updated)}
-                    onRemove={() => removeBlock(FRIDAY, index)}
-                    registerPending={registerPending}
+              {summary.cancelled_days.includes(FRIDAY) ? (
+                <em>היום בוטל השבוע</em>
+              ) : (
+                <>
+                  <DayHoursInputs
+                    hours={fridayHours} save={saveFridayHours} registerPending={registerPending}
                   />
-                ))}
-              </ul>
-              <div>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => addBlock(FRIDAY)}>
-                  הוסף שעות חסומות
-                </button>
-              </div>
+                  <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {blocks[FRIDAY].map((range, index) => (
+                      <BlockedRangeInputs
+                        key={index}
+                        range={range}
+                        onSave={(updated) => saveBlockRange(FRIDAY, index, updated)}
+                        onRemove={() => removeBlock(FRIDAY, index)}
+                        registerPending={registerPending}
+                      />
+                    ))}
+                  </ul>
+                  <div>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => addBlock(FRIDAY)}>
+                      הוסף שעות חסומות
+                    </button>
+                  </div>
+                </>
+              )}
             </>
           )}
         </div>

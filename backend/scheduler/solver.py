@@ -564,7 +564,13 @@ def _day_closure_note(day: int, settings: Settings) -> str | None:
     causes, since the fix differs: the day simply isn't worked this week at all (Saturday
     always, or Friday when not enabled) vs. a worked day whose entire span the instructor
     blocked out for this run (§5.1's blocked ranges) -- told apart by probing every grid point
-    in the day's own span, same probe style as `_allowed_domain`."""
+    in the day's own span, same probe style as `_allowed_domain`. A third cause (added
+    2026-12-16, instructor report): the instructor explicitly cancelled this otherwise-worked
+    day for this week (`settings.cancelled_days`) -- structurally identical to the first cause
+    (the day is simply absent from `working_hours`), checked first only so its own, more
+    specific Hebrew phrase wins over the generic "not worked by default" one."""
+    if day in settings.cancelled_days:
+        return "היום בוטל"
     hours = settings.hours_for(day)
     if hours is None:
         return "שאינו יום עבודה השבוע"

@@ -484,7 +484,8 @@ def _effective_working_hours() -> dict[int, DayHours]:
     """SPEC §5.1/H6 (redefined 2026-11-14): each day's earliest start and latest end, plus this
     run's blocked ranges for that day, with Friday (day 5) coming from its own toggle/hours
     instead of the Sun-Thu defaults. A day missing from the result (Friday when its toggle is
-    off) is a day off."""
+    off, or any day cancelled for this week -- `session.cancelled_days`, added 2026-12-16) is a
+    day off."""
     result = {
         day: DayHours(r.start, r.end, session.blocked_ranges.get(day, ()))
         for day, r in session.default_working_hours.items()
@@ -494,7 +495,21 @@ def _effective_working_hours() -> dict[int, DayHours]:
             session.friday_hours.start, session.friday_hours.end,
             session.blocked_ranges.get(5, ()),
         )
+    for day in session.cancelled_days:
+        result.pop(day, None)
     return result
+
+
+def _effective_settings() -> Settings:
+    """`Settings(working_hours=_effective_working_hours())`, plus this week's cancelled days
+    (SPEC §2/§5.1/§7, added 2026-12-16) -- a cancelled day is already absent from
+    `working_hours` above (same structural effect as any other day off), so `cancelled_days`
+    changes no scheduling behaviour at all; it only lets the solver's own unscheduled-reason
+    messaging (`_day_closure_note`) say "cancelled this week" instead of the generic "not
+    worked by default.\""""
+    return Settings(
+        working_hours=_effective_working_hours(), cancelled_days=frozenset(session.cancelled_days),
+    )
 
 
 def _ranges_dict(ranges_by_day: dict[int, tuple[WorkingRange, ...]]) -> dict:
@@ -518,6 +533,7 @@ def _working_hours_summary() -> dict:
             } if session.friday_hours is not None else None
         ),
         "blocks": _ranges_dict(session.blocked_ranges),
+        "cancelled_days": sorted(session.cancelled_days),
         "working_hours": {
             str(day): {
                 "earliest_start": hours.earliest_start, "latest_end": hours.latest_end,
@@ -623,6 +639,79 @@ def set_friday(body: SetFriday) -> dict:
     return _working_hours_summary()
 
 
+def _day_cancel_impact(day: int) -> dict:
+    """What's currently on `day` that cancelling it would affect (SPEC §2/§5.1, added
+    2026-12-16, instructor report) -- surfaced so the Working Hours screen can show it before
+    the instructor confirms, never silently dropped: lessons already in the current (possibly
+    now-outdated) schedule (`overridden` flags a manually-edited one among them), a driving
+    test fixed on that exact day, and any internal-test option offered on it (the other
+    instructor's own fixed slot -- not necessarily the one the solver actually used)."""
+    students_by_id = {s.id: s.name for s in session.parsed.students} if session.parsed else {}
+    lessons = [
+        {
+            "student_id": lesson.student_id,
+            "name": students_by_id.get(lesson.student_id, lesson.student_id),
+            "lesson_type": lesson.lesson_type.value,
+            "overridden": bool(lesson.override_codes),
+        }
+        for lesson in (
+            session.solve_result.schedule.lessons if session.solve_result is not None else ()
+        )
+        if lesson.day == day
+    ]
+    driving_tests = [
+        {
+            "index": index, "test_start": test.test_start,
+            "student_names": [students_by_id.get(sid, sid) for sid in test.student_ids],
+        }
+        for index, test in enumerate(session.driving_tests) if test.day == day
+    ]
+    internal_tests = [
+        {
+            "student_id": test.student_id,
+            "name": students_by_id.get(test.student_id, test.student_id),
+        }
+        for test in session.internal_tests if any(option.day == day for option in test.options)
+    ]
+    return {"lessons": lessons, "driving_tests": driving_tests, "internal_tests": internal_tests}
+
+
+@app.get("/api/working-hours/days/{day}/cancel-impact")
+def get_day_cancel_impact(day: int) -> dict:
+    """What cancelling `day` would affect right now (SPEC §2/§5.1) -- read-only, called by the
+    Working Hours screen before it lets the instructor confirm the "לא עובד ביום הזה" toggle."""
+    if not 0 <= day < len(DAY_HEADERS):
+        raise HTTPException(status_code=404, detail="DAY_NOT_FOUND")
+    return _day_cancel_impact(day)
+
+
+class SetDayCancelled(BaseModel):
+    cancelled: bool
+
+
+@app.post("/api/working-hours/days/{day}/cancel")
+def set_day_cancelled(day: int, body: SetDayCancelled) -> dict:
+    """"לא עובד ביום הזה" (SPEC §2/§5.1, added 2026-12-16, instructor report): cancels (or
+    restores) this one day for this week only, on top of `default_working_hours`/
+    `friday_enabled` -- structurally just another kind of day off (`_effective_working_hours`
+    drops a cancelled day the same way it drops Friday when disabled), so the solver schedules
+    nothing on it and "what if" hints never suggest widening it, both for free, simply because
+    a cancelled day is absent from `working_hours` (see `extension_hints`, which only ever
+    considers days already present there). Existing lessons/overrides/tests on that day are
+    never touched by this endpoint itself -- the instructor is expected to have already seen
+    them via GET .../cancel-impact and decided to proceed anyway; nothing here silently drops
+    them. Session-only, like blocked_ranges: never remembered as a default."""
+    if not 0 <= day < len(DAY_HEADERS):
+        raise HTTPException(status_code=404, detail="DAY_NOT_FOUND")
+    if body.cancelled:
+        session.cancelled_days.add(day)
+    else:
+        session.cancelled_days.discard(day)
+    session.working_hours_confirmed = False
+    _mark_schedule_outdated()
+    return _working_hours_summary()
+
+
 @app.post("/api/working-hours/confirm")
 def confirm_working_hours() -> dict:
     """SPEC §2 step 4: "Solve stays blocked until he confirms them.\""""
@@ -673,7 +762,7 @@ def _driving_test_dict(test: DrivingTest, settings: Settings, index: int) -> dic
 
 
 def _driving_tests_summary() -> dict:
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = _effective_settings()
     return {
         "tests": [
             _driving_test_dict(test, settings, index)
@@ -769,7 +858,7 @@ def add_driving_test(body: AddDrivingTest) -> dict:
         candidate = DrivingTest(
             day=body.day, test_start=body.test_start, student_ids=tuple(resolved_ids),
         )
-        settings = Settings(working_hours=_effective_working_hours())
+        settings = _effective_settings()
         issues = validate(
             Schedule(()), _effective_parsed(), settings,
             driving_tests=(*session.driving_tests, candidate),
@@ -1239,7 +1328,9 @@ def _build_solve_inputs() -> tuple[ParseResult, Settings, dict]:
     """Shared by every solve path."""
     parsed = _effective_parsed()
     settings = Settings(
-        working_hours=_effective_working_hours(), **default_settings_overrides(),
+        working_hours=_effective_working_hours(),
+        cancelled_days=frozenset(session.cancelled_days),
+        **default_settings_overrides(),
     )
     places = dict(session.places)
     return parsed, settings, places
@@ -1652,7 +1743,7 @@ def _internal_test_failure_reason(test: InternalTest) -> str:
     if session.week_routing is None:
         return "לא ניתן היה לשבץ את הטסט הפנימי בלוח השבוע"
     meeting_point = meeting_point_resolution.location()
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = _effective_settings()
     location_for = session.week_routing.location_for
     travel_minutes = session.week_routing.travel_minutes
     candidates = build_internal_test_candidates(
@@ -1741,7 +1832,7 @@ def review() -> dict:
     if session.solve_result is None:
         return {"error": "NO_SOLVE_RESULT"}
     result = session.solve_result
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = _effective_settings()
     places_by_id = {entry.place_id: entry for entry in session.places.values()}
     travel_minutes = (
         session.week_routing.travel_minutes if session.week_routing
@@ -1845,7 +1936,7 @@ def fit_check_unscheduled_student(student_id: str) -> dict:
     existing = next((u for u in result.unscheduled if u.student_id == student_id), None)
     if existing is None:
         return {"error": "STUDENT_NOT_UNSCHEDULED"}
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = _effective_settings()
     travel_minutes = (
         session.week_routing.travel_minutes if session.week_routing
         else (lambda origin, destination: None)
@@ -1895,7 +1986,7 @@ def export_workbook() -> Response:
         # §6.5, 2026-11-25) so they get their by-student-sheet note and messages-sheet test line.
         _effective_parsed(),
         session.solve_result,
-        Settings(working_hours=_effective_working_hours()),
+        _effective_settings(),
         travel_minutes,
         week_start,
         session.places,
@@ -1911,7 +2002,7 @@ def export_workbook() -> Response:
             if normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME) in session.place_resolutions
             else None
         ),
-        test_blocks=tuple(_driving_test_blocks(Settings(working_hours=_effective_working_hours()))),
+        test_blocks=tuple(_driving_test_blocks(_effective_settings())),
         removed_students=tuple(
             s for s in session.parsed.students if s.id in session.removed_students
         ),
@@ -1941,7 +2032,7 @@ def _messages_list(days: set[int] | None = None) -> list[dict]:
     sending a day-filtered message now never counts as having sent a different day's own,
     separately-tracked message."""
     result = session.solve_result
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = _effective_settings()
     places_by_id = {entry.place_id: entry for entry in session.places.values()}
     travel_minutes = (
         session.week_routing.travel_minutes if session.week_routing
@@ -2314,7 +2405,7 @@ def _validate_edit(schedule: Schedule) -> list[Issue]:
     that would let an edit's H1 window-fit check quietly pass against a window the instructor
     explicitly turned off (found while investigating a reported lesson that ended after its
     student's window)."""
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = _effective_settings()
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
     meeting_point_resolution = session.place_resolutions.get(
         normalize(INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME),
@@ -2393,7 +2484,7 @@ def _apply_edit(
     real solve."""
     session.pre_break_suggestion_schedule = None
     session.stage2_reflow_state = None
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = _effective_settings()
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
     lessons = _resolve_chain_flags(lessons, travel_minutes, settings)
     blocking, overridable = split_overridable(_validate_edit(Schedule(lessons)))
@@ -2469,7 +2560,7 @@ def accept_break_suggestion(day: int) -> dict:
     rather than just vanishing. The pre-removal schedule is snapshotted for the matching
     one-click undo below."""
     schedule = _get_schedule()
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = _effective_settings()
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
     suggestion = next(
         (
@@ -2591,7 +2682,7 @@ def resolve_partial() -> dict:
     all_locked = tuple(
         lesson for lesson in session.solve_result.schedule.lessons if lesson.locked
     )
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = _effective_settings()
     travel_minutes = session.week_routing.travel_minutes if session.week_routing else None
     locked_lessons, auto_unlocked = _split_locked_lessons_by_hours(
         all_locked, _effective_parsed(), settings, travel_minutes,
@@ -2638,7 +2729,7 @@ def add_lesson(body: AddLesson) -> dict:
     if pickup_location is None or drop_location is None:
         raise HTTPException(status_code=422, detail="LOCATION_UNRESOLVED")
 
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = _effective_settings()
     duration = settings.minutes_for(body.lesson_type)
     new_lesson = Lesson(
         student_id=student.id, day=body.day, start=body.start, end=body.start + duration,
@@ -2673,7 +2764,7 @@ def change_lesson_type(index: int, body: ChangeLessonType) -> dict:
     if drop_location is None:
         raise HTTPException(status_code=422, detail="LOCATION_UNRESOLVED")
 
-    settings = Settings(working_hours=_effective_working_hours())
+    settings = _effective_settings()
     duration = settings.minutes_for(body.lesson_type)
     lessons = list(schedule.lessons)
     lessons[index] = replace(

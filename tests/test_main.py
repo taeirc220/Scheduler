@@ -603,6 +603,68 @@ def test_blocked_ranges_start_empty_each_week_but_friday_setting_does_not():
     assert body["confirmed"] is False  # must be reconfirmed
 
 
+# --- Cancelling a whole day for this week (SPEC §2/§5.1, added 2026-12-16) -----------------
+
+
+def test_working_hours_start_with_no_cancelled_days():
+    session.reset()
+    assert client.get("/api/working-hours").json()["cancelled_days"] == []
+
+
+def test_cancelling_a_day_removes_it_from_effective_working_hours():
+    session.reset()
+    body = client.get("/api/working-hours").json()
+    assert "0" in body["working_hours"]  # worked by default
+
+    response = client.post("/api/working-hours/days/0/cancel", json={"cancelled": True})
+
+    assert response.json()["cancelled_days"] == [0]
+    assert "0" not in response.json()["working_hours"]
+    assert response.json()["confirmed"] is False
+
+
+def test_restoring_a_cancelled_day_brings_back_its_default_hours():
+    session.reset()
+    client.post("/api/working-hours/days/0/cancel", json={"cancelled": True})
+
+    response = client.post("/api/working-hours/days/0/cancel", json={"cancelled": False})
+
+    assert response.json()["cancelled_days"] == []
+    assert "0" in response.json()["working_hours"]
+
+
+def test_cancelling_an_out_of_range_day_is_404():
+    response = client.post("/api/working-hours/days/9/cancel", json={"cancelled": True})
+    assert response.status_code == 404
+
+
+def test_cancel_impact_for_an_out_of_range_day_is_404():
+    response = client.get("/api/working-hours/days/9/cancel-impact")
+    assert response.status_code == 404
+
+
+def test_cancel_impact_is_empty_before_any_upload():
+    session.reset()
+    assert client.get("/api/working-hours/days/0/cancel-impact").json() == {
+        "lessons": [], "driving_tests": [], "internal_tests": [],
+    }
+
+
+def test_cancelling_a_day_after_a_solve_marks_the_schedule_outdated(monkeypatch):
+    _solve_two_students(monkeypatch)
+    client.post("/api/working-hours/days/0/cancel", json={"cancelled": True})
+    assert client.get("/api/review").json()["outdated"] is True
+
+
+def test_cancelled_days_start_empty_each_week():
+    session.reset()
+    client.post("/api/working-hours/days/0/cancel", json={"cancelled": True})
+
+    _upload_fixture()  # a fresh "next week" upload
+
+    assert client.get("/api/working-hours").json()["cancelled_days"] == []
+
+
 # --- Solve (background job, SPEC §12 M4 scope note) -----------------------------------------
 
 
@@ -3959,6 +4021,100 @@ def test_removing_a_student_never_touches_the_raw_parsed_roster(monkeypatch):
     _set_minimal_ready_session()
     client.post("/api/requests/S2/remove", json={"removed": True})
     assert any(s.id == "S2" for s in session.parsed.students)
+
+
+# --- Cancelling a day: impact and the solve itself (SPEC §2/§5.1/§7, added 2026-12-16) --------
+
+
+def test_cancel_impact_lists_lessons_driving_tests_and_internal_tests_on_that_day(monkeypatch):
+    _solve_two_students(monkeypatch)  # S1 and S2 both land on day 0
+    client.post(
+        "/api/driving-tests",
+        json={"day": 0, "test_start": 10 * 60, "students": [{"student_id": "S1"}]},
+    )
+    client.post(
+        "/api/internal-tests",
+        json={"student_id": "S2", "options": [{"day": 0, "test_start": 9 * 60}]},
+    )
+
+    impact = client.get("/api/working-hours/days/0/cancel-impact").json()
+
+    assert {item["student_id"] for item in impact["lessons"]} == {"S1", "S2"}
+    assert all(item["overridden"] is False for item in impact["lessons"])
+    assert impact["driving_tests"][0]["student_names"] == ["A"]
+    assert impact["internal_tests"][0]["student_id"] == "S2"
+
+    # A day with nothing on it reports all-empty lists, not an error.
+    assert client.get("/api/working-hours/days/3/cancel-impact").json() == {
+        "lessons": [], "driving_tests": [], "internal_tests": [],
+    }
+
+
+def test_cancel_impact_flags_a_manually_overridden_lesson(monkeypatch):
+    _solve_two_students(monkeypatch)
+    lessons = tuple(
+        replace(lesson, override_codes=("H6_OUTSIDE_WORKING_HOURS",))
+        if lesson.student_id == "S1" else lesson
+        for lesson in session.solve_result.schedule.lessons
+    )
+    session.solve_result = replace(session.solve_result, schedule=Schedule(lessons=lessons))
+
+    impact = client.get("/api/working-hours/days/0/cancel-impact").json()
+    by_student = {item["student_id"]: item for item in impact["lessons"]}
+    assert by_student["S1"]["overridden"] is True
+    assert by_student["S2"]["overridden"] is False
+
+
+def test_a_student_only_available_on_a_cancelled_day_is_unscheduled_with_a_clear_reason(
+    monkeypatch,
+):
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _set_minimal_ready_session()  # S1 and S2 both only offer day 0
+    client.post("/api/working-hours/days/0/cancel", json={"cancelled": True})
+    client.post("/api/working-hours/confirm")
+
+    client.post("/api/solve")
+    _wait_for_solve()
+
+    review = client.get("/api/review").json()
+    assert review["lessons"] == []
+    by_student = {item["student_id"]: item for item in review["unscheduled"]}
+    assert by_student["S1"]["reason"] == "DAY_BLOCKED_OR_OFF"
+    assert "בוטל" in by_student["S1"]["detail"]
+
+
+def test_cancelling_a_day_lets_other_days_students_still_schedule(monkeypatch):
+    """The cancellation only closes the one day -- a student available elsewhere is unaffected."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProviderNoTravel())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    session.reset()
+    session.places = {}
+    session.parsed = ParseResult(
+        students=[
+            Student(id="S1", name="A", row=2,
+                    windows=(Window(day=0, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address a"),
+            Student(id="S2", name="B", row=3,
+                    windows=(Window(day=1, start=480, end=600, places=(Place.HOME,)),),
+                    home_address="address b"),
+        ],
+        issues=[],
+    )
+    session.validation_acknowledged = True
+    session.default_working_hours = {0: WorkingRange(0, 24 * 60), 1: WorkingRange(0, 24 * 60)}
+    session.working_hours_confirmed = True
+    session.driving_tests_confirmed = True
+    client.post("/api/working-hours/days/0/cancel", json={"cancelled": True})
+    client.post("/api/working-hours/confirm")
+
+    client.post("/api/solve")
+    _wait_for_solve()
+
+    review = client.get("/api/review").json()
+    assert {lesson["student_id"] for lesson in review["lessons"]} == {"S2"}
+    by_student = {item["student_id"]: item for item in review["unscheduled"]}
+    assert by_student["S1"]["reason"] == "DAY_BLOCKED_OR_OFF"
 
 
 # --- Messages screen (SPEC §8, added 2026-12-06) ----------------------------------------------

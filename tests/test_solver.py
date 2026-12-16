@@ -1021,6 +1021,22 @@ def test_day_blocked_or_off_reason_when_the_only_offered_day_is_entirely_blocked
     assert "ראשון" in detail and "חסום" in detail
 
 
+def test_day_blocked_or_off_reason_names_an_explicitly_cancelled_day():
+    # SPEC §2/§5.1/§7 (added 2026-12-16, instructor report): "לא עובד ביום הזה" -- structurally
+    # just another day with no working-hours entry (settings.cancelled_days doesn't change
+    # candidate generation at all), but with its own, more specific Hebrew detail.
+    student = _student("S1", [Window(0, 480, 600, (HOME,))])
+    locations = _locations({("S1", HOME): _verified(HOME, ":S1")})
+    settings = _settings(
+        working_hours={1: DayHours(0, 24 * 60)},  # no entry for day 0 -- cancelled this week
+        cancelled_days=frozenset({0}),
+    )
+    result = solve(_parsed(student), settings, _fixed_travel(0), locations)
+    assert _reasons(result) == [("S1", "DAY_BLOCKED_OR_OFF")]
+    detail = result.unscheduled[0].detail
+    assert "ראשון" in detail and "בוטל" in detail
+
+
 def test_outside_working_hours_reason_stays_generic_when_the_day_is_open_but_narrow():
     # Not DAY_BLOCKED_OR_OFF: the day itself is open and unblocked, the window just misses the
     # narrower hours that are actually offered -- the ordinary case stays untouched.

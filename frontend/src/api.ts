@@ -399,6 +399,9 @@ export interface WorkingHoursSummary {
   friday_enabled: boolean
   friday_hours: DayHours | null
   blocks: Record<string, WorkingHoursRange[]>
+  // This week's own "לא עובד ביום הזה" cancellations (SPEC §2/§5.1, added 2026-12-16) -- on
+  // top of `friday_enabled`/`defaults`, never remembered as a default, cleared every week.
+  cancelled_days: number[]
   working_hours: Record<string, EffectiveDayHours>
   confirmed: boolean
   week_start: string // ISO date (YYYY-MM-DD), always a Sunday
@@ -437,6 +440,45 @@ export function setFriday(
     method: 'POST',
     headers: jsonHeaders,
     body: JSON.stringify({ enabled, ...hours }),
+  }).then(asJsonOrError<WorkingHoursSummary>)
+}
+
+export interface DayCancelImpactLesson {
+  student_id: string
+  name: string
+  lesson_type: string
+  overridden: boolean
+}
+
+export interface DayCancelImpactDrivingTest {
+  index: number
+  test_start: number
+  student_names: string[]
+}
+
+export interface DayCancelImpactInternalTest {
+  student_id: string
+  name: string
+}
+
+export interface DayCancelImpact {
+  lessons: DayCancelImpactLesson[]
+  driving_tests: DayCancelImpactDrivingTest[]
+  internal_tests: DayCancelImpactInternalTest[]
+}
+
+export function getDayCancelImpact(day: number): Promise<ApiResult<DayCancelImpact>> {
+  return fetch(`/api/working-hours/days/${day}/cancel-impact`).then(asJsonOrError<DayCancelImpact>)
+}
+
+export function setDayCancelled(
+  day: number,
+  cancelled: boolean,
+): Promise<ApiResult<WorkingHoursSummary>> {
+  return fetch(`/api/working-hours/days/${day}/cancel`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ cancelled }),
   }).then(asJsonOrError<WorkingHoursSummary>)
 }
 

@@ -158,6 +158,12 @@ class Session:
     friday_enabled: bool = False
     friday_hours: WorkingRange | None = None
     blocked_ranges: dict[int, tuple[WorkingRange, ...]] = field(default_factory=dict)
+    # Whole-day cancellations for this week only (SPEC §2/§5.1, added 2026-12-16, instructor
+    # report): "לא עובד ביום הזה" -- like Friday's own enabled/disabled toggle, but this-week-
+    # only and available on any day, layered on top of `default_working_hours`/`friday_enabled`
+    # rather than replacing them. This run's own input, like blocked_ranges -- starts empty
+    # every week, cleared by reset(), never remembered as a default.
+    cancelled_days: set[int] = field(default_factory=set)
     working_hours_confirmed: bool = False
     # Driving tests (SPEC §6.x, added 2026-11-11): this run's own input, like blocked_ranges --
     # starts empty every week (reset()), never remembered as a default. A separate screen,
@@ -278,6 +284,7 @@ class Session:
         self.lesson_type_week_overrides = {}
         self.max_sessions_per_week = {}
         self.blocked_ranges = {}
+        self.cancelled_days = set()
         self.working_hours_confirmed = False
         self.driving_tests = []
         self.driving_tests_confirmed = False
