@@ -386,7 +386,14 @@ def geocode_home(
         return HomeResolution(student_id=student.id, outcome="NO_ADDRESS")
     try:
         results = provider.geocode(text)
-    except GeoError:
+    except GeoError as exc:
+        # AUTH means the key itself is rejected (bad credentials, billing, API not enabled) --
+        # true of every address, not this one in particular. Raised through rather than folded
+        # into a per-student "ERROR" outcome, so the caller can show one provider-wide banner
+        # instead of flagging every single student as individually unresolved (instructor
+        # report, 2026-12-19: a billing lapse made all 34 students look individually broken).
+        if exc.category == "AUTH":
+            raise
         return HomeResolution(student_id=student.id, outcome="ERROR", queried_address=text)
     if not results and address is not None:
         _, typed_city = split_address(text)
@@ -416,7 +423,10 @@ def geocode_place_text(
         return PlaceResolution(text=text, kind=kind)
     try:
         result = provider.place_details(entry.place_id)
-    except GeoError:
+    except GeoError as exc:
+        # Same provider-wide-failure reasoning as geocode_home's own AUTH re-raise above.
+        if exc.category == "AUTH":
+            raise
         return PlaceResolution(text=text, kind=kind, place_id=entry.place_id)
     return PlaceResolution(
         text=text, kind=kind, place_id=entry.place_id,

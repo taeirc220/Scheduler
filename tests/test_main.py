@@ -2727,6 +2727,63 @@ def test_validation_locations_reports_geocoding_error_from_a_bad_provider(monkey
     assert body["geocoding_error"] == "NO_KEY"
 
 
+def test_an_auth_failure_on_the_first_geocode_call_is_one_banner_not_34_flagged_students(
+    monkeypatch,
+):
+    """Instructor report, 2026-12-19: the provider itself constructs fine (the key is present),
+    but Google rejects every call (expired/unbilled/restricted key, HTTP 401/403 -> GeoError
+    "AUTH") -- this must stop at the first call and be reported the same way a missing key is
+    (one geocoding_error, solve blocked), never let resolve_week() carry on and fold the same
+    provider-wide failure into every single student's own "ERROR" result."""
+    class _AuthRejectedProvider:
+        def geocode(self, text):
+            raise GeoError("AUTH", 403, "PERMISSION_DENIED")
+
+        def place_details(self, place_id):
+            raise GeoError("AUTH", 403, "PERMISSION_DENIED")
+
+    monkeypatch.setattr(main_module, "make_provider", lambda: _AuthRejectedProvider())
+    _upload_fixture()
+
+    assert session.geocoding_error == "AUTH"
+    assert session.home_resolutions == {}  # no per-student ERROR flags were ever recorded
+    assert session.week_routing is None
+
+    body = client.get("/api/validation/locations").json()
+    assert body["geocoding_error"] == "AUTH"
+    for entry in body["students"]:
+        assert entry["home"] is None  # never individually flagged
+
+    assert client.post("/api/solve").json() == {
+        "error": "GEOCODING_UNAVAILABLE", "geocoding_error": "AUTH",
+    }
+
+
+def test_editing_a_home_address_during_an_auth_failure_is_a_clean_502_not_a_crash(monkeypatch):
+    """The single-address retry endpoints call geocode_home()/geocode_place_text() directly,
+    outside resolve_week() -- they must handle the same now-possible AUTH re-raise, not crash
+    with an unhandled exception."""
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    _upload_fixture()
+    student_id = session.parsed.students[0].id
+
+    def explode(text):
+        raise GeoError("AUTH", 403, "PERMISSION_DENIED")
+
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    provider = main_module.make_provider()
+    provider.geocode = explode
+    monkeypatch.setattr(main_module, "make_provider", lambda: provider)
+
+    response = client.post(
+        f"/api/validation/locations/{student_id}/home/edit", json={"address": "some address"},
+    )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "AUTH"
+
+
 def test_solve_after_upload_reuses_the_eagerly_built_week_routing(monkeypatch):
     """Confirms /api/solve picks up session.week_routing from upload instead of rebuilding --
     the FakeProvider here would raise if asked to geocode again after upload already did."""

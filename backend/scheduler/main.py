@@ -184,16 +184,19 @@ async def upload(file: UploadFile) -> dict:
 def _resolve_locations_eagerly() -> None:
     """Geocodes every referenced home/school/mall once (SPEC §8) and stores the detailed
     resolutions, not just a final Location -- `make_provider()` failing outright (e.g. no API
-    key) is recorded as session.geocoding_error, distinct from any individual student's own
-    failed/flagged result, which resolve_week() already handles per student."""
+    key), or the key being rejected by the provider itself (AUTH: bad credentials, billing,
+    an API not enabled) on the very first real call, is recorded as session.geocoding_error
+    instead of letting resolve_week() carry on and fold the same provider-wide failure into
+    every single student's own result (instructor report, 2026-12-19: a billing lapse made all
+    34 students look individually broken rather than showing one clear cause)."""
     if session.parsed is None:
         return
     try:
         provider = make_provider()
+        homes, place_texts = resolve_week(provider, session.parsed.students, session.places)
     except GeoError as exc:
         session.geocoding_error = exc.category
         return
-    homes, place_texts = resolve_week(provider, session.parsed.students, session.places)
     session.home_resolutions = homes
     session.place_resolutions = place_texts
     session.week_routing = week_routing_from_resolutions(homes, place_texts)
@@ -2386,9 +2389,10 @@ def edit_home_address(student_id: str, body: EditHomeAddress) -> dict:
     student = _find_student(student_id)
     try:
         provider = make_provider()
+        resolution = geocode_home(provider, student, address=body.address)
     except GeoError as exc:
         raise HTTPException(status_code=502, detail=exc.category) from None
-    session.home_resolutions[student_id] = geocode_home(provider, student, address=body.address)
+    session.home_resolutions[student_id] = resolution
     _resync_week_routing()
     _mark_schedule_outdated()
     return validation_locations()
@@ -2472,11 +2476,10 @@ def map_place_to_alias(body: MapPlaceAlias) -> dict:
     save_places(PLACES_FILE, session.places, PLACES_BACKUP_DIR)
     try:
         provider = make_provider()
+        resolution = geocode_place_text(provider, session.places, body.text, existing.kind)
     except GeoError as exc:
         raise HTTPException(status_code=502, detail=exc.category) from None
-    session.place_resolutions[key] = geocode_place_text(
-        provider, session.places, body.text, existing.kind,
-    )
+    session.place_resolutions[key] = resolution
     _resync_week_routing()
     _mark_schedule_outdated()
     return validation_locations()
@@ -2537,11 +2540,10 @@ def match_place(body: MatchPlace) -> dict:
     save_places(PLACES_FILE, session.places, PLACES_BACKUP_DIR)
     try:
         provider = make_provider()
+        resolution = geocode_place_text(provider, session.places, body.text, existing.kind)
     except GeoError as exc:
         raise HTTPException(status_code=502, detail=exc.category) from None
-    session.place_resolutions[key] = geocode_place_text(
-        provider, session.places, body.text, existing.kind,
-    )
+    session.place_resolutions[key] = resolution
     _resync_week_routing()
     _mark_schedule_outdated()
     return validation_locations()
