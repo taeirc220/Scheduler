@@ -2,6 +2,7 @@
 requests, working hours, and solve. No real network calls -- solve tests use a fake provider."""
 
 import time
+import zlib
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -455,6 +456,45 @@ def test_working_hours_start_with_sun_thu_defaults_no_blocks_and_unconfirmed():
     assert date.fromisoformat(body["week_start"]).weekday() == 6  # pre-filled: next Sunday
 
 
+def test_working_hours_reports_matrix_usage_against_the_free_cap(tmp_path, monkeypatch):
+    """SPEC §9, added 2026-12-20, instructor report: a running monthly counter, shown so the
+    instructor can see how close a run gets before it costs money."""
+    from scheduler.matrix_usage import FREE_MONTHLY_CAP
+
+    monkeypatch.setattr(main_module, "MATRIX_USAGE_FILE", tmp_path / "matrix_usage.json")
+    session.reset()
+    body = client.get("/api/working-hours").json()
+    assert body["matrix_usage"] == {"elements": 0, "cap": FREE_MONTHLY_CAP}
+
+
+def test_a_solve_adds_its_new_elements_to_the_monthly_matrix_usage_counter(tmp_path, monkeypatch):
+    monkeypatch.setattr(main_module, "MATRIX_USAGE_FILE", tmp_path / "matrix_usage.json")
+    monkeypatch.setattr(main_module, "make_provider", lambda: _FakeProvider())
+    monkeypatch.setattr("scheduler.routing.classify_home", lambda address, results: Verdict("OK"))
+    # _set_minimal_ready_session() replaces default_working_hours wholesale (SPEC §5.1: it's
+    # the instructor's own remembered setting, not cleared by session.reset()) -- restore it
+    # so this test doesn't leak a full-day default into whichever test runs next.
+    original_default_working_hours = dict(session.default_working_hours)
+    try:
+        _set_minimal_ready_session()
+
+        response = client.post("/api/solve")
+        assert response.json()["status"] == "running"
+        session.solve_thread.join(timeout=10)
+
+        usage = client.get("/api/working-hours").json()["matrix_usage"]
+        assert usage["elements"] > 0
+
+        # A second, unchanged re-solve costs nothing further (SPEC §9's reuse -- the matrix
+        # cache survives across solves, same WeekRouting object).
+        client.post("/api/solve")
+        session.solve_thread.join(timeout=10)
+        usage_after_resolve = client.get("/api/working-hours").json()["matrix_usage"]
+        assert usage_after_resolve["elements"] == usage["elements"]
+    finally:
+        session.default_working_hours = original_default_working_hours
+
+
 def test_set_week_start_accepts_a_sunday():
     session.reset()
     a_sunday = next_sunday() + timedelta(days=7)
@@ -669,11 +709,19 @@ def test_cancelled_days_start_empty_each_week():
 # --- Solve (background job, SPEC §12 M4 scope note) -----------------------------------------
 
 
+def _synthetic_point(key: str) -> tuple[float, float]:
+    """A distinct, deterministic coordinate per key -- mirrors test_routing.py's
+    FixtureProvider so different addresses never collide onto one HOME location key."""
+    digest = zlib.crc32(key.encode())
+    return (32.0 + (digest % 1000) / 10000, 34.8 + ((digest // 1000) % 1000) / 10000)
+
+
 class _FakeProvider:
     """geocode()/place_details()/matrix_rect() stand-ins: no network, deterministic."""
 
     def geocode(self, text):
-        return [GeoResult(lat=32.0, lng=34.8)]
+        lat, lng = _synthetic_point(text)
+        return [GeoResult(lat=lat, lng=lng)]
 
     def place_details(self, place_id):
         return GeoResult(lat=32.0, lng=34.8, place_id=place_id)
@@ -2784,6 +2832,26 @@ def test_editing_a_home_address_during_an_auth_failure_is_a_clean_502_not_a_cras
     assert response.json()["detail"] == "AUTH"
 
 
+def test_a_rate_limit_failure_is_also_one_banner_not_per_student_flagging(monkeypatch):
+    """SPEC §9, added 2026-12-20, instructor report: a 429 must get the same one-banner
+    treatment as AUTH, not be folded into 34 individual student failures either."""
+    class _RateLimitedProvider:
+        def geocode(self, text):
+            raise GeoError("RATE_LIMIT", 429, "RESOURCE_EXHAUSTED")
+
+        def place_details(self, place_id):
+            raise GeoError("RATE_LIMIT", 429, "RESOURCE_EXHAUSTED")
+
+    monkeypatch.setattr(main_module, "make_provider", lambda: _RateLimitedProvider())
+    _upload_fixture()
+
+    assert session.geocoding_error == "RATE_LIMIT"
+    assert session.home_resolutions == {}
+    assert client.post("/api/solve").json() == {
+        "error": "GEOCODING_UNAVAILABLE", "geocoding_error": "RATE_LIMIT",
+    }
+
+
 def test_solve_after_upload_reuses_the_eagerly_built_week_routing(monkeypatch):
     """Confirms /api/solve picks up session.week_routing from upload instead of rebuilding --
     the FakeProvider here would raise if asked to geocode again after upload already did."""
@@ -3024,7 +3092,9 @@ def test_home_repair_on_a_student_with_no_resolution_yet_is_404():
 def test_repair_resyncs_week_routing_coordinates():
     _set_session_with_home(outcome="NO_RESULT")
     client.post("/api/validation/locations/S1/home/pin", json={"lat": 32.07, "lng": 34.80})
-    assert session.week_routing.coordinates["home:S1"] == (32.07, 34.80)
+    key = session.home_resolutions["S1"].location().key
+    assert key == "home:32.07000,34.80000"
+    assert session.week_routing.coordinates[key] == (32.07, 34.80)
 
 
 SCHOOL_PLACE_ID = "ChIJ_existing_school"

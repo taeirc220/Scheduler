@@ -42,6 +42,7 @@ def _isolated_data_files(monkeypatch, tmp_path):
     monkeypatch.setattr(main_module, "PLACES_BACKUP_DIR", tmp_path / "backups")
     monkeypatch.setattr(main_module, "LESSON_TYPE_MODES_FILE", tmp_path / "lesson_type_modes.json")
     monkeypatch.setattr(main_module, "FAIRNESS_STATE_FILE", tmp_path / "fairness_state.json")
+    monkeypatch.setattr(main_module, "MATRIX_USAGE_FILE", tmp_path / "matrix_usage.json")
 
 
 def pytest_sessionstart(session):

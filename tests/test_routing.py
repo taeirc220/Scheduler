@@ -119,8 +119,13 @@ def _exact_result(**overrides):
 
 
 def test_exact_result_is_a_verified_home_location():
-    location = resolve_home_location(FakeProvider([_exact_result()]), _student())
-    assert location == Location(Place.HOME, key="home:S1", verified=True)
+    result = _exact_result()
+    location = resolve_home_location(FakeProvider([result]), _student())
+    # Keyed by the resolved coordinates, not the student (SPEC §9, 2026-12-20) -- two students
+    # geocoding to the same point collapse into one matrix/handover location.
+    assert location == Location(
+        Place.HOME, key=f"home:{result.lat:.5f},{result.lng:.5f}", verified=True,
+    )
 
 
 def test_flagged_result_is_an_unverified_location_not_none():
@@ -248,7 +253,9 @@ def test_home_is_resolved_once_per_student_even_if_asked_for_twice():
     first = week.location_for(_student(), Place.HOME)
     second = week.location_for(_student(), Place.HOME)
 
-    assert first == second == Location(Place.HOME, key="home:S1", verified=True)
+    result = _exact_result()
+    expected_key = f"home:{result.lat:.5f},{result.lng:.5f}"
+    assert first == second == Location(Place.HOME, key=expected_key, verified=True)
     assert provider.geocode_calls == [ADDRESS]  # only one call despite two lookups
 
 
@@ -414,7 +421,8 @@ def test_build_travel_minutes_requests_one_rectangle_for_the_whole_week():
 
     build_travel_minutes(provider, week, candidates)
 
-    # Batched once for the whole week, not once per day (re-bills recurring locations less).
+    # Batched once for the whole week, not once per day (re-bills recurring locations less --
+    # a day-based split was tried and reverted, SPEC §9/2026-12-20: worse on the real fixture).
     assert len(provider.calls) == 1
     origins, destinations = provider.calls[0]
     assert len(origins) == 2
@@ -579,11 +587,11 @@ def test_fixture_routing_pipeline_schedules_students_and_uses_far_fewer_elements
 
     full_matrix_elements = len(week.coordinates) ** 2
     week_wide_elements = week.matrix_elements_used
-    # A strict per-day batching was measured on this same fixture to use *more* than a full
-    # matrix (766-798 elements) -- locations recur across several different days, re-billed
-    # every time since each day's destination set differs (see build_travel_minutes). The
-    # week-wide rectangle avoids that, at the cost of occasionally pricing in a pair that turns
-    # out to never be needed on any single day.
+    # A strict per-day batching was tried and reverted (SPEC §9, 2026-12-20, instructor report):
+    # even with a cache shared across days, it still re-bills a location recurring across days
+    # with a different partner each time, measured *worse* than this week-wide rectangle on
+    # this same fixture (597 vs. 462) -- a rectangle-only API can't request individual cells, so
+    # splitting into several smaller rectangles doesn't generally beat one bounding rectangle.
     assert week_wide_elements < full_matrix_elements
     print(  # noqa: T201 -- the whole point of this test is to report these two numbers
         f"\nfixture routing: {len(week.coordinates)} distinct locations, "
@@ -614,10 +622,12 @@ MALL_WINDOW = Window(day=0, start=480, end=600, places=(Place.MALL,))
 
 
 def test_geocode_home_ok_result():
-    resolution = geocode_home(FakeProvider([_exact_result()]), _student())
+    result = _exact_result()
+    resolution = geocode_home(FakeProvider([result]), _student())
     assert resolution.status == "verified"
     assert resolution.outcome == "OK"
-    assert resolution.location() == Location(Place.HOME, key="home:S1", verified=True)
+    expected_key = f"home:{result.lat:.5f},{result.lng:.5f}"
+    assert resolution.location() == Location(Place.HOME, key=expected_key, verified=True)
 
 
 def test_geocode_home_flagged_result_status_and_location():
@@ -648,6 +658,23 @@ def test_geocode_home_provider_error_is_failed_not_a_raise():
     resolution = geocode_home(FakeProvider(geocode_error=GeoError("NETWORK")), _student())
     assert resolution.outcome == "ERROR"
     assert resolution.status == "failed"
+
+
+@pytest.mark.parametrize("category", ["AUTH", "RATE_LIMIT", "QUOTA_LOCAL"])
+def test_geocode_home_provider_wide_errors_raise_instead_of_one_students_own_failure(category):
+    """SPEC §9, 2026-12-19/2026-12-20 (instructor reports): a rejected key, a 429, or the app's
+    own local daily cap are the *provider's* problem, never this one student's -- re-raised so
+    the caller shows one banner instead of flagging every student as individually unresolved."""
+    with pytest.raises(GeoError):
+        geocode_home(FakeProvider(geocode_error=GeoError(category)), _student())
+
+
+@pytest.mark.parametrize("category", ["AUTH", "RATE_LIMIT", "QUOTA_LOCAL"])
+def test_geocode_place_text_provider_wide_errors_raise_too(category):
+    provider = FakeProvider(place_details_error=GeoError(category))
+    places = {SCHOOL_ENTRY_KEY: SCHOOL_ENTRY}
+    with pytest.raises(GeoError):
+        geocode_place_text(provider, places, SCHOOL_TEXT, Place.SCHOOL)
 
 
 def test_geocode_home_keeps_at_most_three_candidates():
@@ -939,13 +966,47 @@ def test_sync_week_coordinates_rebuilds_coordinates_and_clears_drive_times():
         ),
     }
     week = week_routing_from_resolutions(homes, {})
-    week.drive_times[("home:S1", "home:S1")] = 5.0  # stale, from before a repair
+    stale_key = homes["S1"].location().key
+    week.drive_times[(stale_key, stale_key)] = 5.0  # stale, from before a repair
 
-    homes["S1"].pin = (32.07, 34.80)  # the repair: a pin replaces the geocoded result
+    homes["S1"].pin = (32.07, 34.80)  # the repair: a pin replaces the geocoded result -- a new
+    # location identity too, since the key is coordinate-derived (SPEC §9, 2026-12-20)
     sync_week_coordinates(week, homes, {})
 
-    assert week.coordinates["home:S1"] == (32.07, 34.80)
+    assert week.coordinates[homes["S1"].location().key] == (32.07, 34.80)
+    assert stale_key not in week.coordinates
     assert week.drive_times == {}
+
+
+def test_sync_week_coordinates_only_drops_drive_times_touching_the_changed_location():
+    """SPEC §9, narrowed 2026-12-20 (instructor report: fixing one flagged address used to
+    force a full matrix re-fetch for every pair, not just the pairs involving that one address)
+    -- a pair between two *other* students, uninvolved in the repair, must survive it; only the
+    pair touching the repaired student's own old location is dropped."""
+    homes = {
+        "S1": HomeResolution(
+            student_id="S1", outcome="OK", candidates=(_exact_result(lat=32.05, lng=34.81),),
+        ),
+        "S2": HomeResolution(
+            student_id="S2", outcome="OK", candidates=(_exact_result(lat=32.09, lng=34.79),),
+        ),
+        "S3": HomeResolution(
+            student_id="S3", outcome="OK", candidates=(_exact_result(lat=32.11, lng=34.77),),
+        ),
+    }
+    week = week_routing_from_resolutions(homes, {})
+    key1 = homes["S1"].location().key
+    key2, key3 = homes["S2"].location().key, homes["S3"].location().key
+    week.drive_times[(key1, key2)] = 7.0  # involves the student about to be repaired
+    week.drive_times[(key2, key3)] = 9.0  # unrelated to the repair
+
+    homes["S1"].pin = (32.07, 34.80)  # only S1's home is repaired
+    sync_week_coordinates(week, homes, {})
+
+    assert (key1, key2) not in week.drive_times  # S1's own old pair is gone
+    assert week.drive_times[(key2, key3)] == 9.0  # S2/S3's pair survives untouched
+    assert week.coordinates[key2] == (32.09, 34.79)
+    assert week.coordinates[key3] == (32.11, 34.77)
 
 
 # --- End-to-end: a school-only student needs a verified home too --------------------------

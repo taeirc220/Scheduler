@@ -409,6 +409,10 @@ export interface WorkingHoursSummary {
   // start date matches a locked week already saved to disk -- null if nothing matched (a
   // first-time week start, or a genuinely different week).
   week_lock_report: WeekLockReport | null
+  // Google Routes matrix usage this calendar month (SPEC §9, added 2026-12-20) -- `cap` is
+  // the free-tier monthly element limit, shown so the instructor can see how close a run gets
+  // before it costs money.
+  matrix_usage: MatrixUsage
 }
 
 export interface WeekLockReport {
@@ -416,6 +420,11 @@ export interface WeekLockReport {
   availability_changed: string[]
   missing_restored: string[]
   missing_unrestorable: string[]
+}
+
+export interface MatrixUsage {
+  elements: number
+  cap: number
 }
 
 export function getWorkingHours(): Promise<ApiResult<WorkingHoursSummary>> {

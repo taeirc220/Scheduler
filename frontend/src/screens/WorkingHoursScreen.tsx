@@ -281,6 +281,22 @@ function WeekLockReportBanner({ report }: { report: WeekLockReport }) {
   )
 }
 
+/** Google Routes matrix usage this month (SPEC §9, added 2026-12-20, instructor report: a
+ * billing overage with no local visibility into it until the bill arrived) -- a small,
+ * read-only counter, no action attached; turns to a warning style past 80% of the free cap. */
+function MatrixUsageCounter({ usage }: { usage: { elements: number; cap: number } }) {
+  const overWarnThreshold = usage.elements >= usage.cap * 0.8
+  return (
+    <p
+      className={overWarnThreshold ? 'banner banner-warning' : 'banner banner-info'}
+      style={{ fontSize: '0.9em' }}
+    >
+      שימוש החודש במפות הנסיעה (Google Routes): {usage.elements.toLocaleString('he-IL')} /{' '}
+      {usage.cap.toLocaleString('he-IL')}
+    </p>
+  )
+}
+
 /** "לא עובד ביום הזה" (SPEC §2/§5.1, added 2026-12-16): checking it first asks the backend
  * what's currently on that day (lessons, driving tests, internal tests) and, if there's
  * anything, shows it and waits for an explicit second click before applying -- "never silently
@@ -550,6 +566,8 @@ function WorkingHoursScreen({ onConfirmed, onBack }: WorkingHoursScreenProps) {
       </div>
 
       {summary.week_lock_report && <WeekLockReportBanner report={summary.week_lock_report} />}
+
+      <MatrixUsageCounter usage={summary.matrix_usage} />
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {DAY_LABELS.slice(0, FRIDAY).map((label, day) => {

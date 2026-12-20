@@ -23,6 +23,7 @@ from scheduler.fairness_state import boost_for, save_fairness_state, update_afte
 from scheduler.geo import GeoError
 from scheduler.geo_quality import is_pickable_result, normalize, precision_label
 from scheduler.lesson_type_prefs import save_lesson_type_modes
+from scheduler.matrix_usage import FREE_MONTHLY_CAP, load_matrix_usage, record_matrix_elements
 from scheduler.messages import build_student_message, whatsapp_link
 from scheduler.models import (
     DAY_HEADERS,
@@ -81,6 +82,7 @@ from scheduler.rules import (
 from scheduler.session import (
     FAIRNESS_STATE_FILE,
     LESSON_TYPE_MODES_FILE,
+    MATRIX_USAGE_FILE,
     PLACES_BACKUP_DIR,
     PLACES_FILE,
     WEEK_LOCK_FILE,
@@ -559,6 +561,10 @@ def _working_hours_summary() -> dict:
         "confirmed": session.working_hours_confirmed,
         "week_start": (session.week_start or next_sunday()).isoformat(),
         "week_lock_report": session.week_lock_report,
+        "matrix_usage": {
+            "elements": load_matrix_usage(MATRIX_USAGE_FILE).elements,
+            "cap": FREE_MONTHLY_CAP,
+        },
     }
 
 
@@ -1342,11 +1348,16 @@ def _prepare_week_and_travel(
                 for i, location in enumerate(locations_needed.values())
             ]
     _t2 = time.monotonic()
+    _elements_before = week.matrix_elements_used
     travel_minutes = build_travel_minutes(provider, week, candidates)
     _t3 = time.monotonic()
+    _new_elements = week.matrix_elements_used - _elements_before
+    usage = record_matrix_elements(MATRIX_USAGE_FILE, _new_elements)
     logging.info(
-        "pre-solve: %.1fs provider+locations, %.1fs candidates (%d), %.1fs matrix call",
+        "pre-solve: %.1fs provider+locations, %.1fs candidates (%d), %.1fs matrix call "
+        "(%d new matrix elements, %d/%d this month)",
         _t1 - _t0, _t2 - _t1, len(candidates), _t3 - _t2,
+        _new_elements, usage.elements, FREE_MONTHLY_CAP,
     )
     session.week_routing = week
     session.missing_travel_pairs = missing_travel_pair_count(week)

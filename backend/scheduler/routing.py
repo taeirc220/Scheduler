@@ -30,6 +30,14 @@ MALL_DISPLAY_NAME = "קניון איילון"
 # inspects it for this Location) never matters for H1/display purposes.
 INTERNAL_TEST_MEETING_POINT_DISPLAY_NAME = "טבנקין 37, תל אביב"
 
+# A GeoError in any of these categories means the *provider itself* is the problem, not the one
+# address/place being looked up right now (SPEC §9, 2026-12-19/2026-12-20, instructor reports):
+# a rejected key (AUTH), a 429 (RATE_LIMIT), or this app's own local daily cap (QUOTA_LOCAL).
+# geocode_home/geocode_place_text re-raise on these instead of folding them into a per-student
+# "ERROR" outcome, so the caller shows one provider-wide banner instead of flagging every
+# student individually.
+_PROVIDER_WIDE_ERROR_CATEGORIES = {"AUTH", "RATE_LIMIT", "QUOTA_LOCAL"}
+
 Coordinates = tuple[float, float]
 
 
@@ -57,8 +65,11 @@ def _resolve_home_with_coordinates(
     verdict = classify_home(student.home_address, results)
     if verdict.outcome == "NO_RESULT":
         return None
-    location = Location(Place.HOME, key=f"home:{student.id}", verified=verdict.outcome == "OK")
     top = results[0]
+    # Same coordinate-keyed dedup as HomeResolution.location() -- two students who geocode to
+    # the same point collapse into one matrix/handover location (SPEC §9, 2026-12-20).
+    key = f"home:{top.lat:.5f},{top.lng:.5f}"
+    location = Location(Place.HOME, key=key, verified=verdict.outcome == "OK")
     return location, (top.lat, top.lng)
 
 
@@ -220,6 +231,16 @@ def build_travel_minutes(
     pricing in a pair that, it turns out, is never actually needed on any single day (an origin
     and a destination that are each real on some day, just never the *same* day).
 
+    A day-based split (never combine two locations unless they share a day) was tried and
+    reverted (SPEC §9, 2026-12-20, instructor report): even *with* a cache shared across days
+    (never re-requesting a pair an earlier day's own call already resolved), splitting into one
+    rectangle per day still re-bills a location recurring across days with a different partner
+    each time -- measured at 597 elements on the real fixture, *worse* than this week-wide
+    rectangle's 462. A rectangle-only API can't request individual cells, so there is a genuine,
+    measured tension between "never combine non-cooccurring locations" and "never split one
+    rectangle into several, each paying the bundling tax again" -- this week-wide rectangle is
+    the better side of that trade-off on real data, confirmed empirically, not merely assumed.
+
     An origin or destination already covered against everything on the other side, in
     `week.drive_times`, is dropped from the request first (e.g. an unchanged re-solve costs
     nothing further); a provider call is only an all-or-nothing rectangle, though, so a pair can
@@ -331,7 +352,23 @@ class HomeResolution:
         status = self.status
         if status == "failed":
             return None
-        return Location(Place.HOME, key=f"home:{self.student_id}", verified=status != "flagged")
+        # Keyed by the resolved coordinates, not the student (SPEC §9, added 2026-12-20,
+        # instructor report: cutting Routes matrix elements) -- two students who geocode to the
+        # exact same point (siblings, roommates, same building) collapse into one location for
+        # both the matrix and H2's own "same place, no driving needed" handover check, instead
+        # of being billed and chained as if they lived apart. Rounded to ~1m so float noise in
+        # two otherwise-identical lookups can't split them into separate keys; a genuinely
+        # different address a few meters apart is unaffected by this rounding in practice (it
+        # already differs by far more than 1m). Falls back to the per-student key in the
+        # unreachable case of a non-"failed" status with no coordinates at all, so a location()
+        # call never raises.
+        coordinates = self.resolved_coordinates
+        if coordinates is None:
+            key = f"home:{self.student_id}"
+        else:
+            lat, lng = coordinates
+            key = f"home:{lat:.5f},{lng:.5f}"
+        return Location(Place.HOME, key=key, verified=status != "flagged")
 
     @property
     def only_city_level_candidates(self) -> bool:
@@ -387,12 +424,13 @@ def geocode_home(
     try:
         results = provider.geocode(text)
     except GeoError as exc:
-        # AUTH means the key itself is rejected (bad credentials, billing, API not enabled) --
-        # true of every address, not this one in particular. Raised through rather than folded
-        # into a per-student "ERROR" outcome, so the caller can show one provider-wide banner
-        # instead of flagging every single student as individually unresolved (instructor
-        # report, 2026-12-19: a billing lapse made all 34 students look individually broken).
-        if exc.category == "AUTH":
+        # AUTH/RATE_LIMIT/QUOTA_LOCAL all mean the *provider*, not this one address, is the
+        # problem (bad credentials, billing, API not enabled, a 429, or the app's own local
+        # daily cap) -- true of every address, not this one in particular. Raised through
+        # rather than folded into a per-student "ERROR" outcome, so the caller can show one
+        # provider-wide banner instead of flagging every single student as individually
+        # unresolved (instructor reports, 2026-12-19/2026-12-20).
+        if exc.category in _PROVIDER_WIDE_ERROR_CATEGORIES:
             raise
         return HomeResolution(student_id=student.id, outcome="ERROR", queried_address=text)
     if not results and address is not None:
@@ -424,8 +462,8 @@ def geocode_place_text(
     try:
         result = provider.place_details(entry.place_id)
     except GeoError as exc:
-        # Same provider-wide-failure reasoning as geocode_home's own AUTH re-raise above.
-        if exc.category == "AUTH":
+        # Same provider-wide-failure reasoning as geocode_home's own re-raise above.
+        if exc.category in _PROVIDER_WIDE_ERROR_CATEGORIES:
             raise
         return PlaceResolution(text=text, kind=kind, place_id=entry.place_id)
     return PlaceResolution(
@@ -513,13 +551,29 @@ def week_routing_from_resolutions(
 def sync_week_coordinates(
     week: WeekRouting, homes: dict[str, HomeResolution], place_texts: dict[str, PlaceResolution],
 ) -> None:
-    """Rebuilds `week.coordinates` from the current resolutions, and drops every cached drive
-    time (SPEC §9's matrix cache): a repair can change a location's coordinates under an
-    unchanged key, which would otherwise leave stale drive times keyed by that same `Location`.
+    """Rebuilds `week.coordinates` from the current resolutions, and drops only the cached drive
+    times that actually went stale (SPEC §9, narrowed 2026-12-20 -- instructor report: fixing one
+    flagged address used to drop the *entire* matrix cache, forcing a full re-fetch of every
+    pair on the very next solve, not just the pairs involving the one address that changed).
+
+    A location whose key is unchanged and whose coordinates are unchanged needs nothing redone;
+    only a location that appeared, disappeared, or moved under the same key (the `Location.key`
+    schemes here are coordinate-/place-id-derived, so "moved under the same key" shouldn't
+    happen in practice, but is still checked rather than assumed) loses its own drive times --
+    every other pair stays exactly as cheap to reuse as before this one repair.
     `build_travel_minutes` will simply re-fetch what's needed on the next solve."""
-    week.coordinates = {}
+    new_coordinates: dict[str, Coordinates] = {}
     for resolution in (*homes.values(), *place_texts.values()):
         location = resolution.location()
         if location is not None and resolution.resolved_coordinates is not None:
-            week.coordinates[location.key] = resolution.resolved_coordinates
-    week.drive_times = {}
+            new_coordinates[location.key] = resolution.resolved_coordinates
+    changed_keys = {
+        key for key, coords in new_coordinates.items() if week.coordinates.get(key) != coords
+    }
+    changed_keys |= set(week.coordinates) - set(new_coordinates)  # removed locations too
+    week.coordinates = new_coordinates
+    if changed_keys:
+        week.drive_times = {
+            pair: value for pair, value in week.drive_times.items()
+            if pair[0] not in changed_keys and pair[1] not in changed_keys
+        }

@@ -96,6 +96,13 @@ FAIRNESS_STATE_FILE = Path(os.environ.get(
     Path(__file__).resolve().parents[2] / "data" / "schedule_fairness_state.json",
 ))
 
+# Monthly Routes matrix element counter (SPEC §9, added 2026-12-20, instructor report): one
+# running integer total per calendar month, same non-personal basis as the file above.
+MATRIX_USAGE_FILE = Path(os.environ.get(
+    "MATRIX_USAGE_FILE",
+    Path(__file__).resolve().parents[2] / "data" / "matrix_usage.json",
+))
+
 # "נעל יום והמשך" (SPEC §2/§8, added 2026-12-16, instructor report): locked days/lessons and
 # their "נשלח" marks, for exactly one week at a time -- holds phone/name (for re-matching, never
 # an address, CLAUDE.md), so it lives outside the repo tree entirely, same real-data home as the
